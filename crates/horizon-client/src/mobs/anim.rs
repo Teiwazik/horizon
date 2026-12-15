@@ -1151,9 +1151,14 @@ pub fn width_over_depth(limb: usize, slim: bool, overlay: bool) -> f32 {
 
 /// The body's bend in `posed`, if a mod bent it: the matrix (in blocks, as [`super::render::posed`]
 /// gives it) of its upper half in the body's space, which carries what hangs from the shoulders,
-/// a cape or elytra.
-pub fn upper_body(posed: Option<&ModPose>) -> Option<glam::Mat4> {
+/// a cape or elytra. `None` when `model` (the body model being drawn) has no split upper half for
+/// the bend to turn: a custom model `split_limbs` never touched keeps its chest straight, so what
+/// hangs from it must not turn either.
+pub fn upper_body(posed: Option<&ModPose>, model: &super::Part) -> Option<glam::Mat4> {
     let bend = posed?.bends[BODY_BEND]?;
+    if !model.has_part(super::LIMBS[BODY_BEND].half) {
+        return None;
+    }
     let aspect = width_over_depth(BODY_BEND, false, false);
     let (upper, _) = bend_poses(joint(BODY_BEND, false), aspect, bend);
     Some(super::render::posed(glam::Mat4::IDENTITY, upper))
@@ -1594,16 +1599,7 @@ mod body_pose_tests {
     #[test]
     fn a_mod_pose_is_laid_over_the_emote_on_the_parts_it_set() {
         let rest = |x: f32| [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let mut p = Poses {
-            map: [("head", rest(0.0)), ("right_arm", rest(-5.0))]
-                .into_iter()
-                .map(|(n, pose)| (key(n), pose))
-                .collect(),
-            dummy: [0.0; 9],
-            skipped: Default::default(),
-            hidden: Default::default(),
-            version: 0,
-        };
+        let mut p = Poses::from_entries([("head", rest(0.0)), ("right_arm", rest(-5.0))]);
         let at_rest = BODY_PARTS.map(|b| p.has(b).then(|| *p.get(b)));
         body_pose(&Raise::default(), 10.0, at_rest, &mut p);
         let mut posed = ModPose::default();
@@ -1615,7 +1611,7 @@ mod body_pose_tests {
         mod_pose(&posed, at_rest, false, &mut p);
         assert_eq!(*p.get("right_arm"), posed.parts[2].unwrap());
         assert_eq!(*p.get("head"), rest(0.0));
-        assert_eq!(p.map.len(), 2);
+        assert_eq!(p.keys.len(), 2);
     }
 
     #[test]
@@ -1658,11 +1654,26 @@ mod body_pose_tests {
         };
         let waist = joint(BODY_BEND, true);
         assert_eq!(waist, glam::Vec3::new(0.0, 6.0, 0.0));
+        // A body model split at the waist (a `chest` part) and one that was not.
+        let part = |name: &str, children: Vec<super::super::Part>| super::super::Part {
+            name: name.into(),
+            pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            polygons: Vec::new(),
+            children,
+        };
+        let split = part("root", vec![part("body", vec![part("chest", Vec::new())])]);
+        let whole = part("root", vec![part("body", Vec::new())]);
         let mut posed = ModPose::default();
-        assert!(upper_body(Some(&posed)).is_none() && upper_body(None).is_none());
+        assert!(
+            upper_body(Some(&posed), &split).is_none()
+                && upper_body(None, &split).is_none()
+                && upper_body(Some(&posed), &whole).is_none()
+        );
         // A quarter turn the positive way: the neck, 6 pixels above the waist, comes forwards
         // (towards -z, where the face looks).
         posed.bends[BODY_BEND] = Some([0.0, FRAC_PI_2]);
+        // No split chest, no bend: the cape must not be carried off a straight chest.
+        assert!(upper_body(Some(&posed), &whole).is_none());
         let (chest, _) = bend_poses(waist, 2.0, [0.0, FRAC_PI_2]);
         let neck = at(chest, glam::Vec3::ZERO);
         assert!(
@@ -1670,7 +1681,7 @@ mod body_pose_tests {
             "{neck}"
         );
         // The cape, hung from the shoulders at the back, goes with the chest.
-        let upper = upper_body(Some(&posed)).unwrap();
+        let upper = upper_body(Some(&posed), &split).unwrap();
         let cape = [0.0, 0.0, 2.0, 0.1, 0.0, 0.0, 1.0, 1.0, 1.0];
         let carried = carried(upper, cape);
         let hem = glam::Vec3::new(0.0, 16.0, 1.0);
