@@ -68,6 +68,17 @@ pub trait ClientInputClientHost {
     #[access(ClientSetup)]
     fn mapping(&self, name: &str) -> Result<Option<KeyMapping>, TextFormError>;
     /// Side: client.
+    /// Whether the key or mouse button a vanilla mapping (`key.forward`, `key.jump`,
+    /// `key.attack`…) is currently bound to is physically held down. Follows the
+    /// player's current binding and ignores the toggle option, conflict context,
+    /// modifiers, and any [`ClientHost::set_mapping_down`] write. `Ok(None)` for a
+    /// mapping [`ClientHost::mapping`] does not answer for (a mod's own mappings are
+    /// read with [`ClientHost::is_down`]); `Ok(Some(false))` when bound to no key.
+    /// Returns [`LevelReadError::Unavailable`] when called in a phase where client
+    /// input is unavailable.
+    #[access(ClientSetup)]
+    fn mapping_physical_down(&self, name: &str) -> Result<Option<bool>, LevelReadError>;
+    /// Side: client.
     /// Every registered key mapping across Minecraft vanilla controls, Horizon built-ins,
     /// and loaded mods, with translated labels, current/default keys, modifiers, and conflict scenes.
     #[access(ClientSetup)]
@@ -78,6 +89,18 @@ pub trait ClientInputClientHost {
     /// Returns `false` if `owner`/`id` is unknown or `key` is not a valid key/mouse name.
     #[access(ClientSetup)]
     fn set_keybind(&mut self, owner: &str, id: &str, key: &str, modifiers: u32) -> bool;
+    /// Side: client.
+    /// The touch layout mode the player saved; the game always loads one,
+    /// defaulting when no file exists.
+    #[access(ClientSetup)]
+    fn touch_mode(&self) -> Option<TouchMode>;
+    /// Side: client.
+    /// The calling mod's touch buttons as the game merged them into the layout, with
+    /// effective placements for the current mode. A button whose key is unassigned
+    /// reads back as not visible; a button the merge dropped (a duplicate key, over
+    /// the 32-button cap, or a token the layout does not know) is not listed.
+    #[access(ClientSetup)]
+    fn touch_buttons(&self, mod_id: &str) -> Vec<TouchButtonView>;
     /// Side: client.
     /// Holds the vanilla gameplay mapping `key` down or lets it go (`KeyMapping.setDown`): the
     /// held state its key gives it, without the click a press adds. `key` is a mapping of the

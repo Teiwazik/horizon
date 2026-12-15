@@ -29,6 +29,7 @@ mod export_page;
 mod frame;
 mod game_tools;
 mod gamepad;
+mod gamescope;
 mod github_mods_page;
 mod glass_account;
 mod glass_home;
@@ -209,6 +210,8 @@ enum SelfUpdate {
 /// The last game the launcher started ended badly: what it left behind.
 #[derive(Clone)]
 struct Crash {
+    /// The game folder of the run that produced this crash.
+    home: std::path::PathBuf,
     /// The crash report the run wrote, if it wrote one.
     report: Option<std::path::PathBuf>,
     /// One line on what went wrong: the report's error, else how the process ended.
@@ -289,6 +292,9 @@ struct Launcher {
     long_list: cull::Cull,
     updates: Updates,
     checked: Option<Instant>,
+    /// An update check is in flight (its thread has not answered yet): the
+    /// Settings tiles say "Checking…" instead of the last check's outcome.
+    checking_updates: bool,
     update_error: Option<String>,
     self_update: SelfUpdate,
     self_update_hidden: bool,

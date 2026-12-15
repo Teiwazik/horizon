@@ -662,8 +662,9 @@ fails when:
   hook and generated helper numbering. A new host call may add its own guest forwarder: a wasm guest links a call
   by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
   after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
-  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; an existing
-  handler's stay as they were. Every other forwarder stays as it was.
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms. A new
+  method on an existing held object must add both its named import and the matching dispatch arm with a fresh
+  id for that receiver and method. Every existing view, forwarder and dispatch arm stays as it was.
 
 A generated registration line for a new `crates/horizon-mod-api/src/parts/<name>.rs` module is accepted with that new source file.
 
@@ -781,7 +782,7 @@ mechanical steps (checks, M1–M4) continue meanwhile. M5 and M6 started on 2026
 | M5 | Horizon's in-game parts (extras, cosmetics, emotes, Discord, Friends, ping, benchmark upload, official server) leave `horizon-client` for Horizon crates linked into the official build through platform hooks | client, client-lib → cosmetics, friends, telemetry, bench | started 2026-11-09 |
 | M6 | The engine crates stop depending on platform crates: the renderer's shader-pack, pack-format, HDR and theme code moves behind engine extension points; the mod host and agent control move to platform crates; controllers, splitscreen, replay recording and the UI page API move to platform crates on the engine's input-source, compositor and screen hooks; the launcher and `horizon-server` reach the engine through platform API (done, #13905) | the engine → platform and Horizon → engine exceptions | started 2026-11-09; HDR's part with NikitaMGrimm, below |
 | P | Optional, longer: gameplay into the portable crates. `Game` holds the world and its presentation (renderer, screens, particles, sound): split its state module by module, turn gameplay's direct particle and sound calls into level events as vanilla's server sends them, then move each clean module into `horizon-gameplay` (server side) or `horizon-client-gameplay` (client only) | | any time, small PRs |
-| R | The Horizon layer moves to its own repository and ships in every official download (the table above) | | after the split, Ludovic's call |
+| R | The Horizon layer moves to its own repository and ships in every official download (the table above) | | after the split, the council's call |
 
 HDR in M6: moving HDR behind engine extension points moves the frame pipeline (float targets, tone mapping,
 present). NikitaMGrimm leads HDR, so that part is planned with them and comes after HDR's step 5 (float targets on

@@ -569,6 +569,7 @@ pub struct RegistrationData {
     /// The same load-owned behavior owners that supply the game's default providers.
     capability_coverage: Option<fn(crate::ProvidedBy, &str, &str) -> bool>,
     block_entity_coverage: Option<fn(&str, &str) -> bool>,
+    entity_living: Option<fn(&str) -> bool>,
 }
 
 impl RegistrationData {
@@ -585,6 +586,7 @@ impl RegistrationData {
             runtime,
             capability_coverage: None,
             block_entity_coverage: None,
+            entity_living: None,
             registries: registries
                 .into_iter()
                 .map(|(name, ids)| (name, ids.into()))
@@ -609,6 +611,11 @@ impl RegistrationData {
     ) -> Self {
         self.capability_coverage = Some(coverage);
         self.block_entity_coverage = Some(block_entity_coverage);
+        self
+    }
+    /// Bind the game's pure living-entity-type predicate for registration-time family coverage.
+    pub fn with_entity_living(mut self, entity_living: fn(&str) -> bool) -> Self {
+        self.entity_living = Some(entity_living);
         self
     }
     fn registry(&self, name: &str) -> Option<Arc<[String]>> {
@@ -649,6 +656,12 @@ pub(crate) fn block_entity_covers(kind: &str, block: &str) -> bool {
     registration_data()
         .and_then(|data| data.block_entity_coverage)
         .is_some_and(|coverage| coverage(kind, block))
+}
+
+pub(crate) fn game_entity_type_is_living(id: &str) -> bool {
+    registration_data()
+        .and_then(|data| data.entity_living)
+        .is_some_and(|is_living| is_living(id))
 }
 /// Read-only view of the startup package inventory, shared: cloning it copies no package.
 // no wire: zero-byte phase token: decoding rebinds the installed package inventory rather than transferring entries.
@@ -1081,6 +1094,14 @@ pub trait WorldgenHost {
         value: &str,
     ) -> Option<crate::BlockState>;
 
+    /// `BlockState.getValue`: the value of property `key` on `state` as the block's state
+    /// definition spells it (`"north"`, `"true"`, `"3"`), or `None` when the block has no such
+    /// property, `state` is unknown, or this worldgen context has no block states at hand.
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        let _ = (state, key);
+        None
+    }
+
     /// `BlockState.is(TagKey)` for `block`: whether it is in the server's merged block tag
     /// `tag` as of its last resource load (start or `/reload`), the tags the live game's
     /// `LevelHost::block_in_tag` answers from. An unknown tag answers false; None before the
@@ -1100,6 +1121,7 @@ pub struct OwningWorldgen<'a> {
     registry: &'a dyn Fn(&str) -> Option<Arc<[String]>>,
     setting: &'a dyn Fn(&str, &str) -> Option<String>,
     state_with_property: &'a StateWithProperty<'a>,
+    state_property: Option<&'a StateProperty<'a>>,
     block_in_tag: Option<&'a BlockInTag<'a>>,
     mods: LoadedMods,
 }
@@ -1107,6 +1129,9 @@ pub struct OwningWorldgen<'a> {
 /// `BlockState.setValue` as the game answers it for [`OwningWorldgen`].
 type StateWithProperty<'a> =
     dyn Fn(crate::BlockState, &str, &str) -> Option<crate::BlockState> + 'a;
+
+/// `BlockState.getValue` as the game answers it for [`OwningWorldgen`].
+type StateProperty<'a> = dyn Fn(crate::BlockState, &str) -> Option<String> + 'a;
 
 /// `BlockState.is(TagKey)` as the game answers it for [`OwningWorldgen`].
 type BlockInTag<'a> = dyn Fn(crate::BlockKey, &str) -> Option<bool> + 'a;
@@ -1123,9 +1148,16 @@ impl<'a> OwningWorldgen<'a> {
             registry,
             setting,
             state_with_property,
+            state_property: None,
             block_in_tag: None,
             mods: LoadedMods::new(),
         }
+    }
+
+    /// The same context, answering `state_property` through `state_property`.
+    pub fn with_state_property(mut self, state_property: &'a StateProperty<'a>) -> Self {
+        self.state_property = Some(state_property);
+        self
     }
 
     /// The same context, answering `block_in_tag` through `block_in_tag`.
@@ -1152,6 +1184,9 @@ impl WorldgenHost for OwningWorldgen<'_> {
         value: &str,
     ) -> Option<crate::BlockState> {
         (self.state_with_property)(state, key, value)
+    }
+    fn state_property(&self, state: crate::BlockState, key: &str) -> Option<String> {
+        (self.state_property?)(state, key)
     }
     fn block_in_tag(&self, block: crate::BlockKey, tag: &str) -> Option<bool> {
         (self.block_in_tag?)(block, tag)
@@ -1272,6 +1307,23 @@ fn the_registration_context_lists_installed_packages_with_their_details() {
         assert_eq!(base.runtime(), None);
         assert!(context.mods().get("missing").is_none());
     });
+}
+
+#[test]
+fn owning_worldgen_reads_state_property_or_returns_none_when_unavailable() {
+    let state = crate::BlockState::from(crate::BlockStateRecord::new(crate::BlockKey(1), 2));
+    let bare = OwningWorldgen::new(&|_| None, &|_, _| None, &|_, _, _| None);
+    assert_eq!(bare.state_property(state, "facing"), None);
+
+    let read = |asked: crate::BlockState, key: &str| {
+        (asked == state && key == "facing").then(|| "south".to_owned())
+    };
+    let with_read = bare.with_state_property(&read);
+    assert_eq!(
+        with_read.state_property(state, "facing").as_deref(),
+        Some("south")
+    );
+    assert_eq!(with_read.state_property(state, "lit"), None);
 }
 
 #[test]

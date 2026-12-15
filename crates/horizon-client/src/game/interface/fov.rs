@@ -123,10 +123,16 @@ impl Game<'_> {
         let p = self.player.as_ref()?;
         let using = self.using.and_then(|(slot, ticks)| {
             let stack = self.stack_in(slot)?;
-            let item = match &*stack.item {
-                "minecraft:bow" => UseItem::Bow,
-                "minecraft:spyglass" => UseItem::Spyglass,
-                _ => UseItem::Other,
+            let item = if self
+                .items()
+                .get(&stack.item)
+                .is_some_and(|i| i.is("minecraft:bow"))
+            {
+                UseItem::Bow
+            } else if &*stack.item == "minecraft:spyglass" {
+                UseItem::Spyglass
+            } else {
+                UseItem::Other
             };
             Some((item, ticks as i32))
         });
@@ -149,19 +155,44 @@ impl Game<'_> {
             valid_fov_modifier(modifier, base)
         });
         let target = self.zoomed_fov_target(target);
+        let snap_eye_height = cfg!(feature = "horizon-extras")
+            && self.settings.extras.pvp.tweaks.sneak_snap;
         // A server's spectator camera on another entity: its eye height,
         // and its own field-of-view modifier when it is a player (vanilla's
         // `AbstractClientPlayer` branch), else 1; the zoom extra still
         // narrows it.
         if let Some(e) = self.spectated_camera_snapshot() {
-            let target = self
-                .camera_mob()
-                .and_then(spectated_player_fov)
-                .map_or(1.0, |player| {
-                    field_of_view_modifier(&player, first_person, effect)
-                });
-            self.view
-                .tick(Some(e.eye_height), self.zoomed_fov_target(target));
+            let player = self.camera_mob().and_then(|m| {
+                spectated_player_fov(m).map(|mut player| {
+                    // A content mod's bow (templated on `minecraft:bow`) narrows
+                    // the spectated view like a vanilla bow's draw.
+                    if m.extra.using_item > 0
+                        && m.extra
+                            .slot_stack(if m.extra.using_off_hand {
+                                horizon_items::equipment::OFFHAND
+                            } else {
+                                horizon_items::equipment::MAINHAND
+                            })
+                            .is_some_and(|s| {
+                                self.items()
+                                    .get(&s.item)
+                                    .is_some_and(|i| i.is("minecraft:bow"))
+                            })
+                        && let Some((item, _)) = &mut player.using
+                    {
+                        *item = UseItem::Bow;
+                    }
+                    player
+                })
+            });
+            let target = player.map_or(1.0, |player| {
+                field_of_view_modifier(&player, first_person, effect)
+            });
+            self.view.tick_with_eye_height(
+                Some(e.eye_height),
+                self.zoomed_fov_target(target),
+                snap_eye_height,
+            );
             return;
         }
         let eye = self.player.as_ref().map(|p| {
@@ -171,7 +202,7 @@ impl Game<'_> {
                 p.dimensions.eye_height
             }
         });
-        self.view.tick(eye, target);
+        self.view.tick_with_eye_height(eye, target, snap_eye_height);
     }
     /// The player's `deathTime` while dead or dying: whole ticks counted by
     /// `LivingEntity.tickDeath`, so `deathTime + partialTicks` in

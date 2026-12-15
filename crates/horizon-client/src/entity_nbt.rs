@@ -285,6 +285,18 @@ struct Base<'a> {
     on_ground: bool,
     fall_distance: f64,
 }
+fn numeric_i64(t: &Tag) -> Option<i64> {
+    match t {
+        Tag::Byte(v) => Some(i64::from(*v)),
+        Tag::Short(v) => Some(i64::from(*v)),
+        Tag::Int(v) => Some(i64::from(*v)),
+        Tag::Long(v) => Some(*v),
+        // `FloatTag`/`DoubleTag` intValue floors before narrowing.
+        Tag::Float(v) => Some(i64::from(f32::from_bits(*v).floor() as i32)),
+        Tag::Double(v) => Some(i64::from(f64::from_bits(*v).floor() as i32)),
+        _ => None,
+    }
+}
 impl Base<'_> {
     fn tag(&self, raw: Option<&Tag>) -> Tag {
         let mut tag = match raw {
@@ -321,6 +333,21 @@ impl Base<'_> {
                 ("PortalCooldown", Tag::Int(0)),
             ] {
                 map.entry(key.into()).or_insert(value);
+            }
+            // Vanilla saves these from typed fields (getShortOr/getIntOr on
+            // load): a raw value of another numeric type is rewritten in
+            // the field's own type, wrapping on narrowing.
+            for key in ["Fire", "Air"] {
+                if let Some(v) = map.get_mut(&horizon_core::nbt::JavaString::from(key))
+                    && let Some(n) = numeric_i64(v)
+                {
+                    *v = Tag::Short(n as i16);
+                }
+            }
+            if let Some(v) = map.get_mut(&horizon_core::nbt::JavaString::from("PortalCooldown"))
+                && let Some(n) = numeric_i64(v)
+            {
+                *v = Tag::Int(n as i32);
             }
         }
         let no_gravity = flag(&tag, "NoGravity");
@@ -1150,7 +1177,7 @@ pub fn mob_to_nbt(
                 );
             }
             if id == "minecraft:piglin" {
-                crate::mobs::piglin::write_guarded_anger(m, map);
+                crate::mobs::piglin::write_brain(m, map);
                 // InventoryCarrier.writeInventoryToTag.
                 map.insert(
                     "Inventory".into(),
@@ -1228,7 +1255,8 @@ pub fn mob_to_nbt(
             }
         }
         "minecraft:bat" => {
-            map.insert("BatFlags".into(), Tag::Byte(i8::from(m.extra.flag)));
+            // Bat.addAdditionalSaveData
+            map.insert("BatFlags".into(), Tag::Byte(m.extra.bat_flags));
         }
         "minecraft:turtle" => {
             map.insert("has_egg".into(), Tag::Byte(i8::from(m.extra.flag)));
@@ -1627,10 +1655,31 @@ pub fn mob_to_nbt(
             .iter()
             .any(|t| text(t.get("id")).as_deref() == Some(attr_id.as_str()))
         {
-            list.push(Tag::compound([
-                ("id", string(&attr_id)),
-                ("base", Tag::Double(base.to_bits())),
-            ]));
+            // `AttributeMap.pack`'s order for the instances construction
+            // makes: in `Attr::ALL` order among the known attributes
+            // (movement_speed before armor), not appended after them.
+            let made = crate::mobs::finalize::Attr::ALL
+                .iter()
+                .position(|a| *a == attr)
+                .unwrap_or(usize::MAX);
+            let at = list
+                .iter()
+                .position(|t| {
+                    let name = text(t.get("id")).unwrap_or_default();
+                    let name = name.strip_prefix("minecraft:").unwrap_or(&name);
+                    crate::mobs::finalize::Attr::ALL
+                        .iter()
+                        .position(|a| a.name() == name)
+                        .is_some_and(|i| i > made)
+                })
+                .unwrap_or(list.len());
+            list.insert(
+                at,
+                Tag::compound([
+                    ("id", string(&attr_id)),
+                    ("base", Tag::Double(base.to_bits())),
+                ]),
+            );
         }
         map.insert("attributes".into(), Tag::List(list));
     }
@@ -2379,8 +2428,8 @@ fn mob_from_nbt_at(
         _ => 0,
     };
     if m.species() == crate::mobs::Species::Bat {
-        // Bat.readAdditionalSaveData: BatFlags bit 0, resting.
-        m.extra.flag = number(tag.get("BatFlags")).unwrap_or(0) & 1 != 0;
+        // Bat.readAdditionalSaveData
+        m.extra.bat_flags = tag.get("BatFlags").and_then(int_value).unwrap_or(0) as i8;
     }
     if m.species() == crate::mobs::Species::Creeper {
         m.extra.charged = flag(tag, "powered");
@@ -2414,10 +2463,13 @@ fn mob_from_nbt_at(
             | crate::mobs::Species::PiglinBrute
             | crate::mobs::Species::Hoglin
     ) {
+        if tag.get("Brain").is_some() {
+            crate::mobs::piglin::delay_sensors(&mut m);
+        }
         m.extra.flag2 = flag(tag, "IsImmuneToZombification");
         m.extra.counter2 = number(tag.get("TimeInOverworld")).unwrap_or(0) as i32;
         if m.species() == crate::mobs::Species::Piglin {
-            crate::mobs::piglin::read_guarded_anger(&mut m, tag);
+            crate::mobs::piglin::read_brain(&mut m, tag);
         }
         if m.species() == crate::mobs::Species::Hoglin {
             m.extra.cannot_be_hunted = flag(tag, "CannotBeHunted");
@@ -2964,6 +3016,13 @@ fn item_entity_to_nbt_saved(e: &ItemEntity, uuid: [i32; 4], raw: Option<&Tag>, i
     } else if let Tag::Compound(map) = &mut tag {
         map.remove(&"Owner".into());
     }
+    // Entity.saveWithoutId writes NoGravity from the live flag, only when set: a
+    // loaded raw copy must not outlive a flag cleared since.
+    if e.no_gravity {
+        put(&mut tag, "NoGravity", Tag::Byte(1));
+    } else if let Tag::Compound(map) = &mut tag {
+        map.remove(&"NoGravity".into());
+    }
     tag
 }
 /// `PrimedTnt.readAdditionalSaveData`: `explosion_power`, 4 by default and
@@ -3175,7 +3234,7 @@ pub fn ominous_item_spawner_from_nbt(tag: &Tag) -> Option<(crate::items::ItemSta
     Some((item, position(tag)?, after))
 }
 
-/// `ExperienceOrb`: Fire, Health, Age, Value, Count.
+/// `ExperienceOrb.addAdditionalSaveData`: Health, Age and Value narrow to shorts.
 pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
     let base = Base {
         id: "minecraft:experience_orb",
@@ -3191,7 +3250,7 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
         ("Fire", Tag::Short(o.fire_ticks as i16)),
         ("Health", Tag::Short(o.health as i16)),
         ("Air", Tag::Short(o.air as i16)),
-        ("Age", Tag::Short(o.age.min(i16::MAX as u32) as i16)),
+        ("Age", Tag::Short(o.age as i16)),
         ("Value", Tag::Short(o.value as i16)),
         ("Count", Tag::Int(o.count.min(i32::MAX as u32) as i32)),
     ] {
@@ -3203,7 +3262,7 @@ pub fn orb_to_nbt(o: &ExperienceOrb, uuid: [i32; 4]) -> Tag {
     }
     tag
 }
-/// One orb with its merged `Count`.
+/// `ExperienceOrb.readAdditionalSaveData`: one orb with its merged `Count`.
 pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
     let Some(position) = position(tag) else {
         return Vec::new();
@@ -3221,9 +3280,9 @@ pub fn orbs_from_nbt(tag: &Tag) -> Vec<ExperienceOrb> {
         position,
         previous: position,
         velocity: motion(tag),
-        // `getShortOr("Value", 0)`, unclamped.
+        // `getShortOr` narrows numeric tags before widening the signed short.
         value: tag.get("Value").and_then(int_value).unwrap_or(0) as i16 as i32,
-        age: number(tag.get("Age")).unwrap_or(0).max(0) as u32,
+        age: tag.get("Age").and_then(int_value).unwrap_or(0) as i16 as i32,
         on_ground: flag(tag, "OnGround"),
         count,
         ticks: 0,
@@ -3302,7 +3361,7 @@ pub fn arrow_to_nbt(
     }
     // `Projectile.addAdditionalSaveData`: the actual decoded predicate,
     // never a stale source compound or the pickup item's component patch.
-    if let Some(predicate) = &a.can_break {
+    if let Some(predicate) = &p.can_break {
         put(&mut tag, "can_break", predicate.clone());
     }
     if p.left_owner {
@@ -3364,16 +3423,9 @@ pub fn arrow_from_nbt(
     a.has_been_shot = flag(tag, "HasBeenShot");
     // `Projectile.readAdditionalSaveData`: one block predicate or a nonempty
     // list. Unsupported conjuncts remain saved, but cannot grant permission.
-    a.can_break = tag
+    p.can_break = tag
         .get("can_break")
-        .filter(|predicate| match predicate {
-            Tag::Compound(_) => true,
-            Tag::List(list) => {
-                !list.is_empty() && list.iter().all(|p| matches!(p, Tag::Compound(_)))
-            }
-            _ => false,
-        })
-        .cloned();
+        .and_then(crate::projectiles::can_break_predicate);
     a.spectral = spectral;
     // `SpectralArrow.readAdditionalSaveData`: absent Duration defaults to 200.
     if spectral {
@@ -3437,11 +3489,14 @@ pub fn fireball_to_nbt(
     Some(tag)
 }
 
-/// `Projectile.addAdditionalSaveData`: Owner, LeftOwner only when set, and
-/// the explicit HasBeenShot flag.
+/// `Projectile.addAdditionalSaveData`: Owner, LeftOwner only when set, the
+/// explicit HasBeenShot flag, and the can_break predicate when one is set.
 fn put_projectile(tag: &mut Tag, p: &Projectile, owner: Option<[i32; 4]>) {
     if let Tag::Compound(map) = tag {
         map.remove(&"LeftOwner".into());
+        // The predicate is written from the live field only, never kept
+        // from the compound it was loaded out of.
+        map.remove(&"can_break".into());
     }
     if p.left_owner {
         put(tag, "LeftOwner", Tag::Byte(1));
@@ -3451,6 +3506,9 @@ fn put_projectile(tag: &mut Tag, p: &Projectile, owner: Option<[i32; 4]>) {
         put(tag, "NoGravity", Tag::Byte(1));
     }
     put(tag, "HasBeenShot", Tag::Byte(i8::from(p.has_been_shot)));
+    if let Some(predicate) = &p.can_break {
+        put(tag, "can_break", predicate.clone());
+    }
     if let Some(owner) = owner {
         put(tag, "Owner", Tag::IntArray(owner.to_vec()));
     }
@@ -3580,6 +3638,10 @@ pub fn throwable_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Project
     [p.yaw, p.pitch] = rotation(tag);
     p.left_owner = flag(tag, "LeftOwner");
     p.has_been_shot = flag(tag, "HasBeenShot");
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     p.owner_uuid = owner;
     p.no_gravity = flag(tag, "NoGravity");
     load_projectile_entity_fields(&mut p, tag);
@@ -3635,6 +3697,10 @@ pub fn spit_or_bullet_from_nbt(
     p.velocity = motion(tag);
     [p.yaw, p.pitch] = rotation(tag);
     p.owner_uuid = owner;
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     projectile_fields::load_projectile_flags_and_entity_fields(&mut p, tag);
     p.on_ground = flag(tag, "OnGround");
     Some(p)
@@ -3729,6 +3795,10 @@ pub fn fireball_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<Projecti
     [p.yaw, p.pitch] = rotation(tag);
     p.left_owner = flag(tag, "LeftOwner");
     p.has_been_shot = flag(tag, "HasBeenShot");
+    // `Projectile.readAdditionalSaveData`'s can_break.
+    p.can_break = tag
+        .get("can_break")
+        .and_then(crate::projectiles::can_break_predicate);
     p.owner_uuid = owner;
     p.no_gravity = flag(tag, "NoGravity");
     if projectile_fields::keeps_entity_fields(&p) {
@@ -3763,6 +3833,8 @@ pub struct RocketNbt {
     pub rotation: [f32; 2],
     /// `Projectile.hasBeenShot`: false until its first tick posts `projectile_shoot`.
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`, saved as the top-level `can_break` key.
+    pub can_break: Option<Tag>,
     /// `Entity.isSilent`: no launch sound.
     pub silent: bool,
     /// `Entity.load`'s `Fire` (remaining fire ticks).
@@ -3785,6 +3857,10 @@ pub fn firework_rocket_from_nbt(tag: &Tag, player: Option<[i32; 4]>) -> Option<R
         on_ground: flag(tag, "OnGround"),
         rotation: rotation(tag),
         has_been_shot: flag(tag, "HasBeenShot"),
+        // `Projectile.readAdditionalSaveData`'s can_break.
+        can_break: tag
+            .get("can_break")
+            .and_then(crate::projectiles::can_break_predicate),
         silent: flag(tag, "Silent"),
         fire_ticks: number(tag.get("Fire")).unwrap_or(0) as i16 as i32,
         fall_distance: float(tag.get("fall_distance")).unwrap_or(0.0),
@@ -3806,6 +3882,8 @@ pub struct RocketSave<'a> {
     /// `Entity.onGround`, from the rocket's last `Entity.move`.
     pub on_ground: bool,
     pub has_been_shot: bool,
+    /// `Projectile.canBreak`: written only when set.
+    pub can_break: Option<&'a Tag>,
     /// `Entity.remainingFireTicks`, the saved `Fire`.
     pub fire_ticks: i32,
     /// `Entity.fallDistance`.
@@ -3822,6 +3900,12 @@ pub fn firework_rocket_to_nbt(r: &RocketSave, uuid: [i32; 4], raw: Option<&Tag>)
         fall_distance: r.fall_distance,
     }
     .tag(raw);
+    if let Tag::Compound(map) = &mut tag {
+        map.remove(&"can_break".into());
+    }
+    if let Some(predicate) = r.can_break {
+        put(&mut tag, "can_break", predicate.clone());
+    }
     for (key, value) in [
         ("Life", Tag::Int(r.life)),
         ("LifeTime", Tag::Int(r.lifetime)),
@@ -3925,8 +4009,8 @@ pub fn cushion_to_nbt(c: &Cushion, uuid: [i32; 4], raw: Option<&Tag>) -> Tag {
         id: "minecraft:cushion",
         uuid,
         position: c.position,
-        motion: Vec3::ZERO,
-        // The cushion never turns: its saved pitch is the one it was loaded with.
+        // `BlockAttachedEntity.tick` leaves the loaded motion and pitch alone.
+        motion: raw.map_or(Vec3::ZERO, loaded_motion),
         rotation: [c.yaw, raw.map_or(0.0, |t| loaded_rotation(t)[1])],
         on_ground,
         fall_distance,
@@ -4062,6 +4146,30 @@ pub fn armor_stand_to_nbt(a: &ArmorStand, uuid: [i32; 4], raw: Option<&Tag>) -> 
     if let Tag::Compound(map) = &mut tag {
         a.equipment.store(map);
     }
+    // LivingEntity.addAdditionalSaveData: `active_effects` only when there
+    // are any. (Hidden chains are not modeled on stands.)
+    if let Tag::Compound(map) = &mut tag {
+        if a.effects.is_empty() {
+            map.remove(&horizon_core::nbt::JavaString::from("active_effects"));
+        } else {
+            let effects = a.effects.iter().map(|effect| {
+                let mut e = vec![("id", string(crate::brewing::namespaced(effect.id)))];
+                if effect.amplifier != 0 {
+                    e.push((
+                        "amplifier",
+                        Tag::Byte(effect.amplifier.clamp(0, 255) as u8 as i8),
+                    ));
+                }
+                e.push(("duration", Tag::Int(effect.duration)));
+                if a.hidden_effects.contains(&effect.id) {
+                    e.push(("show_particles", Tag::Byte(0)));
+                }
+                e.push(("show_icon", Tag::Byte(i8::from(effect.show_icon))));
+                Tag::compound(e)
+            });
+            map.insert("active_effects".into(), Tag::List(effects.collect()));
+        }
+    }
     put(&mut tag, "DisabledSlots", Tag::Int(a.disabled_slots));
     for (key, value) in [
         ("Small", a.small),
@@ -4167,6 +4275,7 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
     let rot = rotation(tag);
     let mut a = ArmorStand::new(id, position(tag)?, rot[0]);
     a.pitch = normalize_pitch(rot[1]);
+    a.previous_pitch = a.pitch;
     a.enchantment_fall_distance = float(tag.get("fall_distance")).unwrap_or(0.0);
     // AttributeMap.load makes an instance for each saved attribute.
     a.speed_instance = matches!(tag.get("attributes"), Some(Tag::List(list))
@@ -4191,6 +4300,27 @@ pub fn armor_stand_from_nbt(tag: &Tag, id: u32) -> Option<ArmorStand> {
         a.equipment = horizon_items::equipment::Equipment::read(eq);
     }
     a.live.load(tag.get("attributes"), |_| true);
+    // LivingEntity.readAdditionalSaveData: the saved `active_effects`, the
+    // last entry of an effect winning (hidden chains are not modeled).
+    if let Some(Tag::List(effects)) = tag.get("active_effects") {
+        for e in effects {
+            let Some(def) = text(e.get("id")).and_then(|id| crate::brewing::effect(&id)) else {
+                continue;
+            };
+            let effect = crate::brewing::namespaced(def.id);
+            let duration = number(e.get("duration")).unwrap_or(0) as i32;
+            let amplifier = saved_amplifier(e);
+            let particles = number(e.get("show_particles")) != Some(0);
+            let mut stored = crate::mobs::StoredEffect::new(effect, duration, amplifier);
+            stored.show_icon = number(e.get("show_icon")).map_or(particles, |v| v != 0);
+            a.effects.retain(|x| x.id != effect);
+            a.effects.push(stored);
+            a.hidden_effects.retain(|h| *h != effect);
+            if !particles {
+                a.hidden_effects.push(effect);
+            }
+        }
+    }
     a.small = flag(tag, "Small");
     a.show_arms = flag(tag, "ShowArms");
     a.disabled_slots = number(tag.get("DisabledSlots")).unwrap_or(0) as i32;
@@ -5066,6 +5196,33 @@ mod mob_hidden_speed_tests {
             Some(&Tag::Int(200)),
             "real decoder must retain weaker duration without raw input"
         );
+    }
+    #[test]
+    fn base_fields_save_with_their_vanilla_tag_types() {
+        let raw = horizon_core::nbt::parse_snbt("{Fire:40000,Air:-1,PortalCooldown:0b}")
+            .unwrap()
+            .0;
+        let base = Base {
+            id: "minecraft:pig",
+            uuid: [202, 0, 0, 1],
+            position: horizon_core::geometry::Vec3::new(2.5, 200.0, 4.5),
+            motion: horizon_core::geometry::Vec3::ZERO,
+            rotation: [0.0, 0.0],
+            on_ground: false,
+            fall_distance: 0.0,
+        };
+        let tag = base.tag(Some(&raw));
+        assert_eq!(tag.get("Fire"), Some(&Tag::Short(-25536)));
+        assert_eq!(tag.get("Air"), Some(&Tag::Short(-1)));
+        assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(0)));
+        // A negative fractional float floors (FloatTag.intValue), it does
+        // not round toward zero.
+        let raw = horizon_core::nbt::parse_snbt("{Fire:-1.5f,PortalCooldown:-1.5}")
+            .unwrap()
+            .0;
+        let tag = base.tag(Some(&raw));
+        assert_eq!(tag.get("Fire"), Some(&Tag::Short(-2)));
+        assert_eq!(tag.get("PortalCooldown"), Some(&Tag::Int(-2)));
     }
     // Added after the frozen old proof: modeled mutation and stale raw controls.
     #[test]

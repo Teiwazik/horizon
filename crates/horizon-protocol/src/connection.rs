@@ -9,7 +9,7 @@
 use crate::{Error, Result, buf::Reader, crypto::Cfb8, frame};
 use std::{
     io::{Read, Write},
-    net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{Shutdown, SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -46,6 +46,18 @@ impl Stream {
                 Ok(())
             }
             Self::Detached => Ok(()),
+        }
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(timeout),
+            Self::Memory(_) | Self::Detached => Ok(()),
+        }
+    }
+    fn write_timeout(&self) -> std::io::Result<Option<Duration>> {
+        match self {
+            Self::Tcp(s) => s.write_timeout(),
+            Self::Memory(_) | Self::Detached => Ok(None),
         }
     }
     fn shutdown(&self) {
@@ -98,6 +110,11 @@ pub struct Counters {
     pub bytes_in: AtomicI64,
     pub bytes_out: AtomicI64,
 }
+
+/// Above this capacity a drained reader gives its buffer back instead of retaining
+/// the peak of the largest burst for the connection's life (the next fill resizes
+/// from empty as usual).
+const RELEASE_CAPACITY: usize = 1 << 20;
 
 pub struct ConnReader {
     memory: bool,
@@ -185,10 +202,7 @@ fn configure_stream(stream: &TcpStream) -> Result<()> {
 
 impl Connection {
     pub fn connect(host: &str, port: u16, timeout: Duration) -> Result<Self> {
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| Error::unknown_host(host, Some(&e)))?
-            .collect();
+        let addrs = crate::resolver::resolve_addresses(host, port)?;
         Self::connect_addresses(host, addrs, timeout)
     }
     /// Connect through Minecraft's SRV redirect. Status requests still use the
@@ -545,7 +559,15 @@ impl ConnReader {
         }
         let frame = self.start + prefix..self.start + wanted;
         self.start = frame.end;
-        Ok(match self.packet(frame, keep_frame)? {
+        let packet = self.packet(frame, keep_frame)?;
+        if self.start == self.end && self.buffer.capacity() > RELEASE_CAPACITY {
+            // Drained after a burst: give the peak-sized buffer back. The packet owns
+            // its bytes, so nothing unconsumed is lost by resetting to empty.
+            self.buffer.clear();
+            self.buffer.shrink_to_fit();
+            (self.start, self.end) = (0, 0);
+        }
+        Ok(match packet {
             Some(packet) => {
                 self.counters.received.fetch_add(1, Ordering::Relaxed);
                 Next::Packet(packet)
@@ -867,6 +889,12 @@ impl ConnWriter {
         self.counters
             .bytes_out
             .fetch_add((out.len() - at) as i64, Ordering::Relaxed);
+    }
+    pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        Ok(self.stream.set_write_timeout(timeout)?)
+    }
+    pub fn write_timeout(&self) -> Result<Option<Duration>> {
+        Ok(self.stream.write_timeout()?)
     }
     pub fn shutdown(&self) {
         self.stream.shutdown();
@@ -1235,6 +1263,130 @@ mod tests {
             connection.reader.counters.received.load(Ordering::Relaxed),
             2
         );
+    }
+
+    #[test]
+    fn a_drained_reader_releases_a_burst_sized_buffer() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let big: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let mut body = vec![0xac, 0x02]; // Packet id 300, two-byte VarInt.
+        body.extend_from_slice(&big);
+        let framed = frame::encode(&body, None).unwrap();
+        assert!(framed.len() > (1 << 20));
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert!(
+            connection.reader.buffer.capacity() > (1 << 20),
+            "the burst was buffered whole"
+        );
+        assert_eq!(connection.reader.buffered().unwrap(), Some((300, big)));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            0,
+            "a drained burst buffer is released, not retained for the connection's life"
+        );
+        // The next frame after the release still decodes byte for byte.
+        let small = frame::encode(&[7, 9, 8], None).unwrap();
+        let mut small_input = &small[..];
+        while connection.reader.read_from(&mut small_input).unwrap() > 0 {}
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+    }
+
+    #[test]
+    fn a_buffer_at_or_below_the_release_capacity_is_kept_when_drained() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let body: Vec<u8> = std::iter::once(42)
+            .chain((0..256_000).map(|i| (i % 251) as u8))
+            .collect();
+        let framed = frame::encode(&body, None).unwrap();
+        assert!(framed.len() <= (1 << 20));
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > 0 && capacity <= RELEASE_CAPACITY, "{capacity}");
+        assert_eq!(
+            connection
+                .reader
+                .buffered()
+                .unwrap()
+                .map(|(id, p)| (id, p.len())),
+            Some((42, 256_000))
+        );
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "at or below the release capacity a drained buffer is kept"
+        );
+    }
+
+    #[test]
+    fn a_partially_consumed_buffer_is_not_released() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        let big: Vec<u8> = (0..(1 << 20)).map(|i| (i % 251) as u8).collect();
+        let mut body = vec![0xac, 0x02];
+        body.extend_from_slice(&big);
+        let mut framed = frame::encode(&body, None).unwrap();
+        framed.extend(frame::encode(&[7, 9, 8], None).unwrap());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        let capacity = connection.reader.buffer.capacity();
+        assert!(capacity > (1 << 20), "the burst was buffered whole");
+        assert_eq!(connection.reader.buffered().unwrap(), Some((300, big)));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            capacity,
+            "unconsumed bytes remain, so the buffer is kept"
+        );
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
+        assert_eq!(
+            connection.reader.buffer.capacity(),
+            0,
+            "once the last buffered packet is taken the burst buffer is released"
+        );
+    }
+
+    #[test]
+    fn releasing_the_buffer_does_not_disturb_decryption() {
+        let (pipe, _peer) = Pipe::pair();
+        let mut connection = Connection::local(pipe);
+        connection.reader.memory = false;
+        connection.reader.threshold = Some(256);
+        connection.reader.decrypt = Some(Cfb8::new(&[7; 16], &[9; 16]));
+        let mut writer = writer(true);
+        // Incompressible, so the framed contents themselves pass the release capacity.
+        let mut seed = 0x1234_5678u32;
+        let payload: Vec<u8> = (0..(1 << 20) + 4096)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        let mut body = vec![42u8];
+        body.extend_from_slice(&payload);
+        let contents = writer.contents(&body).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        assert!(framed.len() > (1 << 20), "{}", framed.len());
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert!(connection.reader.buffer.capacity() > (1 << 20));
+        assert_eq!(connection.reader.buffered().unwrap(), Some((42, payload)));
+        assert_eq!(connection.reader.buffer.capacity(), 0);
+        // The cipher state is not in the buffer: the next encrypted packet still reads.
+        let contents = writer.contents(&[7, 9, 8]).unwrap();
+        let mut framed = Vec::new();
+        writer.frame_into(&contents, &mut framed);
+        let mut input = &framed[..];
+        while connection.reader.read_from(&mut input).unwrap() > 0 {}
+        assert_eq!(connection.reader.buffered().unwrap(), Some((7, vec![9, 8])));
     }
 
     #[test]

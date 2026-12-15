@@ -8,6 +8,7 @@ use horizon_client::{
     mobs::{Damage, DamageKind, MobEvent, NamedDamage, Who, finalize, spawn_rules},
     text::{self, Text},
 };
+use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
 use horizon_core::random::RandomSource;
 use horizon_protocol::packets::play::{self, Clientbound as C};
@@ -384,7 +385,10 @@ impl Game<'_> {
             Target::Mob(id) => {
                 let attacker = cause.or(by).and_then(|t| match t {
                     Target::Player | Target::Guest(_) => Some(Who::Player),
-                    Target::Mob(i) => Some(Who::Mob(i)),
+                    // An armor stand is a LivingEntity attacker: it is
+                    // recorded like a mob (shared entity id namespace), so
+                    // the victim saves its UUID as last_hurt_by_mob.
+                    Target::Mob(i) | Target::Stand(i) => Some(Who::Mob(i)),
                     _ => None,
                 });
                 let attacker_species = match attacker {
@@ -736,6 +740,7 @@ impl Game<'_> {
             }
             hurt
         });
+        self.settle_creaking_hurt(id);
         // `getDamageAfterMagicAbsorb` and `actuallyHurt` credit the causing `ServerPlayer`
         // (`by <player>`), the player in place here, with what Resistance and absorption took.
         if damage.attacker == Some(Who::Player) {
@@ -1493,6 +1498,19 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            // `getAttributeInstance` creates the instance before
+                            // the remove fails: materialize it so a save packs it.
+                            if removed == Some(false)
+                                && let Some(base) = self.player.as_mut().and_then(|p| {
+                                    p.attributes.value(Some(key.clone()), ValueKind::Base).ok()
+                                })
+                            {
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(text_error(
                                 "commands.attribute.failed.no_modifier",
                                 &[
@@ -1680,6 +1698,18 @@ impl Game<'_> {
                             AttributeWrite::Remove(modifier_id.clone()),
                         );
                         if removed != Some(true) {
+                            if removed == Some(false) {
+                                let base = self
+                                    .mobs
+                                    .iter()
+                                    .find(|m| m.id == mob_id)
+                                    .map_or(0.0, |m| finalize::made_base(m, attr));
+                                let _ = self.write_attribute(
+                                    target,
+                                    attribute,
+                                    AttributeWrite::Base(base),
+                                );
+                            }
                             return Err(no_modifier);
                         }
                         Ok(Some((
@@ -1771,6 +1801,36 @@ impl Game<'_> {
                 .mobs
                 .iter()
                 .any(|m| m.id == id && m.species() == horizon_client::mobs::Species::SulfurCube)
+    }
+    /// The base of `attribute` on the target's live map (the record the
+    /// save packs), for a mob or an armor stand: a loaded base there beats
+    /// the command map's supplier default. None for other targets, or when
+    /// the type has no such attribute.
+    fn live_attribute_base(&self, target: Target, attribute: &str) -> Option<f64> {
+        let catalog = self.motion.attributes.clone();
+        match target {
+            Target::Mob(id) => {
+                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
+                m.extra.live.read(
+                    &catalog,
+                    &m.kind.id,
+                    attribute,
+                    ValueKind::Base,
+                    || {
+                        crate::entity_nbt::attribute_entries(m)
+                            .into_iter()
+                            .map(|(_, entry)| entry)
+                            .collect()
+                    },
+                )
+            }
+            Target::Stand(id) => {
+                let a = self.armor_stands.iter().find(|a| a.id == id)?;
+                a.live
+                    .read(&catalog, "minecraft:armor_stand", attribute, ValueKind::Base, Vec::new)
+            }
+            _ => None,
+        }
     }
     /// AttributeCommand on a living entity through its generic attribute map.
     fn generic_attribute(
@@ -1906,8 +1966,20 @@ impl Game<'_> {
                 )
             }
             "attribute.modifier.remove" => {
+                // The command map starts from supplier defaults; a loaded
+                // non-default base lives on the live map the save packs, so
+                // the materialized instance takes its base from there.
+                let cmd_base = map.base_value(key).unwrap_or(0.0);
+                let base = self
+                    .live_attribute_base(target, attribute)
+                    .unwrap_or(cmd_base);
                 let write = AttributeWrite::Remove(modifier_id.to_owned());
-                if self.write_attribute(target, attribute, write) != Some(true) {
+                let removed = self.write_attribute(target, attribute, write);
+                if removed != Some(true) {
+                    if removed == Some(false) {
+                        let _ =
+                            self.write_attribute(target, attribute, AttributeWrite::Base(base));
+                    }
                     return Err(no_modifier());
                 }
                 (
@@ -2526,7 +2598,8 @@ impl Game<'_> {
                     TeleportMotion::Stop,
                 )?
             {
-                self.teleport_to(t, to, None, false);
+                // SpreadPlayersCommand passes resetCamera=true.
+                self.teleport_to(t, to, None, false, true);
                 self.teleport_stops(t);
             }
             let closest = points
@@ -2563,9 +2636,7 @@ impl Game<'_> {
     fn spread_spawn_y(&mut self, p: [f64; 2], max_y: i32) -> Option<i32> {
         let (x, z) = (p[0].floor() as i32, p[1].floor() as i32);
         let chunk = (x >> 4, z >> 4);
-        // Level.isInValidBoundsHorizontal checks ChunkPyramid.MAX_CHUNK_COORDINATE_VALUE.
-        const MAX_CHUNK_COORDINATE: i32 = 2_097_061;
-        if chunk.0.abs().max(chunk.1.abs()) > MAX_CHUNK_COORDINATE {
+        if !horizon_client::streaming::chunk_pos_is_valid(chunk.0, chunk.1) {
             return None;
         }
         if !self.streaming.load_full_chunk(&mut self.world, chunk) {
@@ -2640,11 +2711,11 @@ fn text_error(key: &str, args: &[Text]) -> horizon_client::command::CommandError
 pub(super) fn look_at(from: [f64; 3], to: [f64; 3]) -> [f32; 2] {
     let (dx, dy, dz) = (to[0] - from[0], to[1] - from[1], to[2] - from[2]);
     let horizontal = (dx * dx + dz * dz).sqrt();
-    // `Entity.lookAt` turns radians to degrees with the float constant
-    // `57.2957763671875`, not `Math.toDegrees`.
-    let pitch = wrap_degrees((-(dy.atan2(horizontal) * 57.295_776_367_187_5)) as f32);
-    let yaw = (dz.atan2(dx) * 57.295_776_367_187_5) as f32 - 90.0;
-    [wrap_degrees(yaw), pitch]
+    // `Entity.lookAt`: `Mth.atan2` times the folded `Mth.RAD_TO_DEG`, cast
+    // to float, then `Mth.wrapDegrees`, as `CommandSourceStack.facing` does.
+    let pitch = wrap_degrees(-trig::atan2_degrees(dy, horizontal));
+    let yaw = wrap_degrees(trig::atan2_degrees(dz, dx) - 90.0);
+    [yaw, pitch]
 }
 
 #[path = "attribute_gear.rs"]
@@ -2803,7 +2874,12 @@ mod tests {
     fn a_liquid_ground_is_unsafe_for_spreadplayers_even_in_the_teleport_tag() {
         assert!(!spread_position_safe("minecraft:water", 63, 64, true));
         assert!(!spread_position_safe("minecraft:lava", 63, 64, true));
-        assert!(!spread_position_safe("minecraft:bubble_column", 63, 64, true));
+        assert!(!spread_position_safe(
+            "minecraft:bubble_column",
+            63,
+            64,
+            true
+        ));
         assert!(spread_position_safe("minecraft:stone", 63, 64, true));
         assert!(!spread_position_safe("minecraft:stone", 63, 64, false));
         assert!(!spread_position_safe("minecraft:stone", 64, 64, true));
@@ -3289,7 +3365,10 @@ mod vehicle_damage_command_tests {
 
 impl Game<'_> {
     /// `PoiTypes`: the point of interest type of a block state.
-    pub(super) fn poi_type(&self, state: horizon_world::registry::BlockStateId) -> Option<&str> {
+    pub(in crate::game) fn poi_type(
+        &self,
+        state: horizon_world::registry::BlockStateId,
+    ) -> Option<&str> {
         let table = &self.stations().professions;
         let state = self.pack.assets.registry.state(state)?;
         table.pois.name(table.pois.classify(state)?)

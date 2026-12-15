@@ -42,6 +42,38 @@ impl Game<'_> {
         let abgr = horizon_client::hud_layout::abgr;
         batch.fill_gradient(&self.gui.atlas, (x, y, w, h), abgr(top), abgr(bottom));
     }
+    /// Coloured triangles for [`mod_api::DrawContext::triangles`]: each corner carries its own
+    /// straight-alpha ARGB colour, translated by `translation`. Any non-finite corner before or
+    /// after translation refuses the whole call without drawing partial geometry.
+    pub(super) fn native_triangles(
+        &self,
+        batch: &mut HudBatch,
+        triangles: &[[mod_api::GuiVertex; 3]],
+        [dx, dy]: [f32; 2],
+    ) {
+        if triangles.is_empty() || !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let all_finite = triangles.iter().all(|tri| {
+            tri.iter().all(|v| {
+                let [x, y] = v.pos;
+                x.is_finite() && y.is_finite() && (x + dx).is_finite() && (y + dy).is_finite()
+            })
+        });
+        if !all_finite {
+            return;
+        }
+        let abgr = horizon_client::hud_layout::abgr;
+        for tri in triangles {
+            let corners = [
+                [tri[0].pos[0] + dx, tri[0].pos[1] + dy],
+                [tri[1].pos[0] + dx, tri[1].pos[1] + dy],
+                [tri[2].pos[0] + dx, tri[2].pos[1] + dy],
+            ];
+            let colors = [abgr(tri[0].argb), abgr(tri[1].argb), abgr(tri[2].argb)];
+            batch.fill_triangle_shaded(&self.gui.atlas, corners, colors);
+        }
+    }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     pub(super) fn native_gui_nine_slice(
         &self,
@@ -151,11 +183,26 @@ impl Game<'_> {
             self.paint_item_decorations(batch, stack, at[0], at[1], text.map(str::to_owned));
         }
     }
-    /// Whether a specific key is currently held down.
-    /// `key` is the vanilla physical key name (`key.keyboard.left.shift`, for example).
+    /// Whether a specific key or mouse button is currently held down.
+    /// `key` is the vanilla physical key or mouse button name (`key.keyboard.left.shift`,
+    /// `key.mouse.left`, `key.mouse.4`, for example).
     /// Unknown names are not down. Modifier combinations use `ClientHost::modifiers`.
-    pub(super) fn is_key_down(&self, key: &str) -> bool {
-        horizon_client::keybinds::key_code(key).is_some_and(|key| self.physical_keys.contains(&key))
+    pub(in crate::game) fn is_key_down(&self, key: &str) -> bool {
+        if let Some(code) = horizon_client::keybinds::key_code(key) {
+            // A cancelled first press leaves `physical_keys` (gameplay must
+            // not hold it) and a loading-overlay preview moves held keys
+            // aside; both are still physically held until released.
+            self.physical_keys.contains(&code)
+                || self.rejected_keys.contains(&code)
+                || self.loading_overlay_preview_input.keys.contains(&code)
+        } else if let Some(button) = horizon_client::keybinds::mouse_button(key) {
+            // Raw (pre-emulation) buttons, as for keys: a cancelled press
+            // leaves `physical_buttons`, and the preview sets buttons aside.
+            self.raw_physical_buttons.contains(&button)
+                || self.loading_overlay_preview_input.buttons.contains(&button)
+        } else {
+            false
+        }
     }
 }
 

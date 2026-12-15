@@ -18,6 +18,12 @@ struct Mock {
     busy: usize,
     xerr: Option<u64>,
     owns_game: bool,
+    /// Entitlements calls so far / the first call that owns the game (tests
+    /// where the selected account no longer owns it but another does).
+    entitlement_calls: usize,
+    owns_from_call: usize,
+    /// The profile endpoint answers as the splitscreen partner (uuid `c`).
+    partner_profile: bool,
     no_profile: bool,
     /// What `launcher/login` answers instead of a token (an older service, an outage).
     launcher_login_refused: Option<u16>,
@@ -129,7 +135,9 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
                 return reply(401, json!({"error": "Unauthorized"}));
             }
             assert_eq!(auth, "Bearer mc-token");
-            let items = if mock.owns_game {
+            let call = mock.entitlement_calls;
+            mock.entitlement_calls += 1;
+            let items = if mock.owns_game && call >= mock.owns_from_call {
                 json!([{"name": "product_minecraft", "signature": "x"}, {"name": "game_minecraft", "signature": "x"}])
             } else {
                 json!([])
@@ -140,15 +148,22 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
             404,
             json!({"path": "/minecraft/profile", "errorType": "NOT_FOUND", "error": "NOT_FOUND"}),
         ),
-        ("GET", "/mc/minecraft/profile") => reply(
-            200,
-            json!({
-                "id": UUID, "name": "Notch",
-                "skins": [{"id": "s1", "state": "ACTIVE", "url": "http://textures.minecraft.net/texture/abc", "variant": "SLIM"}],
-                "capes": [{"id": "c1", "state": "INACTIVE", "url": "http://textures.minecraft.net/texture/cape1", "alias": "Migrator"},
-                          {"id": "c2", "state": "ACTIVE", "url": "http://textures.minecraft.net/texture/cape2", "alias": "Vanilla"}],
-            }),
-        ),
+        ("GET", "/mc/minecraft/profile") => {
+            let (pid, pname) = if mock.partner_profile {
+                ("c", "Cal")
+            } else {
+                (UUID, "Notch")
+            };
+            reply(
+                200,
+                json!({
+                    "id": pid, "name": pname,
+                    "skins": [{"id": "s1", "state": "ACTIVE", "url": "http://textures.minecraft.net/texture/abc", "variant": "SLIM"}],
+                    "capes": [{"id": "c1", "state": "INACTIVE", "url": "http://textures.minecraft.net/texture/cape1", "alias": "Migrator"},
+                              {"id": "c2", "state": "ACTIVE", "url": "http://textures.minecraft.net/texture/cape2", "alias": "Vanilla"}],
+                }),
+            )
+        }
         ("POST", "/session/session/minecraft/join") => {
             let v: Value = serde_json::from_str(body).unwrap();
             if mock.join_refused {
@@ -426,6 +441,58 @@ fn kept(store: &MemoryStore) -> Secrets {
     secrets_in(store, UUID).unwrap()
 }
 
+/// A partner whose renewed token the keychain refuses to keep still gets a
+/// session this launch — and the loss is said, not silent.
+#[test]
+fn a_partner_whose_renewed_token_wont_save_is_said_so() {
+    let _guard = unsaved_guard();
+    let _ = take_unsaved();
+    let (_, ep) = mock(|m| m.partner_profile = true);
+    let store = MemoryStore::default();
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    let cal = Account {
+        uuid: "c".into(),
+        name: "Cal".into(),
+        skin: None,
+        cape: None,
+    };
+    let expired = Secrets {
+        minecraft_expires_at: 0,
+        ..secrets("old", true)
+    };
+    accounts.add(&store, cal, &expired).unwrap();
+    accounts.selected = Some(UUID.into());
+    let refusing = Refusing(store);
+    let dir = std::env::temp_dir().join(format!("hz-split-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let env = account_sessions(&ep, Some("test-client"), &refusing, &dir, &mut accounts);
+    let list: Vec<Value> = serde_json::from_str(&env[0].1).unwrap();
+    let cal = list.iter().find(|entry| entry["uuid"] == "c").unwrap();
+    assert!(
+        cal.get("file").is_some(),
+        "the session is still handed over: {cal}"
+    );
+    let said = take_unsaved().expect("the failed keep is reported");
+    assert!(
+        said.starts_with("Cal's renewed sign-in couldn't be saved"),
+        "{said}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Several failed saves in one launch accumulate: taking shows them all,
+/// once, joined — a later partner's notice does not replace the selected
+/// account's.
+#[test]
+fn unsaved_notices_accumulate_until_taken() {
+    let _guard = unsaved_guard();
+    let _ = take_unsaved();
+    note_unsaved("one".into());
+    note_unsaved("two".into());
+    assert_eq!(take_unsaved().as_deref(), Some("one\ntwo"));
+    assert_eq!(take_unsaved(), None);
+}
+
 #[test]
 fn splitscreen_gets_the_other_accounts_that_still_hold() {
     let store = MemoryStore::default();
@@ -606,8 +673,17 @@ impl SecretStore for Refusing {
     }
 }
 
+/// `UNSAVED` is one process-global slot: tests that produce or drain it hold
+/// this for their whole sequence, or a parallel test eats their notice.
+static UNSAVED_LOCK: Mutex<()> = Mutex::new(());
+
+fn unsaved_guard() -> std::sync::MutexGuard<'static, ()> {
+    UNSAVED_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn a_renewed_sign_in_the_keychain_refuses_still_plays_and_says_so() {
+    let _guard = unsaved_guard();
     let (_, ep) = mock(|_| {});
     let store = MemoryStore::default();
     let stale = Secrets {
@@ -744,6 +820,58 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
     assert_eq!(refused.unwrap_err(), NoOwner::default());
 }
 
+/// The gate trusts this launch's verdict, not the keychain copy a failed
+/// save left behind — in both directions.
+#[test]
+fn the_owner_gate_trusts_this_launch_when_the_save_fails() {
+    let _guard = unsaved_guard();
+    let _ = take_unsaved();
+    // Cached not-owner, services say Owns, keychain refuses the save: the
+    // pass holds a session, so the game still plays (with the warning).
+    let (_, ep) = mock(|_| {});
+    let store = MemoryStore::default();
+    let stale = Secrets {
+        minecraft_expires_at: now() + 60,
+        ..secrets("old-token", false)
+    };
+    let mut accounts = signed_in(&store, &stale);
+    let refusing = Refusing(store);
+    let pass = launch_for_game(&ep, Some("test-client"), &refusing, &mut accounts).unwrap();
+    assert!(pass.session.is_some(), "the verified session plays");
+    assert!(pass.unsaved.is_some(), "and says the save failed");
+    let _ = take_unsaved();
+
+    // Selected account just got a No from the services (its cached copy still
+    // says owns, the save of the new answer failed), another account owns:
+    // the gate refuses for the selected account instead of trusting the cache.
+    let (_m, ep) = mock(|m| m.owns_from_call = 1);
+    let store = MemoryStore::default();
+    let stale = Secrets {
+        minecraft_expires_at: now() + 60,
+        ..secrets("old-token", true)
+    };
+    let mut accounts = signed_in(&store, &stale);
+    store
+        .set(
+            "other",
+            &serde_json::to_string(&secrets("mc-token", true)).unwrap(),
+        )
+        .unwrap();
+    accounts.accounts.push(Account {
+        uuid: "other".into(),
+        name: "Alex".into(),
+        skin: None,
+        cape: None,
+    });
+    let refusing = Refusing(store);
+    let refused = launch_for_game(&ep, Some("test-client"), &refusing, &mut accounts).unwrap_err();
+    assert!(
+        refused.to_string().starts_with("This account doesn't own"),
+        "{refused}"
+    );
+    let _ = take_unsaved();
+}
+
 #[test]
 fn files_from_launchers_with_offline_names_load_and_lose_them_on_save() {
     let dir = std::env::temp_dir().join(format!("horizon-old-offline-{}", std::process::id()));
@@ -790,15 +918,28 @@ fn refusals_have_messages() {
         access: "ms-access-1".into(),
         refresh: "r".into(),
     };
-    let (_, ep) = mock(|m| m.xerr = Some(2148916233));
-    assert!(finish_sign_in(&ep, tokens())
-        .unwrap_err()
-        .contains("no Xbox profile"));
-    let (_, ep) = mock(|m| m.xerr = Some(2148916238));
-    let refused = finish_sign_in(&ep, tokens()).unwrap_err();
-    assert!(refused.contains("child account"), "{refused}");
-    assert!(refused.contains("2148916238"), "{refused}");
-    assert!(refused.contains("Microsoft family settings"), "{refused}");
+    for (code, expected) in [
+        (2148916233, "no Xbox profile"),
+        (2148916235, "not available in your country or region"),
+        (2148916236, "adult verification"),
+        (2148916237, "adult verification"),
+        (2148916238, "child account"),
+        (9999999, "Xbox Live refused the sign-in"),
+    ] {
+        let (_, ep) = mock(|m| m.xerr = Some(code));
+        let refused = finish_sign_in(&ep, tokens()).unwrap_err();
+        assert!(refused.contains(expected), "{code}: {refused}");
+        assert!(
+            refused.contains(&code.to_string()),
+            "{code} missing from {refused}"
+        );
+        if code == 2148916238 {
+            assert!(
+                refused.contains("https://account.microsoft.com/family"),
+                "{refused}"
+            );
+        }
+    }
     let (_, ep) = mock(|m| m.owns_game = false);
     assert_eq!(finish_sign_in(&ep, tokens()).unwrap_err(), DOES_NOT_OWN);
     let (_, ep) = mock(|m| m.no_profile = true);

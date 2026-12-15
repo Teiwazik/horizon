@@ -175,6 +175,16 @@ impl Game<'_> {
         }
     }
 
+    /// During a turn the motion is live here, but `LivingEntity.tickDeath` advances
+    /// the guest record. The same body must block both here and in a nested turn.
+    pub(in crate::game) fn acting_building_bounds(&self) -> Option<Aabb> {
+        let player = self.player.as_ref()?;
+        (!self.lan_acting_fake
+            && !self.spectator()
+            && !self.player_body_removed(crate::game::commands::Target::Player))
+        .then(|| player.bounds())
+    }
+
     /// The first half of `as_guest`: the guest's state in place of the
     /// game's, which the returned swap keeps until `leave_guest`. The host
     /// stays in `self.lan`, so the guest can reach other players. Guest turns
@@ -207,14 +217,13 @@ impl Game<'_> {
                 .get(i)
                 .and_then(|g| self.spawn_protection_for(host, g.uuid))
         });
+        // Its square for the guest's motion body, taken now: the turn's
+        // body is set below while the hub borrow is live.
+        let spawn_protection_area = self.spawn_protection_area(spawn_protection);
         let outer = BuildingPlayer {
             conn: self.lan_acting,
             dimension: outer_dimension,
-            bounds: self
-                .player
-                .as_ref()
-                .filter(|p| !self.lan_acting_fake && !self.spectator() && !p.health.dead_or_dying())
-                .map(PlayerMotion::bounds),
+            bounds: self.acting_building_bounds(),
             borrowed: true,
         };
         let Some(host) = self.lan.as_mut() else {
@@ -477,6 +486,11 @@ impl Game<'_> {
             self.lan_acting_entity.replace(g.entity_id as u32),
             std::mem::replace(&mut self.lan_acting_spawn_protection, spawn_protection),
         );
+        // The guest body's spawn square for this turn, as its border above:
+        // a landing it makes this turn is held back inside it.
+        if let Some(p) = self.player.as_mut() {
+            p.spawn_protection = spawn_protection_area;
+        }
         let acting_fake = std::mem::replace(&mut self.lan_acting_fake, !g.participates_online());
         g.residency.put_back();
         self.hook.finish_loan();
@@ -1015,11 +1029,13 @@ impl Game<'_> {
             let stat_events = std::mem::take(&mut play.stats.events);
             let name = g.name.clone();
             self.potions.swap_player(&mut g.effects, &mut play.potions);
-            if let Some(key) = host_ender {
-                self.world
-                    .block_entities
-                    .insert(key, BlockEntity::Chest(self.ender_items.clone()));
-                self.ender_open = Some(key);
+            if let Some((key, expected)) = host_ender {
+                if self.world.block_entities.generation(&key) == expected {
+                    self.world
+                        .block_entities
+                        .insert(key, BlockEntity::Chest(self.ender_items.clone()));
+                }
+                self.ender_open = Some((key, expected));
             }
             play.level_up_sound = std::mem::replace(&mut self.level_up_sound, level_up_sound);
             let new_xp = std::mem::replace(&mut self.experience, xp);
@@ -1197,6 +1213,7 @@ impl Game<'_> {
             }
         }
         self.stat_criteria_changed(&name, stat_events);
+        self.finish_ender_request(conn);
         if let Some(pos) = opened
             && !self.lan_open_container(conn, pos)
             && self

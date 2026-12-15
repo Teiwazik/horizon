@@ -25,7 +25,7 @@ in `.local/minecraft/26.3/sources/server/`.
 
 | Tool | What it is | Fate |
 |---|---|---|
-| `horizon-report [SECONDS\|stop\|status]` (dedicated console) and `horizon-server report` | `crates/horizon-client/src/game/dedicated/report.rs`; console parse `game/dedicated.rs:1651-1687`; recorder fed each tick `dedicated.rs:1343-1356`; max 600 s (`report.rs:23`). Writes `reports/perf-<time>.json` (`"format": 2`, keys `report.rs:370-393`) and a 9-line `.txt` (`report.rs:414-533`) in the server folder. `horizon-server report` POSTs the console line and polls `reports/` (`crates/horizon-server/src/cli.rs:289-347`). Nothing in `tools/` or CI reads `perf-*.json`. | **Folds.** The command names stay; the output becomes one `.hzperf` (§3). Ticks go to `health` and `span_blocks`; `spans`, `worst_ticks` and `chunk_workers` go to `spans` and `workers`; `mob_costs` and `levels` go to `world`; `network` goes to `net`; `machine`, `config` and `process` go to `Start`; `overhead` goes to `Stop.overhead`. The `.txt` is gone: `horizon-server report` prints a few lines from the capture (`horizon_perf_format::server_brief`: TPS, MSPT, CPU, memory, players, heaviest tick phases) and the file's path, and `horizon-perf summary` is the full text form. |
+| `horizon-report [SECONDS\|stop\|status]` (dedicated console) and `horizon-server report` | `crates/horizon-client/src/game/interface/dedicated/report.rs`; console parse `game/dedicated.rs:1651-1687`; recorder fed each tick `dedicated.rs:1343-1356`; max 600 s (`report.rs:23`). Writes `reports/perf-<time>.json` (`"format": 2`, keys `report.rs:370-393`) and a 9-line `.txt` (`report.rs:414-533`) in the server folder. `horizon-server report` POSTs the console line and polls `reports/` (`crates/horizon-server/src/cli.rs:289-347`). Nothing in `tools/` or CI reads `perf-*.json`. | **Folds.** The command names stay; the output becomes one `.hzperf` (§3). Ticks go to `health` and `span_blocks`; `spans`, `worst_ticks` and `chunk_workers` go to `spans` and `workers`; `mob_costs` and `levels` go to `world`; `network` goes to `net`; `machine`, `config` and `process` go to `Start`; `overhead` goes to `Stop.overhead`. The `.txt` is gone: `horizon-server report` prints a few lines from the capture (`horizon_perf_format::server_brief`: TPS, MSPT, CPU, memory, players, heaviest tick phases) and the file's path, and `horizon-perf summary` is the full text form. |
 | `tick_profile.rs` | Mob cost by type, 1 tick in `SAMPLE_EVERY = 4` (`game/tick_profile.rs:16`); span users bitmask `SPANS_SPIKES/REPORT/MOD` (`:38-51`). | **Stays as a producer** of `world.entity_costs`. Its span-user switch gains `SPANS_CAPTURE`. |
 | `HORIZON_SPIKES=MS` slow-frame / slow-tick lines | `crates/horizon-client-render/src/spans.rs`; frame line `game.rs:20055-20058`, tick line `game/levels.rs:631-640`; dedicated default 250 ms (`dedicated.rs:673-676`). Parsed by `tools/pacing_bench.py:103` and by the ad-hoc scripts. | **Leaves the log entirely.** Slow ticks and frames go into the in-memory slow ring, which every capture carries (`slow`, §3). The env var stays as the ring's threshold. Vanilla's "Can't keep up!" warning is untouched (`dedicated.rs:316`, rate limit `:678`; vanilla `MinecraftServer.java:723`). |
 | `HORIZON_TRACE=FILE`, `horizon-ctl trace`, console `horizon-trace` | Chrome-trace JSON writer `spans.rs:303-454`, streamed with a 256 KiB buffer, global mutex per span while on; ctl row `commands.rs:587` (`mcp: false`); console max 300 s (`report.rs:563`). | **Folds.** The span timeline becomes `timeline` chunks of a capture, and Perfetto JSON becomes `horizon-perf export --perfetto`. The three entry points stay as aliases that start a timeline-only capture. |
@@ -286,6 +286,7 @@ message Start {
   uint32 players = 14;
   uint64 world_fs_used_mb = 15;
   uint64 world_fs_total_mb = 16;
+  ClientSettings client_settings = 17;     // client's view and graphics choices at capture start
 }
 
 message HealthSample {
@@ -393,8 +394,12 @@ Notes on fields:
   delivery can be limited by the kernel's accounting rate even when `Options.hz` requests 1,000 Hz.
   The summary and `query meta` distinguish achieved resolution from that request; `SampleKind.period`
   remains the nominal sample weight, and CPU and wall counts remain separate.
-- `Start.settings`, `game_rules` and `horizon_options` are typed allowlists, never a dump of a file or of the
-  environment (§4).
+- `Start.settings`, `game_rules`, `horizon_options` and `client_settings` are typed allowlists, never a dump of a file
+  or of the environment (§4).
+- `query meta` shows the client's choices at capture start under `client_settings`, separate from the server's
+  limits. `render_distance`, `simulation_distance` and `lod_distance` are in chunks (0 for far terrain off).
+  `far_detail` is `full` or `reduced`; `graphics_preset` and `horizon_preset` name the vanilla and Horizon presets,
+  respectively. Server rows and older captures omit `client_settings`.
 - `Start.build.symbols` tells the summary why inlined frames merged.
 - Clients fill the `frame_*` fields and `fps`; servers fill `tps` and `mspt_*`. `cpu_*_cores` are in cores, not
   percent. There are no GC counts, because there is no GC: `allocs_per_s` and `allocator_commit_mb` take their place in

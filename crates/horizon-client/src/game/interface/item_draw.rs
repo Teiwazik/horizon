@@ -391,6 +391,7 @@ pub(super) fn owner_at(position: [f64; 3], yaw: f32, entity_type: &str) -> Owner
 }
 /// `UseDuration` of a stack (`Item.getUseDuration`): 72000 for drawn items
 /// and for `blocks_attacks` items (shields), the consume time for food.
+#[allow(dead_code)]
 fn use_duration(components: ComponentsView<'_>) -> i32 {
     if let Some(c) = components.get("minecraft:consumable") {
         let seconds = c["consume_seconds"].as_f64().unwrap_or(1.6);
@@ -423,7 +424,7 @@ impl Game<'_> {
     }
     pub(super) fn item_host(&self) -> Host<'_> {
         Host {
-            banners: &self.stations().banners,
+            banners: self.active_banners(),
             sprites: &self.gui.atlas.sprites,
             skins: &self.skin_downloads,
             profiles: &self.skin_profiles,
@@ -505,11 +506,10 @@ impl Game<'_> {
         if let (Some((slot, ticks)), Some(stack)) = (self.using, stack)
             && self.stack_in(slot) == Some(stack)
         {
-            let view = item_render::stack_view_shared(stack);
-            let mut duration = use_duration(self.pack.item_renderer.models.components_view(&view));
-            self.native_use_duration(stack, &mut duration);
             owner.using_this_item = true;
-            owner.use_duration = duration;
+            // `ItemStack.getUseDuration` (`Game::use_duration`): template-aware for a
+            // content bow, with a mod's Start/Tick duration answer already applied.
+            owner.use_duration = self.use_duration(stack);
             // getUseItemRemainingTicks: the duration the use started with,
             // as LivingEntityUseItemEvent.Start and .Tick left it (`game/items/item_use.rs`).
             owner.use_item_remaining_ticks = self.use_duration - ticks as i32;

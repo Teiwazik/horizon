@@ -164,6 +164,16 @@ impl Game<'_> {
         ))
     }
 
+    /// `LocalPlayer.getJumpRidingScale`: the same charge value the built-in jump bar draws,
+    /// `0.0` when not controlling a jumpable mount or outside a client world.
+    pub(super) fn jump_riding_scale(&self) -> f32 {
+        if self.native_local_player_present().is_some() && self.jumpable_mount() {
+            self.mount.jump_scale
+        } else {
+            0.0
+        }
+    }
+
     /// `Player.getSleepTimer`, including the wake fade.
     pub(super) fn local_sleep_timer(&self) -> Option<u32> {
         self.native_local_player_present()?;
@@ -355,16 +365,10 @@ fn waypoints(waypoints: &horizon_client::locator_bar::ClientWaypoints) -> mod_ap
                 WaypointTarget::Chunk([x, z]) => mod_api::ClientWaypointTarget::Chunk([x, z]),
                 WaypointTarget::Azimuth(angle) => mod_api::ClientWaypointTarget::Azimuth(angle),
             };
-            // `Ident::read` validates the style on the wire, so a server-sent style always
-            // parses; keep the entry on the default style rather than dropping it.
-            let style = mod_api::Identifier::parse(&w.style).unwrap_or_else(|_| {
-                mod_api::Identifier::parse("minecraft:default")
-                    .expect("the default waypoint style is a valid identifier")
-            });
             mod_api::ClientWaypointEntry::new(
                 id,
                 target,
-                style,
+                w.style.clone(),
                 // The packet stores the colour as ARGB; the API takes RGB, as
                 // `living_set_waypoint_color` does.
                 w.color.map(|c| (c as u32) & 0x00FF_FFFF),
@@ -468,7 +472,7 @@ pub(super) mod tests {
         let tracked = |id, style: &str, color, target| TrackedWaypoint {
             operation: waypoint_operation::TRACK,
             id,
-            style: style.into(),
+            style: mod_api::Identifier::parse(style).unwrap(),
             color,
             target,
         };
@@ -481,7 +485,7 @@ pub(super) mod tests {
         ));
         table.apply(&tracked(
             WaypointId::Name("home".into()),
-            "minecraft:default",
+            "example:nested/flag",
             None,
             WaypointTarget::Azimuth(0.5),
         ));
@@ -517,6 +521,7 @@ pub(super) mod tests {
             list.entries[1].target,
             mod_api::ClientWaypointTarget::Azimuth(0.5)
         );
+        assert_eq!(list.entries[1].style.to_string(), "example:nested/flag");
         assert_eq!(list.entries[1].color, None, "no colour sent stays none");
         assert_eq!(
             list.entries[2].target,
@@ -526,7 +531,7 @@ pub(super) mod tests {
         table.apply(&TrackedWaypoint {
             operation: waypoint_operation::UNTRACK,
             id: WaypointId::Uuid(9),
-            style: "minecraft:default".into(),
+            style: mod_api::Identifier::parse("minecraft:default").unwrap(),
             color: None,
             target: WaypointTarget::Empty,
         });
@@ -937,6 +942,87 @@ pub(super) mod tests {
             assert_eq!(current.ambient_mood(game), None);
             game.remote = None;
             assert_eq!(current.block_breaking(game), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn the_jump_riding_scale_follows_the_charge_on_a_jumpable_mount() {
+        with_client_game(|game| {
+            // Outside a client world, even a non-zero field reads as 0.0.
+            game.mount.jump_scale = 0.5;
+            assert_eq!(
+                mod_api::prelude::ClientViewClientHost::jump_riding_scale(game),
+                0.0
+            );
+            game.mount.reset_jump();
+
+            let _server = logged_client(game);
+            game.remote.as_mut().unwrap().first_passenger = true;
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                )
+                .unwrap(),
+            );
+            // Off a mount, the scale is 0.0.
+            assert_eq!(
+                mod_api::prelude::ClientViewClientHost::jump_riding_scale(game),
+                0.0
+            );
+
+            // Riding an unsaddled horse is not jumpable: still 0.0.
+            let horse_kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+            let horse = horizon_client::mobs::Mob::new(
+                10,
+                horse_kind,
+                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            game.mobs.clear();
+            game.mobs.push(horse);
+            game.riding = Some(10);
+            game.mount.jump_scale = 0.5;
+            assert_eq!(
+                mod_api::prelude::ClientViewClientHost::jump_riding_scale(game),
+                0.0
+            );
+            game.mount.reset_jump();
+
+            // Saddled horse: holding jump charges 0.0, 0.1, 0.2, 0.3 across four ticks.
+            game.mobs[0].set_saddle(Some(horizon_client::items::ItemStack::new(
+                "minecraft:saddle",
+                1,
+            )));
+            let hold_jump = horizon_client::sprint::Keys {
+                jump: true,
+                ..Default::default()
+            };
+            for expected in [0.0_f32, 0.1, 0.2, 0.3] {
+                game.charge_mount_jump(0, hold_jump);
+                let actual = mod_api::prelude::ClientViewClientHost::jump_riding_scale(game);
+                assert!(
+                    (actual - expected).abs() < 1e-6,
+                    "expected {expected}, got {actual}"
+                );
+                assert_eq!(actual, game.mount.jump_scale);
+            }
+
+            // Second passenger on a mount does not control it: 0.0.
+            game.remote.as_mut().unwrap().first_passenger = false;
+            assert_eq!(
+                mod_api::prelude::ClientViewClientHost::jump_riding_scale(game),
+                0.0
+            );
+            game.remote.as_mut().unwrap().first_passenger = true;
+
+            // After dismounting, the scale is 0.0 again.
+            game.riding = None;
+            assert_eq!(
+                mod_api::prelude::ClientViewClientHost::jump_riding_scale(game),
+                0.0
+            );
         });
     }
 }

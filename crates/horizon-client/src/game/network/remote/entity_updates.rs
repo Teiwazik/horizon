@@ -3,7 +3,12 @@
 use super::*;
 
 impl Game<'_> {
-    pub(super) fn remote_item_data_body(&mut self, id: i32, stack: &Option<Stack>) {
+    pub(super) fn remote_item_data_body(
+        &mut self,
+        id: i32,
+        stack: &Option<Stack>,
+        no_gravity: Option<bool>,
+    ) {
         let Some(stack) = self.to_stack(stack) else {
             return;
         };
@@ -13,6 +18,9 @@ impl Game<'_> {
             .and_then(|r| r.pending_items.remove(&id));
         if let Some(item) = self.dropped.iter_mut().find(|d| d.id == id as u32) {
             item.stack = stack;
+            if let Some(no_gravity) = no_gravity {
+                item.no_gravity = no_gravity;
+            }
             return;
         }
         let Some((p, velocity)) = position else {
@@ -23,10 +31,14 @@ impl Game<'_> {
         let mut random = horizon_client::mobs::entity_random(id as u32, at);
         let bob =
             super::super::item_entities::bob_offset(at, random.next_float(), self.clock.still());
-        self.dropped.push(ItemEntity {
+        let mut item = ItemEntity {
             random,
             ..ItemEntity::new(id as u32, stack, at, velocity, bob)
-        });
+        };
+        if let Some(no_gravity) = no_gravity {
+            item.no_gravity = no_gravity;
+        }
+        self.dropped.push(item);
     }
     /// `Entity.lerpMotion` (and `recreateFromPacket`'s motion) for the
     /// entities whose own tick moves them on a client: dropped items, experience
@@ -77,6 +89,15 @@ impl Game<'_> {
             t.velocity = v;
         } else if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id as u32) {
             o.velocity = v;
+        } else if let Some(row) = self
+            .resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .rev()
+            .find(|row| row.id == id as u32)
+        {
+            row.velocity = v;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id as u32) {
             self.carts.update(i, |c| c.velocity = v);
         } else if let Some(i) = self.boats.iter().position(|b| b.id == id as u32) {
@@ -293,10 +314,18 @@ impl Game<'_> {
         }
         self.yaw = yaw;
         self.pitch = pitch;
-        // setValuesFromPositionPacket: setOldPosAndRot gives xRotO the same
-        // change, so a relative pitch keeps the model's ease and an absolute
-        // one snaps it.
+        // setValuesFromPositionPacket: setOldPosAndRot gives yRotO/xRotO the
+        // same change, so a relative axis keeps the model's ease and an
+        // absolute one snaps it. Head yaw is not written here (vanilla sets
+        // `yHeadRot` only in `Player.aiStep`), so it eases in the next tick.
+        let relative_yaw = p.relatives & rel::Y_ROT != 0;
         if let Some(m) = self.player_model.as_mut() {
+            m.previous_yaw = if relative_yaw {
+                m.previous_yaw + p.yaw
+            } else {
+                yaw
+            };
+            m.yaw = yaw;
             m.previous_head_pitch =
                 position_packet_pitch(m.previous_head_pitch, p.pitch, relative_pitch);
             m.head_pitch = pitch;

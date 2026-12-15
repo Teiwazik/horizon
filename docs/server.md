@@ -26,6 +26,9 @@ The dedicated server is the game itself, run headless:
 - **Network.** Players join through the play-state hub that Open to LAN uses (`crates/horizon-client/src/lan`).
   Status ping, legacy ping, compression, login gate (bans, whitelist, IP bans), operator permission levels,
   the player limit with `bypassesPlayerLimit`, MOTD and `server-icon.png` all follow `server.properties`.
+  `sync-chunk-writes=false` is honoured: region batch commits skip `sync_data` and write through the
+  page cache. `enable-jmx-monitoring`, `use-native-transport` and `text-filtering-config` are parsed
+  for file compatibility and deliberately unhonoured; they name Java-only machinery.
 - **Main loop.** It ticks at 20 TPS on one thread, with chunk generation and lighting on the worker pool.
   Chunks stay loaded around every player (`lan_update_streaming`), or around the spawn while nobody is
   online. It supports `pause-when-empty-seconds`, `player-idle-timeout` and the autosave.
@@ -502,7 +505,7 @@ On the first start, `HORIZON_EULA=true` and `HORIZON_WORLD`, `HORIZON_SEED`, `HO
 `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`,
 `HORIZON_WHITELIST`, `HORIZON_PLAYERS` and `HORIZON_OP` answer `init`'s questions; without the EULA answer
 the container exits and says why. `docker stop` sends SIGTERM, which saves and stops cleanly (give it
-`--stop-timeout 180`). The image is published only with Ludovic's OK (it's hosted infrastructure).
+`--stop-timeout 180`). The image is published only with the council's OK (it's hosted infrastructure).
 
 **Services.**
 

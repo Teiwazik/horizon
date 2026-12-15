@@ -3,17 +3,21 @@
 //! stays exactly vanilla's, and the logic behind them. Every extra is off by
 //! default; see `docs/extras.md`. Horizon's own switches outside the Extras page
 //! (No AI, Agent Control) are kept here too.
+use horizon_optifine::better_grass::Mode as BetterGrassMode;
 use std::{collections::VecDeque, fs, path::Path};
 
 pub const FILE: &str = "horizon-extras.txt";
 /// The name the options screen uses while the sort key waits for a key.
 pub const SORT_KEY: &str = "horizon.sort";
+/// The name the options screen uses while the shader pack toggle key waits for a key.
+pub const SHADER_PACK_KEY: &str = "horizon.shader_pack";
 /// The 3D skin layers line, here and in the `options.txt` that held it first.
 const SKIN_LAYERS_KEY: &str = "threeDSkinLayers";
 /// The emote wheel's key, here and in the `key_key.emote` line #10092 wrote to `options.txt`.
 const EMOTE_KEY: &str = "emoteKey";
 /// The fullbright toggle's key (`key.fullbright`), which vanilla has no line for at all.
 const FULLBRIGHT_KEY: &str = "fullbrightKey";
+const BETTER_GRASS_KEY: &str = "betterGrass";
 const OLD_EMOTE_LINE: &str = "key_key.emote";
 
 /// The minimap's sizes in GUI pixels, and its zooms in blocks per pixel.
@@ -62,6 +66,8 @@ pub struct Extras {
     /// Modrinth. Off by default: it is Horizon's own and the screen is
     /// otherwise vanilla's (tools/test_pack_screen_parity.py).
     pub pack_browser: bool,
+    /// Better Grass rendering mode, kept outside vanilla's options.txt.
+    pub better_grass: BetterGrassMode,
     pub fullbright: bool,
     /// Held, dropped and burning light sources light their surroundings (`dynamic_light`).
     pub dynamic_lights: bool,
@@ -127,6 +133,12 @@ pub struct Extras {
     pub sort: bool,
     /// A vanilla key name: sorts the part under the cursor.
     pub sort_key: String,
+    /// A vanilla key name (`key.keyboard.k` by default): turns the picked shader pack off, or
+    /// restores the remembered one (`last_shader_pack`).
+    pub shader_pack_key: String,
+    /// The last non-empty shader pack pick, remembered across restarts so the toggle key can
+    /// turn it back on after turning it off.
+    pub last_shader_pack: String,
     /// The emote wheel's key (`key.emote`), as the game last saved it. The live binding is
     /// `Settings::keys`, bound in Controls with the vanilla ones; it is only kept in this file
     /// so that `options.txt` stays vanilla's (`Settings::load` hands it over, `save` takes it back).
@@ -178,7 +190,7 @@ pub struct Extras {
     /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429,
     /// `macosShiftHotbarScrollFix`, Options, Controls): macOS turns a Shift
     /// wheel scroll horizontal and vanilla negates that axis, so the hotbar
-    /// runs backwards (`mouse::hotbar_wheel`). Off by default, the scroll is
+    /// runs backwards (`macos_shift_hotbar_scroll::adjusted_wheel`). Off by default, the scroll is
     /// vanilla's.
     pub macos_shift_hotbar_scroll_fix: bool,
     /// The PvP & HUD page's options (`pvp`).
@@ -188,6 +200,7 @@ impl Default for Extras {
     fn default() -> Self {
         Self {
             pack_browser: false,
+            better_grass: BetterGrassMode::Auto,
             fullbright: false,
             dynamic_lights: false,
             zoom: false,
@@ -218,6 +231,8 @@ impl Default for Extras {
             mouse_tweaks_wheel: true,
             sort: false,
             sort_key: "key.keyboard.unknown".into(),
+            shader_pack_key: "key.keyboard.k".into(),
+            last_shader_pack: String::new(),
             emote_key: crate::keybinds::KeyBinds::default_of("key.emote").into(),
             fullbright_key: crate::keybinds::KeyBinds::default_of("key.fullbright").into(),
             chat_animation: false,
@@ -314,6 +329,9 @@ impl Extras {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
             };
+            // `lastShaderPack` keeps its value untrimmed below: a pack folder's name can
+            // itself start or end with a space, and trimming it would lose its identity.
+            let untrimmed = value;
             let value = value.trim();
             let flag = |d: bool| match value {
                 "true" => true,
@@ -322,6 +340,14 @@ impl Extras {
             };
             match key.trim() {
                 "packBrowser" => e.pack_browser = flag(e.pack_browser),
+                BETTER_GRASS_KEY => {
+                    e.better_grass = match value {
+                        "off" => BetterGrassMode::Off,
+                        "fast" => BetterGrassMode::Fast,
+                        "fancy" => BetterGrassMode::Fancy,
+                        _ => BetterGrassMode::Auto,
+                    }
+                }
                 "fullbright" => e.fullbright = flag(e.fullbright),
                 "dynamicLights" => e.dynamic_lights = flag(e.dynamic_lights),
                 "zoom" => e.zoom = flag(e.zoom),
@@ -376,6 +402,10 @@ impl Extras {
                 "mouseTweaksWheel" => e.mouse_tweaks_wheel = flag(e.mouse_tweaks_wheel),
                 "sort" => e.sort = flag(e.sort),
                 "sortKey" if value.starts_with("key.") => e.sort_key = value.to_owned(),
+                "shaderPackKey" if value.starts_with("key.") => {
+                    e.shader_pack_key = value.to_owned();
+                }
+                "lastShaderPack" => e.last_shader_pack = untrimmed.to_owned(),
                 EMOTE_KEY if value.starts_with("key.") => e.emote_key = value.to_owned(),
                 FULLBRIGHT_KEY if value.starts_with("key.") => e.fullbright_key = value.to_owned(),
                 "chatAnimation" => e.chat_animation = flag(e.chat_animation),
@@ -415,8 +445,15 @@ impl Extras {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "packBrowser:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerParallax:{}\n",
+            "packBrowser:{}\n{}:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerParallax:{}\n",
             bool_text(self.pack_browser),
+            BETTER_GRASS_KEY,
+            match self.better_grass {
+                BetterGrassMode::Auto => "auto",
+                BetterGrassMode::Off => "off",
+                BetterGrassMode::Fast => "fast",
+                BetterGrassMode::Fancy => "fancy",
+            },
             bool_text(self.fullbright),
             bool_text(self.dynamic_lights),
             bool_text(self.zoom),
@@ -471,6 +508,8 @@ impl Extras {
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
+        text.push_str(&format!("shaderPackKey:{}\n", self.shader_pack_key));
+        text.push_str(&format!("lastShaderPack:{}\n", self.last_shader_pack));
         self.pvp.serialize(&mut text);
         text
     }
@@ -480,9 +519,9 @@ impl Extras {
     /// know, so it is read there once, the first start after the update.
     pub fn read_old_options(&mut self, own: &str, options_txt: &str) {
         fn line<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-            text.lines().find_map(|l| {
+            text.lines().rev().find_map(|l| {
                 l.split_once(':')
-                    .filter(|(key, _)| *key == name)
+                    .filter(|(key, _)| key.trim() == name)
                     .map(|(_, value)| value)
             })
         }
@@ -501,12 +540,28 @@ impl Extras {
         {
             self.emote_key = value.to_owned();
         }
+        if line(own, BETTER_GRASS_KEY).is_none()
+            && let Some(value) = line(options_txt, "horizonBetterGrass")
+        {
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(value);
+            self.better_grass = match value {
+                "off" => BetterGrassMode::Off,
+                "fast" => BetterGrassMode::Fast,
+                "fancy" => BetterGrassMode::Fancy,
+                _ => BetterGrassMode::Auto,
+            };
+        }
     }
-    /// Binds the extra key `name` (`SORT_KEY`); false for
+    /// Binds the extra key `name` (`SORT_KEY`, `SHADER_PACK_KEY`); false for
     /// another name (a vanilla mapping).
     pub fn set_key(&mut self, name: &str, value: String) -> bool {
         match name {
             SORT_KEY => self.sort_key = value,
+            SHADER_PACK_KEY => self.shader_pack_key = value,
             crate::pvp::HUD_EDITOR_KEY => self.pvp.editor_key = value,
             _ => return false,
         }
@@ -515,14 +570,28 @@ impl Extras {
     /// Written only once something differs from the defaults, so a vanilla
     /// setup gains no file. The settings stores of this file follow these lines
     /// (`horizon_hooks::settings`).
-    pub fn save(&self, dir: &Path) {
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
         let path = dir.join(FILE);
         let mut text = self.serialize();
         let stores_default = horizon_hooks::settings::engine::append(FILE, &mut text);
         if *self == Self::default() && stores_default && !path.exists() {
-            return;
+            return Ok(());
         }
-        let _ = fs::write(path, text);
+        fs::write(path, text)
+    }
+}
+
+impl crate::settings::Settings {
+    /// Sets the active shader pack pick (`horizon.shader_pack`) and remembers any non-empty
+    /// pick in `extras.last_shader_pack` so the Extras toggle key can restore it later,
+    /// including across restarts.
+    pub fn set_shader_pick(&mut self, next: String) {
+        if !self.horizon.shader_pack.is_empty() && next.is_empty() {
+            self.extras.last_shader_pack = self.horizon.shader_pack.clone();
+        } else if !next.is_empty() {
+            self.extras.last_shader_pack = next.clone();
+        }
+        self.horizon.shader_pack = next;
     }
 }
 
@@ -635,6 +704,7 @@ pub enum Item {
     MouseTweaksWheel,
     Sort,
     SortKey,
+    ShaderPackKey,
     /// A new chat line slides in and fades in (`Chat::layout`).
     ChatAnimation,
     /// The coloured bar at the left of a chat line.
@@ -666,6 +736,8 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Ok(SpyglassPolarLook),
         // The own name tag's row (horizon-name-tag, a section: `horizon_hooks::pages`).
         Err("horizon.extras.header.third_person"),
+        Err("horizon.pages.shader_packs"),
+        Ok(ShaderPackKey),
         Err("horizon.extras.header.inventory"),
         Ok(MouseTweaks),
         Ok(MouseTweaksWheel),
@@ -702,6 +774,7 @@ impl Item {
             Item::MouseTweaksWheel => "horizon.extras.mouse_tweaks_wheel",
             Item::Sort => "horizon.extras.sort",
             Item::SortKey => "horizon.extras.sort_key",
+            Item::ShaderPackKey => "horizon.extras.shader_pack_key",
             Item::NoAi => "horizon.extras.no_ai",
             Item::AgentControl => "horizon.extras.agent_control",
             Item::ReproKeys => "horizon.extras.repro_keys",
@@ -728,6 +801,7 @@ impl Item {
             Item::MouseTweaksWheel => "horizon.extras.mouse_tweaks_wheel.tooltip",
             Item::Sort => "horizon.extras.sort.tooltip",
             Item::SortKey => "horizon.extras.sort_key.tooltip",
+            Item::ShaderPackKey => "horizon.extras.shader_pack_key.tooltip",
             Item::NoAi => "horizon.extras.no_ai.tooltip",
             Item::AgentControl => "horizon.extras.agent_control.tooltip",
             Item::ReproKeys => "horizon.extras.repro_keys.tooltip",
@@ -763,6 +837,7 @@ impl Item {
             Item::MouseTweaksWheel => "Scroll wheel moves items",
             Item::Sort => "Sort buttons",
             Item::SortKey => "Sort key",
+            Item::ShaderPackKey => "Shader pack key",
             Item::ChatAnimation => "Smooth chat",
             Item::ChatIndicator => "Message indicator",
             Item::NoAi => "No AI",
@@ -785,9 +860,9 @@ impl Item {
             ChatIndicator => ChatAnimation,
             Pvp(o) => return o.parent().map(Pvp),
             Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
-            | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
-            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerParallax
-            | SpyglassPolarLook => {
+            | ShaderPackKey | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen
+            | ChatAnimation | WheelCyclesSettings | MusicPage | PackBrowser
+            | TitleBannerParallax | SpyglassPolarLook => {
                 return None;
             }
         })
@@ -825,6 +900,9 @@ impl Item {
             }
             Item::SortKey => {
                 "Sorts the part under the cursor. Click, then press a key; Escape unbinds it."
+            }
+            Item::ShaderPackKey => {
+                "Turns the picked shader pack off, or turns the last one back on. Click, then press a key; Escape unbinds it."
             }
             Item::ChatAnimation => {
                 "A new chat line slides in from the left while it fades in, instead of appearing whole."
@@ -905,6 +983,7 @@ impl Item {
     pub fn value(self, e: &Extras) -> String {
         match self {
             Item::SortKey => crate::keybinds::display_name(&e.sort_key).plain(),
+            Item::ShaderPackKey => crate::keybinds::display_name(&e.shader_pack_key).plain(),
             Item::Pvp(o) if o.switch(&e.pvp).is_none() => o.value(&e.pvp).unwrap_or_default(),
             other => match other.switch(e) {
                 Some(true) => crate::lang::get_or("On", "On"),
@@ -936,13 +1015,14 @@ impl Item {
             Item::PackBrowser => e.pack_browser = !e.pack_browser,
             Item::TitleBannerParallax => e.title_banner_parallax = !e.title_banner_parallax,
             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
-            Item::SortKey => {}
+            Item::SortKey | Item::ShaderPackKey => {}
         }
     }
     /// The key name the options screen waits on for a key item.
     pub fn key_name(self) -> Option<&'static str> {
         match self {
             Item::SortKey => Some(SORT_KEY),
+            Item::ShaderPackKey => Some(SHADER_PACK_KEY),
             Item::Pvp(crate::pvp::Opt::HudEditorKey) => Some(crate::pvp::HUD_EDITOR_KEY),
             _ => None,
         }
@@ -1081,11 +1161,92 @@ mod tests {
 
     #[test]
     fn bad_lines_keep_defaults() {
-        let e = Extras::parse("zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nnoise");
+        let e = Extras::parse(
+            "zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nshaderPackKey:k\nnoise",
+        );
         assert!(!e.zoom);
         assert_eq!(e.zoom_level, 10);
         assert_eq!(e.fps_corner, Corner::TopLeft);
         assert_eq!(e.zoom_key, "key.keyboard.z");
+        assert_eq!(e.shader_pack_key, "key.keyboard.k");
+    }
+
+    #[test]
+    fn shader_pack_key_and_last_pack_round_trip() {
+        let mut e = Extras::default();
+        assert_eq!(e.shader_pack_key, "key.keyboard.k");
+        assert!(e.last_shader_pack.is_empty());
+        assert_eq!(Item::ShaderPackKey.key_name(), Some(SHADER_PACK_KEY));
+        assert!(e.set_key(SHADER_PACK_KEY, "key.keyboard.v".into()));
+        assert_eq!(e.shader_pack_key, "key.keyboard.v");
+        e.last_shader_pack = "horizon:golden_hour".into();
+        let parsed = Extras::parse(&e.serialize());
+        assert_eq!(parsed.shader_pack_key, "key.keyboard.v");
+        assert_eq!(parsed.last_shader_pack, "horizon:golden_hour");
+        // A pack folder whose name starts with a space keeps that space: the value is
+        // not trimmed on the way back in.
+        e.last_shader_pack = " PackA".into();
+        assert_eq!(Extras::parse(&e.serialize()).last_shader_pack, " PackA");
+        // Unbinding via Escape stores key.keyboard.unknown and round-trips.
+        assert!(e.set_key(SHADER_PACK_KEY, "key.keyboard.unknown".into()));
+        assert_eq!(
+            Extras::parse(&e.serialize()).shader_pack_key,
+            "key.keyboard.unknown"
+        );
+    }
+
+    #[test]
+    fn shader_pick_and_toggle_memory_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = dir.path().join("options.txt");
+        let mut s = crate::settings::Settings::default();
+        s.set_shader_pick("ComplementaryReimagined.zip".into());
+        assert_eq!(s.horizon.shader_pack, "ComplementaryReimagined.zip");
+        assert_eq!(s.extras.last_shader_pack, "ComplementaryReimagined.zip");
+
+        s.set_shader_pick(String::new());
+        assert!(s.horizon.shader_pack.is_empty());
+        assert_eq!(s.extras.last_shader_pack, "ComplementaryReimagined.zip");
+        s.extras.shader_pack_key = "key.keyboard.v".into();
+        s.save(&options);
+
+        let reloaded = crate::settings::Settings::load(&options);
+        assert!(reloaded.horizon.shader_pack.is_empty());
+        assert_eq!(
+            reloaded.extras.last_shader_pack,
+            "ComplementaryReimagined.zip"
+        );
+        assert_eq!(reloaded.extras.shader_pack_key, "key.keyboard.v");
+    }
+
+    #[test]
+    fn old_better_grass_values_accept_vanillas_quoted_options() {
+        for (value, mode) in [
+            ("off", BetterGrassMode::Off),
+            ("fast", BetterGrassMode::Fast),
+            ("fancy", BetterGrassMode::Fancy),
+        ] {
+            let mut extras = Extras::default();
+            extras.read_old_options("", &format!("horizonBetterGrass:\"{value}\"\n"));
+            assert_eq!(extras.better_grass, mode, "{value}");
+        }
+    }
+
+    #[test]
+    fn old_better_grass_migration_matches_saved_options_precedence() {
+        let mut extras = Extras::parse(" betterGrass:off\n");
+        extras.read_old_options(
+            " betterGrass:off\n",
+            "horizonBetterGrass:\"fast\"\nhorizonBetterGrass:\"fancy\"\n",
+        );
+        assert_eq!(extras.better_grass, BetterGrassMode::Off);
+
+        let mut extras = Extras::default();
+        extras.read_old_options(
+            "",
+            "horizonBetterGrass:\"fast\"\nhorizonBetterGrass:\"fancy\"\n",
+        );
+        assert_eq!(extras.better_grass, BetterGrassMode::Fancy);
     }
 
     #[test]

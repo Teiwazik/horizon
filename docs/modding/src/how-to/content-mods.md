@@ -309,6 +309,23 @@ Unset or `true` preserves the template's ability to occlude, using the declared 
 is skipped: the mining progress, the server's progress and the destroy-progress packets other players see stay
 vanilla's. Unset or `true`, the crack is drawn.
 
+`instrument` sets vanilla's `BlockBehaviour.Properties.instrument` to any uppercase `NoteBlockInstrument` constant
+(`"HARP"`, `"BELL"`, `"ZOMBIE"`, `"CUSTOM_HEAD"`, and so on; `NoteInstrument` in code declarations). Ordinary
+instruments are read from below a note block; head instruments (`"ZOMBIE"` through `"CUSTOM_HEAD"`) are read from
+above. `"CUSTOM_HEAD"` needs a skull above the note block with a configured note block sound. Unset inherits the
+template.
+
+`ignited_by_lava` sets `BlockBehaviour.Properties.ignitedByLava` (`true` or `false`); unset inherits the template.
+The per-position `ignited_by_lava` hook still answers first when a part is attached.
+
+`replaceable` sets `BlockBehaviour.Properties.replaceable` (`true` or `false`) for both gameplay placement and
+worldgen/feature block-property checks; unset inherits the template. The held-own-item placement rule stays unchanged.
+
+`skip_same_block_faces` controls same-block face skipping in the block's render definition: `true` sets the rule to
+`same_block` (hiding faces between states of the same block, as glass does), `false` sets it to `never`, and unset
+inherits the template's rule. Setting the field replaces the template's rule outright (even a leaves or bars
+rule), so leaf and ice graphics modes then follow the declared rule instead of the template class.
+
 `dynamic_light: true` makes a block's light depend on where it is, not only on its state
 (`IBlockExtension.hasDynamicLightEmission`): a lamp that glows only on a powered rail, a crystal brighter deeper
 down. Its parts answer `BlockPart::light_emission` with the light a cell emits, and `light` (or `state_light`) is
@@ -1043,7 +1060,7 @@ and its `farmersdelight:` block entity type without changing saved-world IDs.
 The namespace collision fence applies. `minecraft`, `c` and
 `horizon` cannot be listed. Two mods that are on may not own the same namespace (one's id or listed namespace being
 the other's): the game keeps the first in load order and leaves the other's content out, with "mods A and B both use
-the namespace N; turn one of them off" in the log. Paths use vanilla's resource characters, at most 65,536 files, 16
+the namespace N; turn one of them off" in the log. Paths use vanilla's resource characters, at most 262,144 files, 16
 MiB each and 512 MiB in all. A mod whose content is refused is left out, with the reason in the log. The game reads
 this content into its block and item tables (`horizon_client::mod_content`, [modpacks.md](https://github.com/horizon-rust/horizon/blob/main/docs/modpacks.md)). A tag entry
 naming an id nobody registers (a block a port left out, another mod's item) is dropped, so the rest of the tag

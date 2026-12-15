@@ -333,6 +333,18 @@ pub struct Collection {
 }
 
 /// Every recipe the menus' books can show.
+impl crate::menu::KnownRecipes for Book {
+    /// A remote session's known recipes (#21435): the server-confirmed
+    /// displays, since the local settings book never learns server recipes
+    /// (`remote_recipe_book_add` updates this book, not the settings).
+    fn knows(&self, recipe_id: &str) -> bool {
+        !self.confirmed_ids(recipe_id).is_empty()
+            || !self
+                .confirmed_ids(&crate::crafting::qualified(recipe_id))
+                .is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Book {
     pub entries: Vec<Entry>,
@@ -465,15 +477,28 @@ impl Book {
     /// `RecipeDisplayEntry.canCraft`: the recipe's placement ingredients
     /// (`craftingRequirements`) can all be found in `stock`.
     pub fn can_craft(&self, entry: &Entry, stock: &crate::menu::place::Stacked) -> bool {
+        self.can_craft_with(
+            entry,
+            stock,
+            &mut crate::menu::place::CraftScratch::default(),
+        )
+    }
+    /// Like [`Self::can_craft`], reusing `scratch` across entries in a scan.
+    pub fn can_craft_with(
+        &self,
+        entry: &Entry,
+        stock: &crate::menu::place::Stacked,
+        scratch: &mut crate::menu::place::CraftScratch,
+    ) -> bool {
         // A server's entry: the ingredients it sent, none meaning not craftable.
         if let Some(requirements) = self.server_requirements.get(&entry.display_id) {
             return requirements
                 .as_ref()
-                .is_some_and(|r| stock.can_craft(&r.iter().collect::<Vec<_>>()));
+                .is_some_and(|r| stock.can_craft_with(r, scratch));
         }
-        self.placements.get(&entry.id).is_some_and(|p| {
-            !p.impossible() && stock.can_craft(&p.ingredients.iter().collect::<Vec<_>>())
-        })
+        self.placements
+            .get(&entry.id)
+            .is_some_and(|p| !p.impossible() && stock.can_craft_with(&p.ingredients, scratch))
     }
     /// Numbers the entries as `RecipeManager.unpackRecipeInfo` numbers the
     /// displays: every recipe in id order, each with its displays.

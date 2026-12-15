@@ -58,12 +58,12 @@ impl Game<'_> {
         let kinetic =
             horizon_client::spear::UseTiming::of_stack(stack, info.and_then(|i| i.kinetic_timing));
         let fixed = match &*stack.item {
-            "minecraft:bow" => Some(UseAnimation::Bow),
             "minecraft:crossbow" => Some(UseAnimation::Crossbow),
             "minecraft:trident" => Some(UseAnimation::Trident),
             "minecraft:brush" => Some(UseAnimation::Brush),
             "minecraft:spyglass" => Some(UseAnimation::Spyglass),
             "minecraft:goat_horn" => Some(UseAnimation::TootHorn),
+            _ if info.is_some_and(|i| i.is("minecraft:bow")) => Some(UseAnimation::Bow),
             _ if info.is_some_and(|i| i.bundle) => Some(UseAnimation::Bundle),
             _ => None,
         };
@@ -133,7 +133,8 @@ impl Game<'_> {
         let info = self.items().get(&stack.item);
         let (patched_ticks, patched_blocks) = horizon_client::item_sync::patched_use(stack);
         let mut duration = match &*stack.item {
-            "minecraft:bow" | "minecraft:crossbow" | "minecraft:trident" => 72_000,
+            "minecraft:crossbow" | "minecraft:trident" => 72_000,
+            _ if info.is_some_and(|i| i.is("minecraft:bow")) => 72_000,
             "minecraft:spyglass" => 1200,
             "minecraft:brush" => 200,
             _ if info.is_some_and(|i| i.bundle) => 200,
@@ -163,6 +164,7 @@ impl Game<'_> {
     pub(super) fn mod_use(&self, stack: &ItemStack) -> bool {
         let info = self.items().get(&stack.item);
         !stack.item.starts_with("minecraft:")
+            && !info.is_some_and(|i| i.is("minecraft:bow"))
             && info.is_some()
             && self.consumable(stack).is_none()
             && !self.stack_carries_blocks_attacks(stack, info)
@@ -198,13 +200,17 @@ impl Game<'_> {
     /// drunk, a spyglass lowered, anything else given back) with its use
     /// cooldown, then `LivingEntityUseItemEvent.Finish`.
     pub(super) fn complete_using_item(&mut self, slot: usize, stack: &ItemStack, info: &ItemInfo) {
+        let hand = self.hand;
         // a potion is drunk (no last tick of its own: a mod's tick ran it out).
         if self.finish_drinking(slot, stack) {
+            self.use_start = Default::default();
             self.use_item_finished(stack);
             self.use_vibration(stack, "minecraft:item_interact_finish");
+            self.stopped_using(stack, None, hand, 0);
             return;
         }
         self.using = None;
+        self.use_start = Default::default();
         self.send_use_item_complete();
         self.apply_use_cooldown(stack);
         if let Some(consumable) = self.consumable(stack) {
@@ -215,6 +221,7 @@ impl Game<'_> {
         self.use_item_finished(stack);
         // `LivingEntity.completeUsingItem` ends with `stopUsingItem`.
         self.use_vibration(stack, "minecraft:item_interact_finish");
+        self.stopped_using(stack, None, hand, 0);
     }
     /// `LivingEntityUseItemEvent.Finish` after `finishUsingItem` of `stack`
     /// (no ticks left): the hand holds what a mod made the result.
@@ -248,6 +255,7 @@ impl Game<'_> {
         let before = self.creative_stacks();
         *self.stack_in_mut(slot) = result.filter(|s| s.count > 0);
         self.remote_synced_since(&before);
+        self.stopped_using(stack, None, hand, 0);
     }
     /// What `Item.finishUsingItem` leaves in the hand on a server's client: a
     /// stack that is not a consumable stays as it is (a spyglass); a
@@ -338,7 +346,8 @@ impl Game<'_> {
                 return true;
             };
             if game.quarantine_holds(&stack) {
-                game.stop_using_item(&stack);
+                let time_left = ticks_left(game.use_duration, ticks);
+                game.finish_stop_using_item(&stack, hand, time_left);
                 return false;
             }
             // `releaseUsing` only for the same item; `stopUsingItem` always,
@@ -353,14 +362,17 @@ impl Game<'_> {
             });
             if let Some((uuid, name)) = &player
                 && !hand_changed
-                && &*stack.item == "minecraft:bow"
+                && game
+                    .items()
+                    .get(&stack.item)
+                    .is_some_and(|i| i.is("minecraft:bow"))
                 && let Some(arrow) = game
-                    .projectile_slot("minecraft:bow")
+                    .projectile_slot(&stack.item)
                     .and_then(|slot| game.stack_in(slot).map(|s| s.item.clone()))
             {
                 game.native_player_ready_arrow(*uuid, name, &arrow);
             }
-            game.release_used_item(&stack, ticks, hand_changed);
+            game.release_used_item(slot, &stack, ticks, hand_changed);
             if let Some((uuid, name)) = &player {
                 game.native_player_stop_using_item(*uuid, name);
             }
@@ -485,8 +497,26 @@ impl Game<'_> {
             self.native_release_using(&stack, entity, remaining, &mut false);
         }
         self.mob_use_vibration(id, &stack, "minecraft:item_interact_finish");
+        self.stopped_using(&stack, entity, hand, remaining);
         true
     }
+    /// The resident player whose eating eligibility `can_eat_with_player` asks about: the
+    /// logged-in local player on a client, or the acting guest/fake player (or
+    /// integrated server host outside a guest turn) on a server. Returns `None`
+    /// without a resident body, usable identity, or open lifecycle epoch.
+    pub(super) fn can_eat_player(&self) -> Option<mod_api::PlayerRef> {
+        self.player.as_ref()?;
+        if !self.is_logical_server() {
+            return self.local_player();
+        }
+        let epoch = self.native_lifecycle.epoch()?;
+        let (uuid, id) = self.server_body_identity()?;
+        Some(mod_api::__private::game::player_ref(
+            mod_api::EntityRef::new(epoch, id),
+            uuid,
+        ))
+    }
+
     /// `Player.canEat(canAlwaysEat)` for `stack`, food that is eaten only
     /// when hungry, then a mod's answer.
     pub(super) fn can_eat(&self, stack: Option<&ItemStack>, can_always_eat: bool) -> bool {
@@ -498,7 +528,18 @@ impl Game<'_> {
                 .is_some_and(|p| p.health.food.food < 20);
         let mut answer = None;
         self.native_can_eat(stack, vanilla, &mut answer);
-        answer.unwrap_or(vanilla)
+        let current = answer.unwrap_or(vanilla);
+        // Without a resident eater the legacy answer still stands.
+        if mod_api::__private::listened(mod_api::HookId::CanEatWithPlayer)
+            && let Some(player) = self.can_eat_player()
+        {
+            let mut with_player = None;
+            self.native_can_eat_with_player(player, stack, current, &mut with_player);
+            if let Some(answer) = with_player {
+                return answer;
+            }
+        }
+        current
     }
 }
 
@@ -1386,20 +1427,36 @@ pub(super) mod interact_vibration_tests {
     #[test]
     #[ignore = "daily"]
     fn cake_context_uses_can_eat_instead_of_raw_hunger() {
-        use mod_api::{CanEatEvent, Hooks};
+        use mod_api::{CanEatEvent, CanEatWithPlayerEvent, Hooks, PlayerRef};
         use std::sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         };
-        struct Reverse(Arc<AtomicUsize>);
+        struct Reverse {
+            calls: Arc<AtomicUsize>,
+            legacy_calls: Arc<AtomicUsize>,
+            seen: Arc<Mutex<Vec<(PlayerRef, Option<i32>)>>>,
+        }
         #[mod_api::__subscriptions]
         impl Hooks for Reverse {
             fn can_eat(
                 &self,
-                host: &dyn mod_api::Host,
-                event: &mut CanEatEvent<'_>,
+                _host: &dyn mod_api::Host,
+                _event: &mut CanEatEvent<'_>,
             ) -> Option<bool> {
-                self.0.fetch_add(1, Ordering::Relaxed);
+                self.legacy_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn can_eat_with_player(
+                &self,
+                host: &dyn mod_api::Host,
+                event: &mut CanEatWithPlayerEvent<'_>,
+            ) -> Option<bool> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((event.player, event.player.food(host).map(|f| f.level)));
                 if let Some(stack) = event.stack {
                     assert_eq!(stack.item().id(host), "minecraft:stick");
                 }
@@ -1407,13 +1464,36 @@ pub(super) mod interact_vibration_tests {
             }
         }
         let calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
             "cake-refusal",
-            Box::new(Reverse(calls.clone())),
+            Box::new(Reverse {
+                calls: calls.clone(),
+                legacy_calls: legacy_calls.clone(),
+                seen: seen.clone(),
+            }),
         )]
         .into();
         mod_platform::testing::with_mods(mods, || {
             with_game("minecraft:stick", |game| {
+                // Without an open lifecycle epoch or resident player identity,
+                // `can_eat` still fires (and defers here) but
+                // `can_eat_with_player` is skipped, keeping vanilla's answer.
+                game.creative = false;
+                game.player.as_mut().unwrap().health.food.food = 10;
+                assert!(game.can_eat(None, false));
+                game.player.as_mut().unwrap().health.food.food = 20;
+                assert!(!game.can_eat(None, false));
+                assert_eq!(legacy_calls.load(Ordering::Relaxed), 2);
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+                assert!(seen.lock().unwrap().is_empty());
+
+                game.native_lifecycle
+                    .begin_open(super::super::native_lifecycle::Authority::IntegratedServer);
+                crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+                let host_eater = game.player(123).unwrap();
+
                 let use_block = |game: &mut Game<'_>, name: &str| {
                     let player = game.use_context();
                     game.with_block_use_level(|b, level, ticks| {
@@ -1433,6 +1513,7 @@ pub(super) mod interact_vibration_tests {
                     })
                 };
                 game.creative = true;
+                game.player.as_mut().unwrap().health.food.food = 12;
                 use_block(game, "minecraft:stone");
                 assert_eq!(calls.load(Ordering::Relaxed), 0);
                 assert_eq!(
@@ -1482,8 +1563,95 @@ pub(super) mod interact_vibration_tests {
                     4,
                     "client dry-level path asks the hook"
                 );
+                assert_eq!(
+                    seen.lock().unwrap().as_slice(),
+                    &[
+                        (host_eater, Some(12)),
+                        (host_eater, Some(12)),
+                        (host_eater, Some(20)),
+                        (host_eater, Some(20)),
+                    ]
+                );
+
+                // Guest turn on the server names the acting guest, not the host.
+                seen.lock().unwrap().clear();
+                game.lan_acting_uuid = Some(456);
+                game.lan_acting_entity = Some(31);
+                game.player.as_mut().unwrap().health.food.food = 7;
+                let guest_eater = game.player(456).unwrap();
+                assert_ne!(guest_eater, host_eater);
+                assert!(!game.can_eat(None, false));
+                assert_eq!(seen.lock().unwrap().as_slice(), &[(guest_eater, Some(7))]);
+
+                // A fake is not online by UUID, but its handle still reads the
+                // food level of the body swapped in for its turn.
+                seen.lock().unwrap().clear();
+                game.lan_acting_fake = true;
+                game.lan_acting_uuid = Some(789);
+                game.lan_acting_entity = Some(42);
+                game.player.as_mut().unwrap().health.food.food = 5;
+                let fake_eater = mod_api::__private::game::player_ref(
+                    mod_api::EntityRef::new(game.native_lifecycle.epoch().unwrap(), 42),
+                    789,
+                );
+                assert!(game.player(789).is_none());
+                assert!(!game.can_eat(None, false));
+                assert_eq!(seen.lock().unwrap().as_slice(), &[(fake_eater, Some(5))]);
+
+                // Missing lifecycle epoch skips `can_eat_with_player` and keeps vanilla's answer.
+                seen.lock().unwrap().clear();
+                game.native_lifecycle = super::super::native_lifecycle::NativeLifecycle::default();
+                assert!(game.can_eat(None, false));
+                assert!(seen.lock().unwrap().is_empty());
             })
             .expect("HORIZON_TEST_RESOURCES must name prepared resources");
+
+            // Client prediction path: `can_eat_with_player` skips before login /
+            // without epoch, carries the logged-in local player and reads their
+            // food level once logged in.
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                seen.lock().unwrap().clear();
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::ZERO,
+                    )
+                    .unwrap(),
+                );
+                game.creative = false;
+                game.player.as_mut().unwrap().health.food.food = 14;
+                assert!(game.can_eat(None, false));
+                assert!(
+                    seen.lock().unwrap().is_empty(),
+                    "pre-login client skips can_eat_with_player"
+                );
+
+                let _server = crate::game::native_client_session::tests::logged_client(game);
+                // Login removed the previous body. Even with an open epoch and
+                // a known identity there is no eater until the new body arrives.
+                assert!(game.can_eat(None, true));
+                assert!(seen.lock().unwrap().is_empty());
+                game.player = Some(
+                    horizon_client::motion::PlayerMotion::new(
+                        game.motion,
+                        horizon_core::geometry::Vec3::ZERO,
+                    )
+                    .unwrap(),
+                );
+                game.player.as_mut().unwrap().health.food.food = 14;
+                game.player.as_mut().unwrap().entity_id = 7;
+                let local = game.local_player().unwrap();
+                assert!(!game.can_eat(None, false));
+                assert_eq!(seen.lock().unwrap().as_slice(), &[(local, Some(14))]);
+
+                seen.lock().unwrap().clear();
+                game.native_lifecycle = super::super::native_lifecycle::NativeLifecycle::default();
+                assert!(game.can_eat(None, false));
+                assert!(
+                    seen.lock().unwrap().is_empty(),
+                    "closed client lifecycle skips can_eat"
+                );
+            });
         });
     }
 
@@ -1607,6 +1775,82 @@ pub(super) mod interact_vibration_tests {
             );
             assert!(game.hook.is_none());
             assert_eq!(game.cast_rod(), None);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }) else {
+            panic!("prepared resources failed to load")
+        };
+    }
+
+    /// `BowItem.use` and `releaseUsing` take a content mod's item copied
+    /// from the bow (`ItemInfo::is`) as a bow: it draws (Bow animation,
+    /// 72000-tick use), shoots, and earns its own `used` statistic. Another
+    /// item is not a bow.
+    #[test]
+    #[ignore = "daily"]
+    fn a_content_mods_bow_draws_and_shoots() {
+        let Some(_) = with_game("minecraft:bow", |game| {
+            let dir = std::env::temp_dir()
+                .join(format!("horizon-content-bow-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("datapacks/bows/data/ruby/tags/item")).unwrap();
+            std::fs::write(
+                dir.join("datapacks/bows/pack.mcmeta"),
+                r#"{"pack":{"description":"fixture"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("datapacks/bows/data/ruby/tags/item/bows.json"),
+                r#"{"values":["minecraft:bow"]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("datapacks.json"),
+                r#"{"enabled":["file/bows"],"disabled":[]}"#,
+            )
+            .unwrap();
+            game.world_root = dir.clone();
+            let stack = game.reload_datapacks(false, &[]).unwrap();
+            let root = game.options.resources.clone();
+            game.world_tables = game.stage_world_tables(&stack, false, &root).unwrap().0;
+            let items = std::sync::Arc::make_mut(
+                &mut game
+                    .world_tables
+                    .as_mut()
+                    .and_then(std::sync::Arc::get_mut)
+                    .unwrap()
+                    .items,
+            );
+            let items = std::sync::Arc::make_mut(&mut items.items);
+            let mut info = items["minecraft:bow"].clone();
+            info.id = std::sync::Arc::from("ruby:electric_bow");
+            info.template = Some(std::sync::Arc::from("minecraft:bow"));
+            items.insert(info.id.clone(), info);
+            let bow = ItemStack::new("ruby:electric_bow", 1);
+            assert_eq!(game.item_use_animation(&bow), UseAnimation::Bow);
+            assert_eq!(game.use_duration(&bow), 72_000);
+            assert!(
+                super::super::remote::item_has_use(
+                    game.items().get("ruby:electric_bow").unwrap()
+                ),
+                "remote use accepts content bows"
+            );
+            *game.held_mut() = Some(bow.clone());
+            game.creative = false;
+            game.inventory[9] = Some(ItemStack::new("minecraft:arrow", 4));
+            let before = game.creatures.projectiles.len();
+            let used_before = game.stats.get("used", "ruby:electric_bow");
+            let vanilla_before = game.stats.get("used", "minecraft:bow");
+            game.release_bow(&bow, 20);
+            assert_eq!(
+                game.creatures.projectiles.len(),
+                before + 1,
+                "the mod's bow shoots"
+            );
+            assert_eq!(game.stats.get("used", "ruby:electric_bow"), used_before + 1);
+            assert_eq!(
+                game.stats.get("used", "minecraft:bow"),
+                vanilla_before
+            );
             std::fs::remove_dir_all(&dir).unwrap();
         }) else {
             panic!("prepared resources failed to load")

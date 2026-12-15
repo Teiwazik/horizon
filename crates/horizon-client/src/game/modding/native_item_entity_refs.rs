@@ -135,7 +135,7 @@ impl Game<'_> {
         if self.target_level(target) != self.dim {
             return None;
         }
-        let id = u32::try_from(self.network_entity_id(target)?).ok()?;
+        let id = super::wire_entity_id_to_u32(self.network_entity_id(target)?);
         self.entity(id)
     }
 
@@ -281,7 +281,7 @@ impl Game<'_> {
                 &mut orb.count,
                 &mut canceled,
             );
-            if canceled {
+            if canceled || self.target_removed(&crate::game::commands::Target::Orb(orb_id)) {
                 return false;
             }
             let Some(at) = self.orbs.iter().position(|o| o.id == orb_id) else {

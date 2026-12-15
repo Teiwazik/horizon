@@ -4,8 +4,22 @@
 use super::Game;
 use super::native_server::PlayerRead;
 use horizon_client::items::ItemStack;
+use horizon_core::geometry::VoxelShape;
 use horizon_world::registry::BlockStateId;
-use mod_api::PlayerRef;
+use mod_api::{BlockLanding, Identifier, PathType, PlayerRef, StateCollision};
+
+/// Convert a [`VoxelShape`] into block-local `[min_x, min_y, min_z, max_x, max_y, max_z]` boxes.
+pub(in crate::game) fn voxel_shape_boxes(shape: &VoxelShape) -> Vec<[f64; 6]> {
+    shape
+        .boxes()
+        .iter()
+        .map(|bounds| {
+            let min = bounds.min_position();
+            let max = bounds.max_position();
+            [min.x, min.y, min.z, max.x, max.y, max.z]
+        })
+        .collect()
+}
 
 impl Game<'_> {
     /// `BlockState.getLightEmission()`. None for an unknown state.
@@ -17,6 +31,36 @@ impl Game<'_> {
     pub(super) fn block_state_friction(&self, state: BlockStateId) -> Option<f32> {
         self.pack.assets.registry.state(state)?;
         Some(self.res.facts().get(state).friction)
+    }
+    /// `BlockState.getCollisionShape(level, pos, CollisionContext.empty())` classified as fixed,
+    /// contextual, or positional. None for an unknown state.
+    pub(super) fn block_state_collision(&self, state: BlockStateId) -> Option<StateCollision> {
+        self.pack.assets.registry.state(state)?;
+        let Some(shape) = self.collision.empty_context_shape(state).ok()? else {
+            return Some(StateCollision::Positional);
+        };
+        let boxes = voxel_shape_boxes(&shape);
+        Some(if self.collision.has_context_rule(state) {
+            StateCollision::Contextual(boxes)
+        } else {
+            StateCollision::Fixed(boxes)
+        })
+    }
+    /// Static landing properties from `BlockBehaviour.Properties` (`bounceRestitution` and
+    /// `fallDistanceReduction`). None for an unknown state.
+    pub(super) fn block_state_landing(&self, state: BlockStateId) -> Option<BlockLanding> {
+        self.pack.assets.registry.state(state)?;
+        let coefficients = self.motion.blocks.get(state).ok()?.coefficients;
+        Some(BlockLanding::new(
+            coefficients.bounce_restitution,
+            coefficients.fall_distance_reduction,
+        ))
+    }
+    /// `WalkNodeEvaluator.getPathTypeFromState` (state-only, after state-only `isPathfindable`
+    /// parts). None until world resources finish loading or for an unknown state.
+    pub(super) fn block_state_path_type(&self, state: BlockStateId) -> Option<PathType> {
+        self.pack.assets.registry.state(state)?;
+        Some(self.res.rest.get()?.mob_data.path_type(state))
     }
     /// `Block.getSpeedFactor()`. None for an unknown state.
     pub(super) fn block_state_speed_factor(&self, state: BlockStateId) -> Option<f32> {
@@ -91,6 +135,37 @@ impl Game<'_> {
         self.pack.assets.registry.state(state)?;
         let name = &self.res.facts().get(state).name;
         Some(self.items().correct_for_drops(Some(stack), name))
+    }
+    /// `PoiTypes.forState(state)`: the POI type identifier `state` belongs to,
+    /// including states mods added via `extend_poi_types` and custom profession
+    /// workstations. None for an unclassified or unknown state.
+    pub(super) fn block_state_poi_type(&self, state: BlockStateId) -> Option<Identifier> {
+        if let Some(id) = self.poi_type(state) {
+            return Identifier::parse(id).ok();
+        }
+        // A remote join never stages `world_tables`, so `stations()` is the
+        // vanilla startup snapshot and its POI snapshot holds no custom
+        // profession workstations (those are compiled in by
+        // `prepare_professions` for a local world). The declarations the
+        // remote join already collected (`client_professions`) name the same
+        // workstations, so read them directly when they are initialized;
+        // never initialize them here, or an early read would cache an empty
+        // collection ahead of mod registration. Vanilla and
+        // `extend_poi_types` states already answered above, so this only
+        // fills the custom-workstation gap.
+        let state = self.pack.assets.registry.state(state)?;
+        let declarations = self.mods.profession_declarations.get()?;
+        declarations
+            .iter()
+            .flat_map(|(_, definition)| &definition.workstations)
+            .find_map(|workstation| {
+                (workstation.block.to_string() == state.name
+                    && workstation
+                        .properties
+                        .iter()
+                        .all(|(key, value)| state.properties.get(key) == Some(value)))
+                .then(|| workstation.poi.0.clone())
+            })
     }
     /// `BlockState.getPistonPushReaction()`, read from the already-resolved per-state reaction
     /// cache with no chunk load and no provider dispatch. None for an unknown state or while a
@@ -343,6 +418,256 @@ mod tests {
             assert_eq!(level.is_redstone_conductor(game, [6, 64, 5]), Some(false));
             // A chunk the level doesn't hold has no block to read.
             assert_eq!(level.is_redstone_conductor(game, [500, 64, 5]), None);
+        });
+    }
+
+    /// `BlockStates::collision` classifies fixed, contextual and positional shapes and answers
+    /// `None` for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_collision_classifies_fixed_contextual_and_positional() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(
+                facts.collision(stone),
+                Some(mod_api::StateCollision::Fixed(vec![[
+                    0.0, 0.0, 0.0, 1.0, 1.0, 1.0
+                ]]))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:air")),
+                Some(mod_api::StateCollision::Fixed(Vec::new()))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:stone_slab")),
+                Some(mod_api::StateCollision::Fixed(vec![[
+                    0.0, 0.0, 0.0, 1.0, 0.5, 1.0
+                ]]))
+            );
+            match facts.collision(state("minecraft:oak_fence")) {
+                Some(mod_api::StateCollision::Fixed(boxes)) => {
+                    assert!(!boxes.is_empty());
+                    assert!(boxes.iter().any(|b| b[4] == 1.5));
+                }
+                other => panic!("expected fixed fence collision, got {other:?}"),
+            }
+            match facts.collision(state("minecraft:scaffolding")) {
+                Some(mod_api::StateCollision::Contextual(boxes)) => {
+                    assert!(!boxes.is_empty());
+                }
+                other => panic!("expected contextual scaffolding collision, got {other:?}"),
+            }
+            assert_eq!(
+                facts.collision(state("minecraft:powder_snow")),
+                Some(mod_api::StateCollision::Contextual(Vec::new()))
+            );
+            assert_eq!(
+                facts.collision(state("minecraft:water")),
+                Some(mod_api::StateCollision::Contextual(Vec::new()))
+            );
+            for positional in [
+                "minecraft:bamboo",
+                "minecraft:pointed_dripstone",
+                "minecraft:shulker_box",
+                "minecraft:moving_piston",
+            ] {
+                assert_eq!(
+                    facts.collision(state(positional)),
+                    Some(mod_api::StateCollision::Positional),
+                    "expected positional collision for {positional}"
+                );
+            }
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.collision(unknown), None);
+        });
+    }
+
+    /// `BlockStates::landing` reads vanilla's static `BlockBehaviour.Properties` landing values
+    /// and answers `None` for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_landing_reads_static_properties() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(
+                facts.landing(stone),
+                Some(mod_api::BlockLanding::new(0.0, 0.0))
+            );
+            // Hay bale reduces fall damage via `HayBlock.fallOn`, not `Properties`.
+            assert_eq!(
+                facts.landing(state("minecraft:hay_block")),
+                Some(mod_api::BlockLanding::new(0.0, 0.0))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:slime_block")),
+                Some(mod_api::BlockLanding::new(1.0, 0.0))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:red_bed")),
+                Some(mod_api::BlockLanding::new(0.75, 0.5))
+            );
+            assert_eq!(
+                facts.landing(state("minecraft:shelf_mushroom")),
+                Some(mod_api::BlockLanding::new(0.75, 0.5))
+            );
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.landing(unknown), None);
+        });
+    }
+
+    /// `BlockStates::path_type` reads vanilla's static per-state `PathType` and answers `None`
+    /// for an unknown state.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_path_type_reads_static_classification() {
+        with_guests(|game| {
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| -> BlockState {
+                registry
+                    .default_state(name)
+                    .unwrap()
+                    .try_into_api()
+                    .unwrap()
+            };
+            let facts = game.block_states();
+            let stone = state("minecraft:stone");
+            assert_eq!(facts.path_type(stone), Some(mod_api::PathType::Blocked));
+            assert_eq!(
+                facts.path_type(state("minecraft:air")),
+                Some(mod_api::PathType::Open)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:oak_leaves")),
+                Some(mod_api::PathType::Leaves)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:oak_fence")),
+                Some(mod_api::PathType::Fence)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:water")),
+                Some(mod_api::PathType::Water)
+            );
+            assert_eq!(
+                facts.path_type(state("minecraft:lava")),
+                Some(mod_api::PathType::Lava)
+            );
+            let unknown = mod_api::BlockStateRecord::new(stone.block(), u16::MAX).into();
+            assert_eq!(facts.path_type(unknown), None);
+        });
+    }
+
+    /// `BlockStates::poi_type` answers vanilla POI types (bed head -> home, bell -> meeting,
+    /// lectern -> librarian), `None` for unclassified or unknown states, and includes states
+    /// mods add to a POI type and custom profession workstations, without loading any chunk.
+    #[test]
+    #[ignore = "daily"]
+    fn block_state_poi_type_reads_vanilla_and_mod_extensions() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            use horizon_world::poi::{PoiExtension, with_extensions};
+            use mod_api::{BlockStateRecord, Identifier};
+
+            let id = |s: &str| Identifier::parse(s).unwrap();
+            let parse =
+                |s: &str| -> BlockState { game.block_state_id(s).unwrap().try_into_api().unwrap() };
+            let facts = game.block_states();
+
+            let bed_head = parse("minecraft:red_bed[part=head]");
+            let bed_foot = parse("minecraft:red_bed[part=foot]");
+            let bell = parse("minecraft:bell");
+            let lectern = parse("minecraft:lectern");
+            let stone = parse("minecraft:stone");
+            let unknown: BlockState = BlockStateRecord::new(stone.block(), u16::MAX).into();
+
+            assert!(game.world.chunks.is_empty());
+            assert_eq!(facts.poi_type(bed_head), Some(id("minecraft:home")));
+            assert_eq!(facts.poi_type(bed_foot), None);
+            assert_eq!(facts.poi_type(bell), Some(id("minecraft:meeting")));
+            assert_eq!(facts.poi_type(lectern), Some(id("minecraft:librarian")));
+            assert_eq!(facts.poi_type(stone), None);
+            assert_eq!(facts.poi_type(unknown), None);
+
+            let stone_world_state = game
+                .pack
+                .assets
+                .registry
+                .state(
+                    game.pack
+                        .assets
+                        .registry
+                        .default_state("minecraft:stone")
+                        .unwrap(),
+                )
+                .unwrap()
+                .clone();
+            with_extensions(
+                vec![PoiExtension {
+                    state: stone_world_state,
+                    poi: "minecraft:armorer".into(),
+                }],
+                |refusals| {
+                    assert!(refusals.is_empty());
+                    assert_eq!(
+                        game.block_states().poi_type(stone),
+                        Some(id("minecraft:armorer"))
+                    );
+                },
+            );
+            assert_eq!(game.block_states().poi_type(stone), None);
+
+            // A remote join stages no `world_tables`, so the stations snapshot
+            // never gains a mod profession's custom workstation POI. The
+            // declarations collected for the remote join name it instead.
+            game.mods.profession_declarations = std::sync::Arc::new(std::sync::OnceLock::new());
+            game.mods
+                .profession_declarations
+                .set(vec![(
+                    "test".into(),
+                    mod_api::ProfessionDefinition {
+                        key: mod_api::ProfessionKey(id("test:claimer")),
+                        workstations: vec![mod_api::ProfessionWorkstation {
+                            poi: mod_api::PoiKey(id("test:claimed")),
+                            block: id("minecraft:stone"),
+                            properties: Vec::new(),
+                        }],
+                        held_poi: Vec::new(),
+                        acquirable_poi: vec![mod_api::PoiKey(id("test:claimed"))],
+                        requested_items: Vec::new(),
+                        secondary_blocks: Vec::new(),
+                        work_sound: None,
+                        trades: Vec::new(),
+                    },
+                )])
+                .expect("fresh declarations lock");
+            assert_eq!(
+                game.block_states().poi_type(stone),
+                Some(id("test:claimed"))
+            );
+            // Vanilla classification still wins over a workstation match.
+            assert_eq!(
+                game.block_states().poi_type(bed_head),
+                Some(id("minecraft:home"))
+            );
+            assert_eq!(game.block_states().poi_type(unknown), None);
+            assert!(game.world.chunks.is_empty());
         });
     }
 

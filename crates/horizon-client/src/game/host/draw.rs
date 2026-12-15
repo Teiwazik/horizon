@@ -79,6 +79,11 @@ impl DrawContext for GameDrawContext<'_, '_> {
         self.game
             .native_fill_gradient(&mut *self.surface, rect, top, bottom)
     }
+    fn triangles(&mut self, triangles: &[[GuiVertex; 3]]) {
+        let translation = self.translation();
+        self.game
+            .native_triangles(&mut *self.surface, triangles, translation)
+    }
     fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
         let dst = self.translated_rect(dst);
         self.game
@@ -306,7 +311,9 @@ impl DrawContext for GameDrawContext<'_, '_> {
     }
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         let rect = self.translated_rect(field.rect);
-        let inside_clip = self.clips.contains([self.game.cursor.0, self.game.cursor.1]);
+        let inside_clip = self
+            .clips
+            .contains([self.game.cursor.0, self.game.cursor.1]);
         self.game
             .native_widget_text_field(&mut *self.surface, field, rect, inside_clip)
     }
@@ -413,6 +420,9 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn set_glint(&mut self, glint: bool) {
         self.game.native_draw_set_glint(&mut *self.surface, glint)
     }
+    fn unlit(&mut self, on: bool) {
+        self.game.native_draw_unlit(&mut *self.surface, on)
+    }
     fn model_frame(&mut self) -> bool {
         self.game.native_draw_model_frame(&mut *self.surface)
     }
@@ -436,6 +446,10 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
         };
         self.game
             .native_draw_block(&mut *self.surface, block, properties)
+    }
+    fn block_entity(&mut self, state: BlockState, entity: &SceneBlockEntity) -> bool {
+        self.game
+            .native_draw_block_entity(&mut *self.surface, state, entity)
     }
     fn item(
         &mut self,
@@ -491,6 +505,16 @@ impl BlockEntityDrawContext for GameBlockEntityDrawContext<'_, '_> {
     fn model_part(&mut self, part: &ModelPart, sprite: &str, tint: u32) -> bool {
         self.game
             .native_draw_model_part(&mut *self.surface, part, sprite, tint)
+    }
+    fn kept_model(
+        &mut self,
+        model: KeptModel,
+        parts: &[PartOverride],
+        sprite: &str,
+        tint: u32,
+    ) -> bool {
+        self.game
+            .native_draw_kept_model(&mut *self.surface, model, parts, sprite, tint)
     }
     fn fluid_box(
         &mut self,
@@ -554,6 +578,14 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
         self.game.native_world_draw_text(&mut *self.surface, text)
     }
+    fn prepared_text(
+        &mut self,
+        text: PreparedWorldTextRef,
+        placement: &WorldTextPlacement,
+    ) -> Result<(), PreparedWorldTextError> {
+        self.game
+            .native_world_draw_prepared_text(&mut *self.surface, text, placement)
+    }
     fn pipeline_quads(
         &mut self,
         pipeline: RenderPipelineRef,
@@ -561,6 +593,21 @@ impl WorldDrawContext for GameWorldDrawContext<'_, '_> {
     ) -> Result<(), PipelineDrawError> {
         self.game
             .native_world_draw_pipeline_quads(&mut *self.surface, pipeline, quads)
+    }
+    fn write_pipeline_buffer(
+        &mut self,
+        pipeline: RenderPipelineRef,
+        buffer: u32,
+        offset: u32,
+        bytes: &[u8],
+    ) -> Result<(), PipelineDrawError> {
+        self.game.native_world_draw_write_pipeline_buffer(
+            &mut *self.surface,
+            pipeline,
+            buffer,
+            offset,
+            bytes,
+        )
     }
     fn usage(&self) -> WorldDrawUsage {
         self.game.native_world_draw_usage(&*self.surface)

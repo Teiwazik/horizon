@@ -125,22 +125,16 @@ impl Game<'_> {
             None => spec == damage_type,
         };
         let p = self.player.as_ref()?;
-        let angle = match from {
-            Some(src) => {
-                // calculateViewVector(0, yHeadRot) against the flattened direction.
-                let yaw = (-self.yaw).to_radians();
-                let view = [yaw.sin() as f64, yaw.cos() as f64];
-                let (dx, dz) = (src[0] - p.position.x, src[2] - p.position.z);
-                let len = (dx * dx + dz * dz).sqrt();
-                let to = if len < 1.0e-4 {
-                    [0.0, 0.0]
-                } else {
-                    [dx / len, dz / len]
-                };
-                (to[0] * view[0] + to[1] * view[1]).acos()
-            }
-            None => f64::from(std::f32::consts::PI),
-        };
+        let angle = from.map_or(
+            horizon_world::view_direction::BLOCKING_FALLBACK_ANGLE,
+            |[x, y, z]| {
+                horizon_world::view_direction::blocking_angle(
+                    horizon_core::geometry::Vec3::new(x, y, z),
+                    p.position,
+                    self.yaw,
+                )
+            },
+        );
         let (threshold, base, factor) = component.item_damage;
         Some(Blocking {
             rules: BlockingRules {
@@ -213,6 +207,9 @@ impl Game<'_> {
                     *self.stack_in_mut(slot) = updated;
                     if let Some(broken) = broken {
                         self.using = None;
+                        // The use ends silently with the broken shield: drop
+                        // its start snapshot so no later stop can notify it.
+                        self.use_start = Default::default();
                         // ItemStack.hurtAndBreak: onEquippedItemBroken for the hand it was used from.
                         let hand = if slot == OFFHAND_SLOT {
                             horizon_core::equipment_slot::EquipmentSlot::OffHand
@@ -388,8 +385,9 @@ mod durability_tests {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let mut shield = ItemStack::new("minecraft:shield", 1);
             shield.damage = game.items().get(&shield.item).unwrap().max_damage - 1;
-            game.offhand = Some(shield);
+            game.offhand = Some(shield.clone());
             game.using = Some((OFFHAND_SLOT, 20));
+            game.use_start = super::super::using_item::UseStart::of(shield);
             game.after_block(
                 BlockOutcome {
                     blocking_item_used: true,
@@ -413,6 +411,9 @@ mod durability_tests {
             );
             assert!(game.offhand.is_none());
             assert!(game.using.is_none());
+            // The broken shield's use ended silently: its start snapshot is
+            // gone, so a later stop cannot notify the broken shield.
+            assert!(game.use_start.item.is_none());
         });
     }
 

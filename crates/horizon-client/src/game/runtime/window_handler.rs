@@ -305,6 +305,16 @@ impl Game<'_> {
             }
         }
         follow_keymap(&mut event);
+        // The button as reported, before Ctrl-click emulation swaps it: the
+        // physical-input queries read this, and it is kept current even for
+        // events the loading-overlay preview then takes.
+        if let WindowEvent::MouseInput { state, button, .. } = &event {
+            if *state == ElementState::Pressed {
+                self.raw_physical_buttons.insert(*button);
+            } else {
+                self.raw_physical_buttons.remove(button);
+            }
+        }
         // MacosUtil.setCtrlClickEmulatesRightClick: Control + left click is a right click.
         if let WindowEvent::MouseInput { state, button, .. } = &mut event
             && *button == MouseButton::Left
@@ -447,6 +457,9 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        // This frame's draw has not answered yet; pacing falls back to asking (see
+        // `frame_limit_answer`) only for a frame that never draws.
+        self.framerate_limit_answer = None;
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest

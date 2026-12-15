@@ -129,63 +129,17 @@ impl Game<'_> {
         cart: &super::minecarts::Minecart,
         rider: &horizon_client::mobs::Mob,
     ) -> Option<(Vec3, Option<crate::pose::Pose>)> {
-        use horizon_core::geometry::Aabb;
-        let direction =
-            (f64::from(cart.yaw) / 90.0 + 0.5).floor() as i32 + if cart.flipped { 3 } else { 1 };
-        let (fx, fz) = [(0, 1), (-1, 0), (0, -1), (1, 0)][(direction & 3) as usize];
-        let (rx, rz) = (-fz, fx);
-        let offsets = [
-            (rx, rz),
-            (-rx, -rz),
-            (rx - fx, rz - fz),
-            (-rx - fx, -rz - fz),
-            (fx + rx, fz + rz),
-            (fx - rx, fz - rz),
-            (-fx, -fz),
-            (fx, fz),
-        ];
-        let [bx, by, bz] =
-            [cart.position.x, cart.position.y, cart.position.z].map(|v| v.floor() as i32);
         // The search returns the standing pose, so a candidate must fit the
         // standing box, not the rider's current-pose box.
         let (stand_width, stand_height, _) = rider.dims_in_pose(mod_api::Pose::Standing);
-        let half = stand_width.min(1.0) / 2.0;
-        for dy in [0, 1, -1] {
-            for (dx, dz) in offsets {
-                let p = [bx + dx, by + dy, bz + dz];
-                let shape = self.block_collision_shape(p);
-                let below = self.block_collision_shape([p[0], p[1] - 1, p[2]]);
-                let floor = horizon_core::geometry::block_floor_height(&shape, || &below);
-                if !floor.is_infinite() && floor < 1.0 {
-                    let at = Vec3::new(
-                        f64::from(p[0]) + 0.5,
-                        f64::from(p[1]) + floor,
-                        f64::from(p[2]) + 0.5,
-                    );
-                    let bounds = Aabb::new(
-                        Vec3::new(at.x - half, at.y, at.z - half),
-                        Vec3::new(at.x + half, at.y + stand_height, at.z + half),
-                    );
-                    if self.can_dismount_to(bounds) {
-                        return Some((at, Some(crate::pose::Pose::Standing)));
-                    }
-                }
-            }
-        }
-        // On top of the cart, in the standing pose when it fits under the
-        // ceiling there (`DismountHelper.findCeilingFrom`).
-        let top = cart.position.y + super::minecarts::HEIGHT;
-        let ty = top.floor() as i32;
-        let blocks = (top - f64::from(ty) + stand_height).ceil() as i32;
-        let ceiling = (0..blocks)
-            .find_map(|y| {
-                let shape = self.block_collision_shape([bx, ty + y, bz]);
-                (!shape.is_empty())
-                    .then(|| f64::from(ty + y) + shape.min(horizon_core::geometry::Axis::Y))
-            })
-            .unwrap_or(f64::INFINITY);
-        let pose = (top + stand_height <= ceiling).then_some(crate::pose::Pose::Standing);
-        Some((Vec3::new(cart.position.x, top, cart.position.z), pose))
+        let (position, standing) = horizon_gameplay::vehicle_teleport::cart_dismount(
+            cart,
+            stand_width,
+            stand_height,
+            |pos| self.block_collision_shape(pos),
+            |bounds| self.can_dismount_to(bounds),
+        );
+        Some((position, standing.then_some(crate::pose::Pose::Standing)))
     }
 
     /// `Entity.teleportCrossDimension` retains its ordered passenger list before
@@ -466,7 +420,8 @@ impl Game<'_> {
                     .map(|motion| super::commands::teleport_velocity(motion, relative, false)),
                 TeleportMotion::Stop => None,
             };
-            let from = game.place_teleport_in_level(target, at, rotation, [false; 3], turn_riders);
+            let from =
+                game.place_teleport_in_level(target, at, rotation, [false; 3], turn_riders, false);
             if let Some(from) = from
                 && game.options.dedicated.is_some()
             {
@@ -664,6 +619,7 @@ impl Game<'_> {
                             turn,
                             [false; 3],
                             true,
+                            false,
                         );
                     }
                 }
@@ -831,6 +787,11 @@ impl Game<'_> {
             Target::Stand(id) if yaw.is_finite() => {
                 if let Some(a) = self.armor_stands.iter_mut().find(|a| a.id == id) {
                     a.yaw = yaw;
+                    if let Some(pitch) = pitch {
+                        a.pitch = pitch;
+                    }
+                    a.previous_yaw = yaw;
+                    a.previous_pitch = a.pitch;
                 }
             }
             Target::Boat(id) if yaw.is_finite() => {
@@ -840,6 +801,8 @@ impl Game<'_> {
                         if let Some(pitch) = pitch {
                             b.pitch = pitch;
                         }
+                        b.previous_yaw = yaw;
+                        b.previous_pitch = b.pitch;
                     });
                 }
             }
@@ -850,6 +813,38 @@ impl Game<'_> {
                         if let Some(pitch) = pitch {
                             c.pitch = pitch;
                         }
+                    });
+                }
+            }
+            Target::Item(id) if yaw.is_finite() => {
+                if let Some(i) = self.dropped.iter().position(|e| e.id == id) {
+                    self.dropped.update(i, |item| {
+                        if yaw.is_finite() {
+                            item.rotation[0] = yaw;
+                        }
+                        if let Some(pitch) = pitch {
+                            item.rotation[1] = pitch;
+                        }
+                    });
+                }
+            }
+            Target::Orb(id) if yaw.is_finite() => {
+                if let Some(o) = self.orbs.iter_mut().find(|o| o.id == id) {
+                    o.rotation[0] = yaw;
+                    if let Some(pitch) = pitch {
+                        o.rotation[1] = pitch;
+                    }
+                }
+            }
+            Target::Projectile(id) if yaw.is_finite() => {
+                if let Some(i) = self.creatures.projectiles.iter().position(|p| p.id == id) {
+                    self.creatures.projectiles.update(i, |p| {
+                        p.yaw = yaw;
+                        if let Some(pitch) = pitch {
+                            p.pitch = pitch;
+                        }
+                        p.previous_yaw = p.yaw;
+                        p.previous_pitch = p.pitch;
                     });
                 }
             }
@@ -885,6 +880,45 @@ mod tests {
         assert_eq!(absolute_pitch(f32::NEG_INFINITY), Some(-90.0));
         assert_eq!(absolute_pitch(45.0), Some(45.0));
         assert_eq!(absolute_pitch(f32::NAN), None);
+    }
+    /// `/rotate` is `Entity.forceSetRotation` on every entity: an experience
+    /// orb and a projectile take the turn, and the `Rotation` `/data get`
+    /// reads back (the saved form) is the turn's.
+    #[test]
+    #[ignore = "daily"]
+    fn rotate_turns_orbs_and_projectiles() {
+        use crate::game::game_tests::tests::server_game;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("summon minecraft:experience_orb 0.5 100 0.5 {NoGravity:1b}"));
+        assert!(game.run_command(
+            "summon minecraft:arrow 2.5 100 0.5 {NoGravity:1b,inGround:1b}"
+        ));
+        assert!(game.run_command("rotate @e[type=minecraft:experience_orb,limit=1] 90 -45"));
+        assert!(game.run_command("rotate @e[type=minecraft:arrow,limit=1] 90 -45"));
+        let orb_id = game.orbs.last().expect("the orb is in the level").id;
+        assert_eq!(game.orbs.last().unwrap().rotation, [90.0, -45.0]);
+        let orb_tag = game.command_target_nbt(Target::Orb(orb_id)).unwrap();
+        assert_eq!(
+            horizon_client::entity_nbt::rotation(&orb_tag),
+            [90.0, -45.0]
+        );
+        let shot_id = game
+            .creatures
+            .projectiles
+            .last()
+            .expect("the arrow is in the level")
+            .id;
+        let shot = game.creatures.projectiles.last().unwrap();
+        assert_eq!([shot.yaw, shot.pitch], [90.0, -45.0]);
+        assert_eq!([shot.previous_yaw, shot.previous_pitch], [90.0, -45.0]);
+        let arrow_tag = game.command_target_nbt(Target::Projectile(shot_id)).unwrap();
+        assert_eq!(
+            horizon_client::entity_nbt::rotation(&arrow_tag),
+            [90.0, -45.0]
+        );
     }
     #[test]
     fn an_absolute_turn_keeps_the_riders_angle_to_the_vehicle() {

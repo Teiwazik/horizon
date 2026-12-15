@@ -16,7 +16,7 @@ use horizon_client::{
     containers::{BlockEntity, FurnaceKind},
     hud::{HudAtlas, HudBatch, Rect, rgba},
     items::ItemStack,
-    menu::place::{PostPlace, Stacked},
+    menu::place::{CraftScratch, PostPlace, Stacked},
     random_source,
     recipe_book::{Book, BookType, ClientBook, Collection, Entry, GhostTarget, Tab},
     recipe_book_screen::{
@@ -86,7 +86,10 @@ pub(super) struct RecipeUi {
     custom: mod_screen::ModRecipeUi,
     /// The last authoritative property-set and stonecutter generation.
     pub(super) server_properties: crate::recipe_book::ServerRecipeProperties,
-    book: Option<Book>,
+    /// Single player: the station tables of the server this window runs,
+    /// which its world's packs are part of (`Integrated::stations`).
+    pub(super) integrated_stations: Option<std::sync::Arc<horizon_client::stations::StationData>>,
+    pub(in crate::game) book: Option<Book>,
     tab: Option<Tab>,
     pub(super) search: Option<EditBox>,
     page: usize,
@@ -450,7 +453,7 @@ impl Game<'_> {
                 items: self.items(),
                 recipes: self.recipes(),
                 brewing: &self.stations().brewing,
-                banners: &self.stations().banners,
+                banners: self.active_banners(),
                 station_recipes: &self.stations().recipes,
                 stonecutting: None,
                 enchantments: &self.stations().enchantments,
@@ -652,10 +655,10 @@ impl Game<'_> {
         };
         let filtering = self.book_filtering(book_type);
         let (gw, gh) = self.book_grid();
-        let available = self.book_available(book_type);
-        let shown = |e: &Entry| {
+        let (available, mut scratch) = (self.book_available(book_type), CraftScratch::default());
+        let mut shown = |e: &Entry| {
             (book_type != BookType::Crafting || e.fits(gw, gh))
-                && (!filtering || book.can_craft(e, &available))
+                && (!filtering || book.can_craft_with(e, &available, &mut scratch))
         };
         let new = |level: &Self, e: &Entry| level.level.recipe_book.to_be_displayed.contains(&e.id);
         let mut tabs = Vec::new();
@@ -709,13 +712,11 @@ impl Game<'_> {
         let Some(book) = ui.book.as_ref() else {
             return View::default();
         };
-        let available = self.book_available(book_type);
+        let (available, mut scratch) = (self.book_available(book_type), CraftScratch::default());
         let (gw, gh) = self.book_grid();
-        let selected = |e: &Entry| match book_type {
-            BookType::Crafting => e.fits(gw, gh),
-            _ => true,
-        };
-        let craftable = |e: &Entry| selected(e) && book.can_craft(e, &available);
+        let selected = |e: &Entry| book_type != BookType::Crafting || e.fits(gw, gh);
+        let mut craftable =
+            |e: &Entry| selected(e) && book.can_craft_with(e, &available, &mut scratch);
         let filtering = self.book_filtering(book_type);
         let mut tabs = Vec::new();
         for tab in book_type.tabs() {
@@ -1755,6 +1756,11 @@ impl Game<'_> {
             return;
         };
         if self.remote.is_some() {
+            // No server number for this entry yet: a vanilla client sends
+            // no placement it cannot name (#21435).
+            if entry.display_id < 0 {
+                return;
+            }
             // The server places it and answers with the slots, or a ghost.
             let container = self.remote_menu_id();
             self.send(horizon_protocol::packets::play::Serverbound::PlaceRecipe(
@@ -1838,6 +1844,10 @@ impl Game<'_> {
             self.server_entries_over(&mut book, p.entries.iter());
             self.recipe_ui.book = Some(book);
         }
+        // A replacing packet cleared the book above: rebuild it now, so
+        // remote crafting prediction reads the confirmed set instead of
+        // the empty fallback until the book panel next opens (#21435).
+        self.ensure_book();
         self.recipe_toast(&toast);
     }
     /// ClientboundRecipeBookRemovePacket.
@@ -2054,6 +2064,7 @@ impl Game<'_> {
             .recipe_ui
             .ghost
             .iter()
+            .filter(|g| !self.screen_slot_hidden(g.slot))
             .map(|g| {
                 let (sx, sy) = self.slot_position(g.slot);
                 GhostView {

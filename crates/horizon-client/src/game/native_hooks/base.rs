@@ -372,9 +372,11 @@ impl GameLevel<'_> {
     /// it is placed (`BlockItem.canPlace`), from a shape update of a block
     /// whose template checks it (a plant, a torch, a sign: false breaks the
     /// block with its drops), and wherever else vanilla asks. `state` may not
-    /// be in the world yet, so decide from `state`. Answer only for your own
-    /// blocks: `Some(false)` refuses the spot, `Some(true)` allows it, and
-    /// the block's own rule doesn't run. The level is read-only. Asked on
+    /// be in the world yet, so decide from `state`. Answer for your own
+    /// blocks; on a vanilla block, answer only `Some(false)` (a stricter
+    /// rule) or `None`, never `Some(true)`. `Some(false)` refuses the spot,
+    /// `Some(true)` allows it, and the block's own rule doesn't run; the
+    /// first part returning `Some` wins. The level is read-only. Asked on
     /// every shape update of such a block: keep it short.
     #[inline(always)]
     pub(in crate::game) fn native_can_survive(
@@ -443,7 +445,8 @@ impl GameLevel<'_> {
     /// survival and entity obstruction checks. A trait mod returns
     /// `Some(Some(state))` to choose a state, `Some(None)` to refuse, or
     /// `None` to leave the answer to the next mod or vanilla.
-    /// Authoritative servers only.
+    /// Asked on both sides: authoritative servers and remote clients during
+    /// dry placement prediction.
     #[inline(always)]
     #[allow(clippy::option_option)]
     pub(in crate::game) fn native_state_for_placement(
@@ -536,8 +539,8 @@ impl Game<'_> {
     /// The frame rate this window is about to be held to: Max Framerate after the
     /// inactivity throttle and Battery Mode (260 is unlimited). `focused` is whether the
     /// window has focus, `minimized` whether it is minimised and `in_world` whether a world
-    /// is open. A mod may lower `limit`, as Dynamic FPS does for a window in the background:
-    /// Horizon keeps the lower of its own limit and the mod's, and ignores values below 1.
+    /// is open. A mod may replace `limit` (lower it, raise it up to 260, or set `0` to skip
+    /// rendering and presenting this frame); values below `0` keep Horizon's limit.
     pub(in crate::game) fn native_framerate_limit(
         &self,
         focused: bool,
@@ -883,8 +886,8 @@ impl Game<'_> {
     /// `native_command` runs: push a `mod_api::Command` per usage. Asked when a
     /// connection starts and again when the server sends its own tree, so the
     /// chat box colours, completes and lists them as the game's own; a name
-    /// the game already has keeps that command's behaviour. A client command
-    /// has no operator level: one with a nonzero level is left out.
+    /// the game already has keeps that command's behaviour. A usage may carry
+    /// an operator level: below it, the usage is neither completed nor run.
     pub(in crate::game) fn native_register_client_commands(
         &mut self,
         commands: &mut Vec<mod_api::Command>,
@@ -1260,6 +1263,19 @@ impl Game<'_> {
         origin: [f32; 2],
     ) {
         self.fire_screen_draw(block, data, draw, origin);
+    }
+    /// Draw block `block`'s screen at `origin` (GUI pixels), over the plain panel
+    /// and under items/labels, from 16-bit wire `data` and optional block `pos`.
+    /// Draw with `native_sprite`, `native_fill` and `native_text`.
+    pub(in crate::game) fn native_screen_draw_v2(
+        &self,
+        block: &str,
+        data: &[i32],
+        draw: &mut HudBatch,
+        origin: [f32; 2],
+        pos: Option<[i32; 3]>,
+    ) {
+        self.fire_screen_draw_v2(block, data, draw, origin, pos);
     }
     /// The open screen has drawn itself and its tooltips (`Screen.extractRenderStateWithTooltipAndSubtitles`,
     /// the point of `ScreenEvent.Render.Post`): draw over it with
@@ -2347,6 +2363,17 @@ impl Game<'_> {
     ) {
         self.fire_player_bucket_entity(player, name, entity_id, entity);
     }
+    /// A server player milked a cow, a mooshroom or a goat with a bucket, after the milk bucket
+    /// was given. `entity` is the species id. Server-side.
+    pub(in crate::game) fn native_player_milk_entity(
+        &mut self,
+        player: u128,
+        name: &str,
+        entity_id: i32,
+        entity: &str,
+    ) {
+        self.fire_player_milk_entity(player, name, entity_id, entity);
+    }
     /// A server player changed a beacon's selected effects, after they were stored. Each selected
     /// effect is its load-owned key; None means no effect. Server-side.
     pub(in crate::game) fn native_player_change_beacon_effect(
@@ -2786,7 +2813,7 @@ impl Game<'_> {
     ) {
         self.fire_prepare_item_enchant(player, name, pos, costs);
     }
-    /// A player took an anvil's result at `pos` (`AnvilCraftEvent.Pre`), before the levels are charged, the inputs used up and the anvil worn. `craft` holds the inputs and the result as they were before. Set `cancel` to refuse the take: the result stays in its slot and the inputs, levels, inventory and cursor are as before the click.
+    /// A player took an anvil's result at `pos` (`AnvilCraftEvent.Pre`), before the levels are charged, the inputs used up and the anvil worn. `craft` holds the inputs, the result, and the menu's experience level cost (`xp_cost`) as they were before the take. Set `cancel` to refuse the take: the result stays in its slot and the inputs, levels, inventory and cursor are as before the click.
     pub(in crate::game) fn native_anvil_craft_pre(
         &mut self,
         player: u128,
@@ -2797,7 +2824,7 @@ impl Game<'_> {
     ) {
         self.fire_anvil_craft_pre(player, name, pos, craft, cancel);
     }
-    /// A player took an anvil's result at `pos` and the levels, inputs and anvil wear are done (`AnvilCraftEvent.Post`); a broken anvil is already air. `craft` holds the inputs and the result as they were before. Not called when `native_anvil_craft_pre` cancelled.
+    /// A player took an anvil's result at `pos` and the levels, inputs and anvil wear are done (`AnvilCraftEvent.Post`); a broken anvil is already air. `craft` holds the inputs, the result, and the pre-take experience level cost (`xp_cost`), shared identically with `anvil_craft_pre`. Not called when `native_anvil_craft_pre` cancelled.
     pub(in crate::game) fn native_anvil_craft_post(
         &mut self,
         player: u128,
@@ -2954,6 +2981,13 @@ impl Game<'_> {
         state: &str,
     ) {
         self.fire_raid_state_change(raid, pos, state);
+    }
+
+    /// The server is starting a whole-world save cycle, after save admission
+    /// succeeds and before any level, player, or level-data writing starts.
+    /// `wait` says chunk writes will be flushed before returning.
+    pub(in crate::game) fn native_world_save_start(&mut self, wait: bool) {
+        self.fire_world_save_start(wait);
     }
 
     /// The server completed a world save cycle. `wait` says chunk writes were
@@ -3253,6 +3287,13 @@ impl Game<'_> {
     ) {
         self.fire_player_arm_swing(player, name, hand);
     }
+    /// A guest's raw `UseItem` packet reached the server, with the held item's id. Server-side.
+    pub(in crate::game) fn native_player_air_right_click(
+        &mut self,
+        call: mod_api::__private::PlayerAirRightClickCall<'_>,
+    ) {
+        self.fire_player_air_right_click(call);
+    }
     /// A guest's accepted movement made the server jump them from the ground. Server-side.
     pub(in crate::game) fn native_player_jump(&mut self, player: u128, name: &str) {
         self.fire_player_jump(player, name);
@@ -3420,6 +3461,21 @@ impl Game<'_> {
     ) {
         self.fire_can_eat(stack, vanilla_can_eat, can_eat);
     }
+    /// `Player.canEat` for `player` and held `stack` (None for an empty hand) for food and cake:
+    /// the additive sibling of `native_can_eat`, asked after it with its answer (or vanilla's)
+    /// as `vanilla_can_eat`. Cake uses `can_always_eat = false`. Answer `Some(false)` to refuse
+    /// the food, `Some(true)` to let a full player eat; `can_eat` left `None` keeps
+    /// `vanilla_can_eat`. Both sides (the client starts eating as the server does), so answer
+    /// from `player`, `stack`, and read-only host state alone.
+    pub(in crate::game) fn native_can_eat_with_player(
+        &self,
+        player: PlayerRef,
+        stack: Option<&ItemStack>,
+        vanilla_can_eat: bool,
+        can_eat: &mut Option<bool>,
+    ) {
+        self.fire_can_eat_with_player(player, stack, vanilla_can_eat, can_eat);
+    }
     /// NeoForge's `LivingEntityUseItemEvent.Start`: `entity` starts using
     /// `stack` in `hand` (`LivingEntity.startUsingItem`), for `duration`
     /// ticks (`native_use_duration`'s answer). `entity` is a mob's
@@ -3578,6 +3634,19 @@ impl Game<'_> {
         used: &mut bool,
     ) {
         self.fire_release_using(stack, entity, time_left, used);
+    }
+    /// NeoForge's `IItemExtension.onStopUsing`: `entity` (`None` for a
+    /// player) stopped using `stack` in `hand` with `time_left` ticks
+    /// remaining (`0` when the use finished naturally). Fires once per
+    /// stop on both sides after the use state is cleared.
+    pub(in crate::game) fn native_on_stop_using(
+        &mut self,
+        stack: &ItemStack,
+        entity: Option<i32>,
+        hand: Hand,
+        time_left: i32,
+    ) {
+        self.fire_on_stop_using(stack, entity, hand, time_left);
     }
     /// A player breaks the block `state` at `pos`, once the game allowed it
     /// (the held item can break blocks, the debug stick didn't take the
@@ -4650,10 +4719,11 @@ impl Game<'_> {
         true
     }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
-    /// `name` (vanilla's `gui/...`, or a content mod's GUI texture
-    /// `mymod:gui/...`), drawn stretched into `dst` (`[x, y, w, h]` in GUI
-    /// pixels), every texel multiplied by `tint` (`0xAARRGGBB`, a fluid's colour)
-    /// when there is one. False when there is no such sprite.
+    /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
+    /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
+    /// drawn stretched into `dst` (`[x, y, w, h]` in GUI pixels), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`, a fluid's colour) when there is one.
+    /// False when there is no such sprite.
     pub(in crate::game) fn native_sprite(
         &self,
         batch: &mut HudBatch,
@@ -4662,17 +4732,7 @@ impl Game<'_> {
         dst: [f32; 4],
         tint: Option<u32>,
     ) -> bool {
-        let Some(mut r) = self.gui.atlas.sprites.get(name).copied() else {
-            return false;
-        };
-        let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-        r.u0 += src[0] * du;
-        r.v0 += src[1] * dv;
-        r.u1 = r.u0 + src[2] * du;
-        r.v1 = r.v0 + src[3] * dv;
-        let [a, red, green, blue] = tint.unwrap_or(u32::MAX).to_be_bytes();
-        batch.rect_uv(dst[0], dst[1], dst[2], dst[3], r, rgba(red, green, blue, a));
-        true
+        draw_gui_sprite(&self.gui.atlas, batch, name, src, dst, tint)
     }
     /// Item `item`'s icon (`mymod:machine`) with its top left at `at`,
     /// `size` GUI pixels square (16 in a slot); false for an unknown item.
@@ -4978,6 +5038,20 @@ impl Game<'_> {
             game_time: self.world.game_time,
             day_time: self.world.day_time,
         })
+    }
+    /// The client's tick rate state as the server last synchronised it
+    /// (`ClientLevel.tickRateManager`), `None` outside a client world.
+    pub(in crate::game) fn tick_rate(&self) -> Option<mod_api::ClientTickRate> {
+        self.remote
+            .as_ref()
+            .is_some_and(|r| r.has_level())
+            .then(|| {
+                mod_api::ClientTickRate::new(
+                    self.clock.rate(),
+                    self.clock.frozen(),
+                    self.clock.frozen_ticks_to_run(),
+                )
+            })
     }
     /// The saved key and modifiers for an owner-bound registration, or its declared default.
     pub(in crate::game) fn mod_key(

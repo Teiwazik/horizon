@@ -7,7 +7,7 @@
 //! the pick), so a frog that is not walking croaks in three of four idle
 //! picks: `Croak` takes those, and the frog's stroll then follows at once.
 use super::{
-    DamageLevel, Mob, MobEvent, MobWorld, Species, Who,
+    DamageLevel, Mob, MobEvent, MobWorld, Seen, Species, Who,
     goals::{
         AnimalPanic, Breed, Cx, Goal, LOOK, LookAtPlayer, MOVE, RandomLookAround, Stroll, Tempt,
         goal_clone,
@@ -134,12 +134,13 @@ pub fn register(m: &mut Mob) {
     g.add(2, LaySpawn::default());
     g.add(3, LongJump::default());
     g.add(4, Croak);
+    g.add(5, TryFindLand::default());
     g.add(
-        5,
+        6,
         Unless(laying_trip, Stroll::avoiding_water(1.0).interval(1)),
     );
-    g.add(6, LookAtPlayer::new(6.0));
-    g.add(7, RandomLookAround::default());
+    g.add(7, LookAtPlayer::new(6.0));
+    g.add(8, RandomLookAround::default());
 }
 
 /// `Entity.setPose` and `Frog.onSyncedDataUpdated(DATA_POSE)`.
@@ -192,7 +193,8 @@ pub fn travel(
     true
 }
 
-/// `Frog.canEat`: a slime or magma cube of size 1.
+/// `Frog.canEat`: in `#frog_food` as the world's packs bind it, and a slime
+/// or magma cube only at size 1.
 /// `Frog.updateWalkAnimation`: the frog's short steps walk the legs 25 times
 /// the distance (the base is 4), and not at all while the jump plays.
 pub fn walk_target(m: &Mob, distance: f32) -> f32 {
@@ -203,8 +205,9 @@ pub fn walk_target(m: &Mob, distance: f32) -> f32 {
     }
 }
 
-fn can_eat(species: Species, size: i32) -> bool {
-    matches!(species, Species::Slime | Species::MagmaCube) && size == 1
+fn can_eat(w: &MobWorld, s: &Seen) -> bool {
+    w.entity_type_is("minecraft:frog_food", &s.kind.id)
+        && (!matches!(s.species, Species::Slime | Species::MagmaCube) || s.size == 1)
 }
 
 /// `FrogAttackablesSensor` (every 20 ticks) and the memory timers.
@@ -224,7 +227,8 @@ pub fn server_ai_step(m: &mut Mob, w: &MobWorld) {
     let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
     let nearest = w
         .nearby(m.position, DETECTION_DISTANCE, |s| {
-            can_eat(s.species, s.size)
+            s.id != m.id
+                && can_eat(w, s)
                 && !unreachable.contains(&s.id)
                 && w.line_of_sight(eye, Vec3::new(s.position.x, s.eye_y, s.position.z))
         })
@@ -329,6 +333,63 @@ impl<G: Goal + Clone + 'static> Goal for Unless<G> {
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.1.tick(m, cx)
+    }
+}
+
+/// `FrogAi`'s idle `TryFindLand`: a frog in water makes for the nearest standable
+/// block within 8 blocks, at speed 1.5, and looks again at most every 60 ticks.
+#[derive(Clone, Debug, Default)]
+struct TryFindLand {
+    target: Option<[i32; 3]>,
+    last_try: i64,
+}
+impl Goal for TryFindLand {
+    goal_clone!();
+    fn flags(&self) -> u8 {
+        MOVE
+    }
+    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
+        if !m.fluids.in_water {
+            return false;
+        }
+        let now = cx.w.game_time;
+        if now - self.last_try < 60 {
+            return false;
+        }
+        self.last_try = now;
+        let at = [
+            m.position.x.floor() as i32,
+            m.position.y.floor() as i32,
+            m.position.z.floor() as i32,
+        ];
+        // `canStandOn`: an empty collision shape at the cell (and no water in it),
+        // a non-empty block below.
+        self.target = manhattan_box(at, 8)
+            .into_iter()
+            .filter(|p| {
+                LaySpawn::empty(cx.w, *p)
+                    && !LaySpawn::empty(cx.w, [p[0], p[1] - 1, p[2]])
+                    && cx.w.fluid(p[0], p[1], p[2]) != Fluid::Water
+            })
+            .min_by_key(|p| {
+                let dx = f64::from(p[0]) + 0.5 - m.position.x;
+                let dy = f64::from(p[1]) - m.position.y;
+                let dz = f64::from(p[2]) + 0.5 - m.position.z;
+                (dx * dx + dy * dy + dz * dz).to_bits()
+            });
+        self.target.is_some()
+    }
+    fn can_continue(&mut self, m: &mut Mob, _cx: &mut Cx) -> bool {
+        !m.ai.nav.is_done()
+    }
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        if let Some(p) = self.target {
+            let path = m.create_path_to(cx.w, p, 0);
+            m.nav_move_to_path(cx.w, path, 1.5);
+        }
+    }
+    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+        m.nav_stop();
     }
 }
 
@@ -538,10 +599,7 @@ impl Goal for ShootTongue {
         let super::TargetChange::Set(Some(Who::Mob(id))) = change else {
             return false;
         };
-        let Some(t) =
-            cx.w.seen(id)
-                .filter(|t| t.alive && can_eat(t.species, t.size))
-        else {
+        let Some(t) = cx.w.seen(id).filter(|t| t.alive && can_eat(cx.w, t)) else {
             return false;
         };
         // canPathfindToTarget: a path that ends at the target.
@@ -1201,6 +1259,62 @@ mod tests {
         ));
     }
 
+    /// `TryFindLand`: a frog in water heads for the nearest standable block within 8
+    /// (not a random spot within 15), and looks again only after 60 ticks.
+    #[test]
+    #[ignore = "daily"]
+    fn try_find_land_takes_the_nearest_shore_after_its_cooldown() {
+        let ran = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                for x in -2..=1 {
+                    for z in -2..=1 {
+                        world.chunks.insert(
+                            (x, z),
+                            std::sync::Arc::new(crate::chunk::Chunk::empty(x, z)),
+                        );
+                    }
+                }
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                let water = registry.default_state("minecraft:water").unwrap();
+                for x in -16..=16 {
+                    for z in -16..=16 {
+                        world.set(x, 63, z, stone).unwrap();
+                        if x <= 3 {
+                            world.set(x, 64, z, water).unwrap();
+                        }
+                    }
+                }
+            },
+            |w, _types| {
+                let mut m = frog();
+                m.position = Vec3::new(0.5, 64.0, 0.5);
+                m.fluids.in_water = true;
+                let mut events = Vec::new();
+                let mut fixture = crate::health::TestLevel::new(0);
+                let mut cx = Cx {
+                    w,
+                    level: &mut fixture.level(),
+                    events: &mut events,
+                };
+                let mut goal = TryFindLand::default();
+                assert!(goal.can_use(&mut m, &mut cx), "land at distance 4");
+                assert_eq!(goal.target, Some([4, 64, 0]));
+                assert!(
+                    !goal.can_use(&mut m, &mut cx),
+                    "inside the 60 tick cooldown"
+                );
+                goal.last_try -= 60;
+                assert!(goal.can_use(&mut m, &mut cx), "the cooldown has passed");
+                goal.start(&mut m, &mut cx);
+                assert_eq!(m.ai.nav.speed_modifier, 1.5, "TryFindLand walks at 1.5");
+                goal.stop(&mut m, &mut cx);
+                assert!(m.ai.nav.is_done(), "stopping drops the shore path");
+            },
+        );
+        assert!(ran, "vanilla data is missing");
+    }
+
     /// `Frog.travelInWater`: the move uses `getSpeed` (the speed the move
     /// control stored, here 0.25, not the movement attribute 1.0 and not the
     /// turtle's 0.1), then the whole motion is scaled by 0.9. Out of water
@@ -1513,5 +1627,50 @@ mod tests {
             },
         );
         assert!(ran, "vanilla data is missing");
+    }
+
+    /// `Frog.canEat` reads `#frog_food` as the world's packs bind it: a type
+    /// a data pack adds to the tag is eaten, while a slime or magma cube is
+    /// eaten only at size 1.
+    #[test]
+    #[ignore = "daily"]
+    fn a_frog_eats_what_its_packs_put_in_frog_food() {
+        use std::collections::{HashMap, HashSet};
+        let mut outcomes = Vec::new();
+        let ran = crate::mobs::world::with_test_world(&[], |w, types| {
+            let seen = |name: &str, size: i32| {
+                let kind = std::sync::Arc::new(types.types[&format!("minecraft:{name}")].clone());
+                let mut seen = Mob::new(2, kind, Vec3::new(1.5, 64.0, 0.5), 0.0)
+                    .seen(None, &crate::items::Items::empty());
+                seen.size = size;
+                seen
+            };
+            outcomes.push(can_eat(w, &seen("slime", 1)));
+            outcomes.push(can_eat(w, &seen("slime", 2)));
+            outcomes.push(can_eat(w, &seen("magma_cube", 1)));
+            outcomes.push(can_eat(w, &seen("zombie", 0)));
+            let packs: HashMap<String, HashSet<String>> = HashMap::from([(
+                "minecraft:frog_food".to_string(),
+                [
+                    "minecraft:slime",
+                    "minecraft:magma_cube",
+                    "minecraft:zombie",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            )]);
+            let mut packed = w.clone();
+            packed.entity_tags = Some(&packs);
+            outcomes.push(can_eat(&packed, &seen("zombie", 0)));
+            outcomes.push(can_eat(&packed, &seen("slime", 2)));
+        });
+        assert!(ran, "vanilla data is missing");
+        assert_eq!(
+            outcomes,
+            [true, false, true, false, true, false],
+            "vanilla: size-1 cubes only; with a zombie packed into \
+             #frog_food the zombie is eaten and a size-2 slime still is not"
+        );
     }
 }

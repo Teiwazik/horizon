@@ -194,19 +194,9 @@ impl Game<'_> {
         self.send_overlay_message(Text::translate("container.isLocked", &[title]));
         // `Level.playSound(null, pos, SoundEvents.CHEST_LOCKED, BLOCKS, 1, 1)`:
         // the block's centre, or between the halves of a double chest.
-        let at = match (halves[0], halves[1]) {
-            (Some(first), Some(second)) => [
-                f64::from(first.0 + second.0) / 2.0 + 0.5,
-                f64::from(first.1) + 0.5,
-                f64::from(first.2 + second.2) / 2.0 + 0.5,
-            ],
-            (Some(one), None) => [
-                f64::from(one.0) + 0.5,
-                f64::from(one.1) + 0.5,
-                f64::from(one.2) + 0.5,
-            ],
-            _ => [0.0; 3],
-        };
+        let at = halves[0].map_or([0.0; 3], |first| {
+            horizon_gameplay::storage::chest_center(first, halves[1])
+        });
         self.audio
             .play("minecraft:block.chest.locked", Some(at), 1.0, 1.0);
         Some(ContainerRefusal::Locked)
@@ -225,7 +215,7 @@ impl Game<'_> {
             .block_entities
             .insert(key, BlockEntity::Chest(self.ender_items.clone()));
         self.container = Some(key);
-        self.ender_open = Some(key);
+        self.ender_open = Some((key, self.world.block_entities.generation(&key)));
     }
     /// The block above `key` is a redstone conductor.
     fn conductor_above(&self, key: (i32, i32, i32)) -> bool {
@@ -259,14 +249,34 @@ impl Game<'_> {
     /// `EnderChestBlockEntity` persists across open/close (`close_ender_chest`
     /// must not remove it, or `/data get block` loses it after a use).
     pub(super) fn close_ender_chest(&mut self) {
-        let Some(key) = self.ender_open.take() else {
+        let Some((key, expected)) = self.ender_open.take() else {
             return;
         };
         // The items go back to the player: an `EnderChestBlockEntity` holds none, so
-        // nothing of theirs stays in the chunk or in `/data get block`.
-        if let Some(BlockEntity::Chest(items)) = self.world.block_entities.get_mut(&key) {
+        // nothing of theirs stays in the chunk or in `/data get block`. Only write
+        // back when the same block entity is still there; if it was replaced, leave
+        // the replacement untouched.
+        if expected
+            .is_none_or(|generation| self.world.block_entities.generation(&key) == Some(generation))
+            && let Some(BlockEntity::Chest(items)) = self.world.block_entities.get_mut(&key)
+        {
             self.ender_items = std::mem::replace(items, vec![None; 27]);
         }
+    }
+    /// Close the host's open container when its backing block entity is removed.
+    pub(super) fn container_block_removed(&mut self, key: (i32, i32, i32), entity: BlockEntity) {
+        if self.container != Some(key) {
+            return;
+        }
+        if self.ender_open.is_some_and(|(k, _)| k == key) {
+            self.ender_open = None;
+            if let BlockEntity::Chest(items) = entity {
+                self.ender_items = items;
+            }
+        }
+        self.container_opener_event(key, false);
+        self.container = None;
+        self.set_screen(super::Screen::Playing);
     }
 }
 
@@ -327,15 +337,10 @@ impl Game<'_> {
     /// 0.5 and pitch 0.9 to 1.0. A double chest sounds once from the middle of
     /// both halves, a barrel from the face it opens on.
     pub(super) fn container_sound(&mut self, sound: &str, key: (i32, i32, i32), name: &str) {
-        let mut at = [
-            f64::from(key.0) + 0.5,
-            f64::from(key.1) + 0.5,
-            f64::from(key.2) + 0.5,
-        ];
-        if let Some((other, _)) = self.chest_partner(key) {
-            at[0] = f64::from(key.0 + other.0) / 2.0 + 0.5;
-            at[2] = f64::from(key.2 + other.2) / 2.0 + 0.5;
-        } else if name == "minecraft:barrel"
+        let other = self.chest_partner(key).map(|(pos, _)| pos);
+        let mut at = horizon_gameplay::storage::chest_center(key, other);
+        if other.is_none()
+            && name == "minecraft:barrel"
             && let Some(state) = self
                 .pack
                 .assets
@@ -370,30 +375,9 @@ impl Game<'_> {
             .get(self.world.block(key.0, key.1, key.2))
             .name
             .clone();
-        let sound = if is_shulker_box(&name) {
-            if open {
-                "minecraft:block.shulker_box.open"
-            } else {
-                "minecraft:block.shulker_box.close"
-            }
-        } else if &*name == "minecraft:ender_chest" {
-            if open {
-                "minecraft:block.ender_chest.open"
-            } else {
-                "minecraft:block.ender_chest.close"
-            }
-        } else if name.contains("chest") {
-            horizon_client::mobs::transport_items::chest_hinge_sound(&name, open)
-        } else if &*name == "minecraft:barrel" {
-            if open {
-                "minecraft:block.barrel.open"
-            } else {
-                "minecraft:block.barrel.close"
-            }
-        } else {
-            return;
-        };
-        self.container_sound(sound, key, &name);
+        if let Some(sound) = horizon_gameplay::storage::edge_sound(&name, open) {
+            self.container_sound(sound, key, &name);
+        }
     }
     /// The other half of a double chest at `key`, for neighbour updates.
     pub(super) fn chest_other_half(&self, key: (i32, i32, i32)) -> Option<(i32, i32, i32)> {
@@ -429,6 +413,19 @@ impl Game<'_> {
             .container
             .is_none_or(|k| k.1 == super::minecarts::CART_KEY_Y)
         {
+            return;
+        }
+        // `EnderChestBlockEntity.stillValid`: a physical ender chest menu
+        // closes once its backing block entity is removed or replaced.
+        if let Some((key, expected)) = self.ender_open
+            && self.container == Some(key)
+            && expected.is_some_and(|generation| {
+                self.world.block_entities.generation(&key) != Some(generation)
+            })
+        {
+            self.close_container();
+            self.set_screen(super::Screen::Playing);
+            self.capture(true);
             return;
         }
         // `Container.stillValidBlockEntity`: the menu holds a block entity per

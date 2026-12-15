@@ -145,7 +145,7 @@ impl Game<'_> {
         let hand_changed = self.use_hand_changed(slot);
         if !self.right || hand_changed || self.screen != Screen::Playing {
             self.using = None;
-            self.release_used_item(&stack, ticks, hand_changed);
+            self.release_used_item(slot, &stack, ticks, hand_changed);
             return;
         }
         // ServerPlayer.updateUsingItem: USING_ITEM every tick of the use.
@@ -192,8 +192,16 @@ impl Game<'_> {
         if self.tick_drinking(slot, ticks, &stack) {
             return;
         }
-        if &*stack.item == "minecraft:bow" {
-            self.using = Some((slot, ticks + 1));
+        if self
+            .items()
+            .get(&stack.item)
+            .is_some_and(|i| i.is("minecraft:bow"))
+        {
+            // `ItemStack.onUseTick` runs for a bow subclass's own handler
+            // before the charge ticks on, as for a shield.
+            if self.item_on_use_tick(&stack, ticks) {
+                self.using = Some((slot, ticks + 1));
+            }
             return;
         }
         if &*stack.item == "minecraft:crossbow" {
@@ -235,7 +243,7 @@ impl Game<'_> {
             if ticks + 1 < duration {
                 self.using = Some((slot, ticks + 1));
             } else {
-                self.stop_using_item(&stack);
+                self.finish_stop_using_item(&stack, self.hand, 0);
             }
             return;
         }
@@ -319,26 +327,59 @@ impl Game<'_> {
     /// when its hand changed), a spyglass stops scoping, and a mod's own
     /// release follows. A mod's `Stop` may skip the release. `stopUsingItem`
     /// ends the use after it.
-    pub(super) fn release_used_item(&mut self, stack: &ItemStack, ticks: u32, hand_changed: bool) {
+    pub(super) fn release_used_item(
+        &mut self,
+        slot: usize,
+        stack: &ItemStack,
+        ticks: u32,
+        hand_changed: bool,
+    ) {
+        let time_left = item_use::ticks_left(self.use_duration, ticks);
+        let hand = self.hand;
         let canceled = !hand_changed && !self.use_item_stopped(stack, ticks);
         let (release, spyglass) = item_use::release_parts(canceled, hand_changed);
         match &*stack.item {
-            "minecraft:bow" if release => self.release_bow(stack, self.ticks_held(stack, ticks)),
             "minecraft:crossbow" if release => {
                 self.release_crossbow(stack, self.ticks_held(stack, ticks));
+                // `LivingEntity.releaseUsingItem`: a `useOnRelease` item
+                // (the crossbow) re-ticks its use once (`updatingUsingItem`)
+                // before `stopUsingItem`, so a charge crossing a sound or
+                // the loading point on this tick still plays and loads.
+                self.tick_crossbow(slot, ticks, stack);
+                // The re-tick set the use active again; the use is over
+                // before the release hooks run (as `release_using_item`'s
+                // `using.take()` leaves it), so a hook that releases again
+                // finds nothing instead of recursing on the revived use.
+                self.using = None;
             }
             "minecraft:trident" if release => self.release_trident(self.ticks_held(stack, ticks)),
             "minecraft:spyglass" if spyglass => self.stop_spyglass(),
+            id if release
+                && self
+                    .items()
+                    .get(id)
+                    .is_some_and(|i| i.is("minecraft:bow")) =>
+            {
+                self.release_bow(stack, self.ticks_held(stack, ticks))
+            }
             _ => {}
         }
         if release {
             self.mod_release_using(stack, ticks);
         }
-        self.stop_using_item(stack);
+        self.finish_stop_using_item(stack, hand, time_left);
     }
     /// Ends the current use through [`Self::stop_using_item`]. With no stack left in
     /// the use's slot there is nothing to vibrate, but the use still ends.
     pub(super) fn stop_active_item_use(&mut self) {
+        // Only an active use stops here: a use that already ended silently
+        // (an emptied hand, a broken shield) left `use_start` behind, and
+        // stopping from that stale snapshot would notify a use that is
+        // already over.
+        if self.using.is_none() {
+            self.use_start = Default::default();
+            return;
+        }
         match self.use_start.item.clone().or_else(|| {
             self.using
                 .and_then(|(slot, _)| self.stack_in(slot))
@@ -374,11 +415,32 @@ impl Game<'_> {
     /// `LivingEntity.stopUsingItem`: the use of `stack` is over (`useItem` and
     /// its remaining ticks are cleared), and when the use effects of the stack
     /// ask for it, `ItemStack.causeUseVibration` sends an `ITEM_INTERACT_FINISH`
-    /// game event from the player, at its feet.
+    /// game event from the player, at its feet, followed by `ItemPart::on_stop_using`.
     pub(super) fn stop_using_item(&mut self, stack: &ItemStack) {
+        let hand = self.used_hand().unwrap_or(self.hand);
+        let time_left = self.using.map_or(0, |(_, ticks)| {
+            item_use::ticks_left(self.use_duration, ticks)
+        });
+        self.finish_stop_using_item(stack, hand, time_left);
+    }
+    /// Clears the active use state, posts the finish interaction vibration, and
+    /// notifies `stack`'s item parts with the captured `hand` and `time_left`.
+    pub(super) fn finish_stop_using_item(&mut self, stack: &ItemStack, hand: Hand, time_left: i32) {
         self.using = None;
         self.use_start = Default::default();
         self.use_vibration(stack, "minecraft:item_interact_finish");
+        self.stopped_using(stack, None, hand, time_left);
+    }
+    /// Notifies `stack`'s item parts (`ItemPart::on_stop_using`) once the use
+    /// state is cleared, after any release/finish hooks and vibration.
+    pub(super) fn stopped_using(
+        &mut self,
+        stack: &ItemStack,
+        entity: Option<i32>,
+        hand: Hand,
+        time_left: i32,
+    ) {
+        self.native_on_stop_using(stack, entity, hand, time_left);
     }
     /// `ItemStack.causeUseVibration` for `stack` used by the player: the
     /// `event` game event (`ITEM_INTERACT_START` when the use begins,
@@ -486,6 +548,65 @@ mod tests {
             assert_eq!(
                 game.stats.get("used", "minecraft:goat_horn"),
                 used_before + 3
+            );
+        })
+        .expect("prepared resources");
+    }
+
+    /// A horn carrying a pack-defined instrument (in the world item table,
+    /// not the base resources) starts via `use_instrument` and is held up
+    /// for that instrument's `use_duration`: the held-use tick resolves the
+    /// instrument against the world table too, so the use does not end on
+    /// its first tick.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pack_defined_horn_is_held_up_for_its_use_duration() {
+        with_game("minecraft:goat_horn", |game| {
+            let mut stack = ItemStack::new("minecraft:goat_horn", 1);
+            stack
+                .data_mut()
+                .set_other("minecraft:instrument", Some(Tag::String("test:horn".into())));
+            assert!(
+                game.res.items().instrument(&stack).is_none(),
+                "the base table has no test:horn instrument"
+            );
+            let mut items = game.items().clone();
+            items.instruments.insert(
+                "test:horn".to_owned(),
+                horizon_client::items::Instrument {
+                    sound: "test:horn_sound".to_owned(),
+                    use_duration: 1.0,
+                    range: 64.0,
+                    durability_damage: 0,
+                },
+            );
+            game.server_items = Some(std::sync::Arc::new(items));
+            assert!(
+                game.items().instrument(&stack).is_some(),
+                "the world table carries test:horn"
+            );
+            *game.held_mut() = Some(stack.clone());
+            game.screen = Screen::Playing;
+            game.right = true;
+            game.lan_acting = Some(1);
+            game.use_instrument(&stack);
+            assert!(game.using.is_some(), "the pack horn's use starts");
+            for tick in 0..5 {
+                game.tick_using();
+                assert!(
+                    game.using.is_some(),
+                    "the pack horn is still held up at tick {tick}"
+                );
+            }
+            for _ in 0..30 {
+                if game.using.is_none() {
+                    break;
+                }
+                game.tick_using();
+            }
+            assert!(
+                game.using.is_none(),
+                "the use ends once the instrument's use duration runs out"
             );
         })
         .expect("prepared resources");

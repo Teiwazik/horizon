@@ -6,7 +6,7 @@
 pub use mod_api::game::CubeFace;
 
 use super::{Dim, Game};
-use glam::{DVec3, Mat4, Quat, Vec3};
+use glam::{DVec3, Mat3, Mat4, Quat, Vec3};
 use horizon_assets::{
     bake::{bake_flat_face, default_uv},
     item_model::DisplayContext,
@@ -34,6 +34,14 @@ pub(super) struct StandaloneGeometry {
     slots: Vec<Option<Vec<super::minecarts::PreparedModelFace>>>,
     translucent: Vec<bool>,
     bounds: Vec<[[f32; 3]; 2]>,
+    fluid_looks: std::cell::RefCell<
+        FxHashMap<mod_api::FluidKey, Option<super::native_fluid_render::ResolvedFluidLook>>,
+    >,
+    /// The mods' declared fluid looks as staged for this geometry's pack: taken when the
+    /// geometry is built for the pack being published, so drawing never reads the global
+    /// store a later reload is staging into.
+    published_fluid_looks:
+        std::collections::BTreeMap<String, horizon_mod_package::content::FluidLook>,
 }
 
 /// Whether a resolved slot can take instances, and the local box used to cull copies.
@@ -97,7 +105,29 @@ impl StandaloneGeometry {
             slots,
             translucent,
             bounds,
+            fluid_looks: std::cell::RefCell::new(FxHashMap::default()),
+            published_fluid_looks: horizon_client::mod_content::fluid_looks_snapshot(),
         }
+    }
+
+    /// How the fluid `id` looks in this geometry's published generation, when a mod
+    /// declares it there.
+    pub(super) fn published_fluid_look(
+        &self,
+        id: &str,
+    ) -> Option<horizon_mod_package::content::FluidLook> {
+        self.published_fluid_looks.get(id).cloned()
+    }
+
+    pub(super) fn with_fluid_look<R>(
+        &self,
+        key: mod_api::FluidKey,
+        resolve: impl FnOnce() -> Option<super::native_fluid_render::ResolvedFluidLook>,
+        read: impl FnOnce(Option<&super::native_fluid_render::ResolvedFluidLook>) -> R,
+    ) -> R {
+        let mut cache = self.fluid_looks.borrow_mut();
+        let entry = cache.entry(key).or_insert_with(resolve);
+        read(entry.as_ref())
     }
 
     pub(super) fn instance_slot(&self, slot: u32) -> Option<InstanceSlot> {
@@ -236,6 +266,13 @@ pub struct BlockEntityDraw {
     records: Vec<PreparedRecord>,
     /// What is drawn shows the enchanted armour glint (`native_draw_set_glint`).
     glint: bool,
+    /// Quads keep their normals for the shader to light instead of baking
+    /// their light into their colour: a nested draw's (`nested`) outer pose
+    /// turns them after they are drawn, so baked colour would be lit for the
+    /// unturned face.
+    shader_lit: bool,
+    /// What is drawn is full bright with no directional shading (`native_draw_unlit`).
+    unlit: bool,
     /// In an entity layer's draw: the step from its first pose to vanilla's model frame of the
     /// entity (`native_draw_model_frame`). None in every other draw.
     model_frame: Option<Mat4>,
@@ -352,6 +389,50 @@ pub(super) fn place_turning(
     }
 }
 
+/// `v` moved by `pose`: its position, and its normal turned by `normals`
+/// (the pose's inverse transpose, so a nonuniform scale keeps it across the
+/// face) and made unit again when it has one.
+fn posed_vertex(mut v: Vertex, pose: Mat4, normals: Mat3) -> Vertex {
+    v.pos = pose.transform_point3(Vec3::from_array(v.pos)).to_array();
+    if v.normal[3] != 0 {
+        let n = Vec3::new(
+            f32::from(v.normal[0]),
+            f32::from(v.normal[1]),
+            f32::from(v.normal[2]),
+        );
+        let n = (normals * n).normalize_or_zero() * 127.0;
+        v.normal = [
+            n.x.round().clamp(-127.0, 127.0) as i8,
+            n.y.round().clamp(-127.0, 127.0) as i8,
+            n.z.round().clamp(-127.0, 127.0) as i8,
+            v.normal[3],
+        ];
+    }
+    v
+}
+
+thread_local! {
+    /// Whether a block entity is being drawn inside another frame now
+    /// (`native_draw_block_entity`).
+    static NESTED_BLOCK_ENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The one block entity drawn inside another frame: while it lives, another
+/// such draw is refused, so a block entity that draws itself ends.
+struct NestedBlockEntity;
+
+impl NestedBlockEntity {
+    fn enter() -> Option<Self> {
+        (!NESTED_BLOCK_ENTITY.replace(true)).then(|| Self)
+    }
+}
+
+impl Drop for NestedBlockEntity {
+    fn drop(&mut self) {
+        NESTED_BLOCK_ENTITY.set(false);
+    }
+}
+
 #[allow(dead_code)]
 impl BlockEntityDraw {
     /// A frame drawn from `pose` (relative to the camera), lit by `light` and
@@ -380,6 +461,8 @@ impl BlockEntityDraw {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
             model_frame: None,
         }
     }
@@ -417,9 +500,9 @@ impl BlockEntityDraw {
     }
 
     /// Record a prepared copy at the current vertex, unless this draw is CPU-only, spinning or
-    /// glinting (the glint is the CPU vertices' own).
+    /// glinting or unlit (both are the CPU vertices' own).
     fn defer_model(&mut self, slot: u32, generation: u64, tint: u32) -> bool {
-        if !self.prepared || self.spinning() || self.glint {
+        if !self.prepared || self.spinning() || self.glint || self.unlit {
             return false;
         }
         self.records.push(PreparedRecord {
@@ -496,12 +579,12 @@ impl BlockEntityDraw {
         (self.vertices, self.spins)
     }
     /// `PoseStack.pushPose`: `pop` comes back to the pose as it is now.
-    fn push(&mut self) {
+    pub(super) fn push(&mut self) {
         let pose = self.pose();
         self.poses.push(pose);
     }
     /// `PoseStack.popPose`; the block's own pose is never popped.
-    fn pop(&mut self) {
+    pub(super) fn pop(&mut self) {
         if self.poses.len() > 1 {
             self.poses.pop();
         }
@@ -572,13 +655,68 @@ impl BlockEntityDraw {
     pub fn still(&mut self) {
         self.spins.push((self.vertices.len(), None));
     }
-    fn apply(&mut self, m: Mat4) {
+    pub(super) fn apply(&mut self, m: Mat4) {
         if let Some(pose) = self.poses.last_mut() {
             *pose *= m;
         }
     }
     pub(super) fn pose(&self) -> Mat4 {
         self.poses.last().copied().unwrap_or(Mat4::IDENTITY)
+    }
+    /// A frame for a block entity drawn inside this one
+    /// (`native_draw_block_entity`): this frame's clocks, light and block, at
+    /// the block's corner with no pose, CPU vertices only.
+    fn nested(&self) -> Self {
+        let mut inner = Self::posed(
+            self.partial,
+            self.game_time,
+            self.light,
+            self.block,
+            Mat4::IDENTITY,
+            self.lights,
+            Vec::new(),
+        )
+        .animated(self.animation);
+        // The outer frame's glint is this frame's starting glint, as a direct
+        // draw's would be: the helpers that glint (quad, cube, block, model)
+        // mark their own vertices, so text, item and fluid overlays keep
+        // theirs. Its quads keep their normals (`shader_lit`): this frame's
+        // pose turns them afterwards.
+        inner.glint = self.glint;
+        inner.shader_lit = true;
+        inner
+    }
+    /// Adds `vertices`, drawn at the block's corner with no pose, under the
+    /// current pose: positions moved, normals turned with them, and a quad
+    /// that is not finite under the pose left out. How many were added.
+    fn append_posed(&mut self, vertices: &[Vertex]) -> usize {
+        let pose = self.pose();
+        // Normals take the inverse transpose, so a nonuniform scale keeps
+        // them across their faces; a singular pose has none and falls back
+        // to the pose itself, as rotations and uniform scales are unchanged
+        // by either.
+        let linear = Mat3::from_mat4(pose);
+        let inverse_transpose = linear.inverse().transpose();
+        let normals = if inverse_transpose.is_finite() {
+            inverse_transpose
+        } else {
+            linear
+        };
+        let room = super::draw_boundary::MAX_DRAW_VERTICES.saturating_sub(self.vertices.len());
+        // whole quads only
+        let take = vertices.len().min(room) / 4 * 4;
+        let start = self.vertices.len();
+        for quad in vertices[..take].as_chunks::<4>().0 {
+            let posed: [Vertex; 4] =
+                std::array::from_fn(|i| posed_vertex(quad[i], pose, normals));
+            if posed
+                .iter()
+                .all(|v| v.pos.iter().all(|c| c.is_finite()))
+            {
+                self.vertices.extend(posed);
+            }
+        }
+        self.vertices.len() - start
     }
     pub(super) fn vertices_mut(&mut self) -> &mut Vec<Vertex> {
         &mut self.vertices
@@ -590,7 +728,7 @@ impl BlockEntityDraw {
     /// The vertices from `start` on show the enchanted armour glint when it is on
     /// (`native_draw_set_glint`): `ARMOR_GLINT` at their own texture coordinates, as
     /// `armorCutoutNoCullGlint` draws over a model on its atlas.
-    fn glint_from(&mut self, start: usize) {
+    pub(super) fn glint_from(&mut self, start: usize) {
         if !self.glint {
             return;
         }
@@ -599,9 +737,34 @@ impl BlockEntityDraw {
             v.glint_uv = v.uv;
         }
     }
+    /// The vertices from `start` on are full bright with no directional shading when unlit is on
+    /// (`native_draw_unlit`), as vanilla's `eyes` render type draws (`EMISSIVE`,
+    /// `NO_CARDINAL_LIGHTING`): full light, and a normal the shader shades by is dropped, so the
+    /// colour is the tint alone. A face's back-culling mark stays: a baked one (a small `w`) as
+    /// it is, and a shaded culled face (`SHADED_CULL_W`: the decorated pot, the bat) becomes the
+    /// baked `CULL_BACK`, which culls without shading.
+    fn unlit_from(&mut self, start: usize) {
+        if !self.unlit {
+            return;
+        }
+        for v in self.vertices.iter_mut().skip(start) {
+            v.light = horizon_client::mobs::render::FULL_BRIGHT;
+            if v.normal[3] == horizon_client::mesher::SHADED_CULL_W {
+                v.normal = horizon_client::mesher::CULL_BACK;
+            } else if v.normal[3].unsigned_abs() >= 64 {
+                v.normal = [0; 4];
+            }
+        }
+    }
     /// A quad of `corners` (blocks, under the pose) with unit UVs, shaded as
-    /// vanilla's block entity models are (`Lighting`'s two lights).
-    fn quad(&mut self, corners: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: Rect, tint: u32) {
+    /// vanilla's block entity models are (`Lighting`'s two lights), or by none when unlit.
+    pub(super) fn quad(
+        &mut self,
+        corners: [[f32; 3]; 4],
+        uv: [[f32; 2]; 4],
+        sprite: Rect,
+        tint: u32,
+    ) {
         let pose = self.pose();
         let at = corners.map(|c| pose.transform_point3(Vec3::from_array(c)));
         if !super::draw_boundary::quad_allowed(
@@ -619,9 +782,18 @@ impl BlockEntityDraw {
             normal
         };
         // A turning part is lit where it turns to (`place_turning` turns the
-        // normal, the shader lights it, as `draw_block`'s faces are lit);
-        // a part standing still keeps its light in its colour.
-        let (color, normal) = if self.spinning() {
+        // normal, the shader lights it, as `draw_block`'s faces are lit), and
+        // so is a nested draw's (`shader_lit`): the outer pose turns its
+        // normals afterwards. A part standing still keeps its light in its
+        // colour.
+        let light = if self.unlit {
+            horizon_client::mobs::render::FULL_BRIGHT
+        } else {
+            self.light
+        };
+        let (color, normal) = if self.unlit {
+            (shaded(tint, 1.0), [0; 4])
+        } else if self.spinning() || self.shader_lit {
             let n = (normal * 127.0).round();
             (shaded(tint, 1.0), [n.x as i8, n.y as i8, n.z as i8, 127])
         } else {
@@ -636,7 +808,7 @@ impl BlockEntityDraw {
                 ],
                 layer: 0,
                 color,
-                light: self.light,
+                light,
                 normal,
                 glint_uv: [0.0, 0.0],
             });
@@ -859,6 +1031,8 @@ impl Game<'_> {
             ),
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
             model_frame: None,
         };
         let now = self.world.game_time;
@@ -934,6 +1108,7 @@ impl Game<'_> {
             draw.spins.clear();
             draw.records.clear();
             draw.glint = false;
+            draw.unlit = false;
             self.api_block_entity_submit(pos, block, id, entity, &mut draw);
             self.finish_prepared_draw(&mut draw, corner, camera);
             // The turning parts, from the start of this block's vertices.
@@ -1095,6 +1270,15 @@ impl Game<'_> {
     pub(super) fn native_draw_set_glint(&self, draw: &mut BlockEntityDraw, glint: bool) {
         draw.glint = glint;
     }
+    /// What is drawn next is full bright with no directional shading while `on`, until
+    /// `native_draw_unlit(false)` or the end of the draw: vanilla's `RenderTypes.eyes`
+    /// (`EMISSIVE`, `NO_CARDINAL_LIGHTING`: every face the texture times the tint) and
+    /// NeoForge's unlit render types. Quads, boxes, blocks, models, model parts and items, lit
+    /// at full light (15 block, 15 sky) whatever `native_draw_light` says; text keeps its own
+    /// `glowing`, and terrain models and fluids are unchanged.
+    pub(super) fn native_draw_unlit(&self, draw: &mut BlockEntityDraw, on: bool) {
+        draw.unlit = on;
+    }
     /// In an entity layer's draw, multiplies the current pose by the step to vanilla's model
     /// frame of the entity (`LivingEntityRenderer`'s pose for the model and its layers): true.
     /// False, with the pose unchanged, in a draw that has no such step.
@@ -1127,6 +1311,7 @@ impl Game<'_> {
             tint,
         );
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1249,6 +1434,7 @@ impl Game<'_> {
             }
         }
         draw.glint_from(start);
+        draw.unlit_from(start);
         all
     }
 
@@ -1300,7 +1486,48 @@ impl Game<'_> {
             );
         }
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
+    }
+
+    /// Draws the mod block entity `entity` of a block in state `state` under
+    /// `draw`'s pose, as the world draws it: its block's part submits a copy
+    /// of it into a frame of its own (this frame's clocks, light and block
+    /// position, no pose), whose `spin` parts are turned to now and whose
+    /// vertices are then posed into `draw`. `keep` does nothing there. False
+    /// for an unknown state, when no part drew anything (or nothing fitted
+    /// into `draw`), and inside such a draw: a block entity drawing itself
+    /// would never end.
+    pub(super) fn native_draw_block_entity(
+        &self,
+        draw: &mut BlockEntityDraw,
+        state: mod_api::BlockState,
+        entity: &mod_api::SceneBlockEntity,
+    ) -> bool {
+        let Ok(id) =
+            super::api_values::block_state::current().and_then(|index| index.to_engine(state))
+        else {
+            return false;
+        };
+        let Some(_nested) = NestedBlockEntity::enter() else {
+            return false;
+        };
+        let name = &*self.res.facts().get(id).name;
+        let copy = mod_api::ModBlockEntity::new(entity.id.to_string(), entity.fields.clone());
+        let mut inner = draw.nested();
+        self.native_block_entity_submit(draw.block, name, id, &copy, &mut inner);
+        let time = inner.animation();
+        let (drawn, spins) = inner.into_turning();
+        if drawn.is_empty() {
+            return false;
+        }
+        let mut turned = Vec::with_capacity(drawn.len());
+        place_turning(&drawn, &spins, time, Vec3::ZERO, &mut turned);
+        // The inner frame inherited this frame's glint, so its eligible
+        // helpers already marked their vertices; text, item and fluid
+        // overlays are not rewritten here. Nothing appended (the frame is
+        // full, or every quad is non-finite under the pose) drew nothing.
+        draw.append_posed(&turned) > 0
     }
 
     /// Resolve a registered standalone model once in `client_setup` and again in
@@ -1346,6 +1573,7 @@ impl Game<'_> {
         );
         super::minecarts::scale_tint_alpha(&mut draw.vertices[start..], faces, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         Ok(())
     }
 
@@ -1374,6 +1602,7 @@ impl Game<'_> {
         let start = draw.vertices.len();
         draw_model_part(draw, part, rect, tint);
         draw.glint_from(start);
+        draw.unlit_from(start);
         true
     }
 
@@ -1429,7 +1658,12 @@ impl Game<'_> {
             return false;
         }
         let pose = draw.pose();
-        self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        if draw.unlit {
+            let full = horizon_client::mobs::render::FULL_BRIGHT;
+            self.submit_item_unlit(&item, pose, full, &mut draw.vertices);
+        } else {
+            self.submit_item_world(&item, pose, draw.light, &mut draw.vertices);
+        }
         true
     }
 
@@ -1454,7 +1688,12 @@ impl Game<'_> {
 
 /// `ModelPart.render`: `part`'s faces under its own pose
 /// (`translateAndRotate`), then its children under theirs.
-fn draw_model_part(draw: &mut BlockEntityDraw, part: &ModelPart, sprite: Rect, tint: u32) {
+pub(super) fn draw_model_part(
+    draw: &mut BlockEntityDraw,
+    part: &ModelPart,
+    sprite: Rect,
+    tint: u32,
+) {
     if !part.visible || (part.is_empty() && part.children().next().is_none()) {
         return;
     }
@@ -1511,6 +1750,8 @@ mod tests {
             prepared: false,
             records: Vec::new(),
             glint: false,
+            shader_lit: false,
+            unlit: false,
             model_frame: None,
         }
     }
@@ -1627,6 +1868,93 @@ mod tests {
             !draw.defer_model(0, 1, u32::MAX),
             "a glinting one is drawn on the CPU"
         );
+    }
+
+    /// `unlit` draws a quad as vanilla's `eyes` render type does: in a dark spot (light 0) and
+    /// facing sideways, it is its tint at full light (15 block, 15 sky) with no normal for the
+    /// shader to shade by, where the same quad lit is shaded below its tint and keeps the dark
+    /// light; turned off again, the next quad is lit as before.
+    #[test]
+    fn an_unlit_quad_is_its_tint_at_full_light_whichever_way_it_faces() {
+        let mut draw = draw();
+        draw.light = 0;
+        // Facing +x: neither of the level's two lights reaches it at full strength.
+        let east = [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let tint = 0x40_80_C0;
+        // The tint as an opaque ABGR vertex colour at brightness 1.
+        let full = 0xFF_C0_80_40;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = true;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        draw.unlit = false;
+        draw.quad(east, [[0.0; 2]; 4], sprite(), tint);
+        let (lit, rest) = draw.vertices.split_at(4);
+        let (unlit, after) = rest.split_at(4);
+        for v in lit.iter().chain(after) {
+            assert_ne!(v.color, full, "a lit side face is shaded below its tint");
+            assert_eq!(v.light, 0);
+        }
+        for v in unlit {
+            assert_eq!(v.color, full);
+            assert_eq!(v.light, 0xF0F0, "15 block light, 15 sky light");
+            assert_eq!(v.normal, [0; 4], "nothing for the shader to shade by");
+        }
+    }
+
+    /// What `block`, `model` and special-renderer geometry draw carries a normal the shader
+    /// shades by (`w = 127`) over an unshaded colour; drawn unlit, that normal is dropped and
+    /// the light is full, while a face's back-culling mark (`w = 1`) stays and what was drawn
+    /// before is untouched. An unlit model is drawn on the CPU, as the prepared copies are lit.
+    #[test]
+    fn unlit_drops_shader_shading_from_models_and_keeps_them_on_the_cpu() {
+        let mut draw = draw();
+        let vertex = |normal: [i8; 4]| Vertex {
+            pos: [0.0; 3],
+            uv: [0.0; 2],
+            layer: 0,
+            color: u32::MAX,
+            light: 0x0030_0050,
+            normal,
+            glint_uv: [0.0, 0.0],
+        };
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.unlit = true;
+        draw.vertices.push(vertex([0, 127, 0, 127]));
+        draw.vertices.push(vertex([127, 0, 0, -127]));
+        draw.vertices.push(vertex([0, 0, 0, 1]));
+        draw.vertices.push(vertex([127, 0, 0, -126]));
+        draw.unlit_from(1);
+        let before = draw.vertices[0];
+        assert!(
+            before.normal == [0, 127, 0, 127] && before.light == 0x0030_0050,
+            "drawn before"
+        );
+        let unlit = |v: &Vertex, normal: [i8; 4]| {
+            v.normal == normal && v.light == 0xF0F0 && v.color == u32::MAX
+        };
+        assert!(unlit(&draw.vertices[1], [0; 4]));
+        assert!(unlit(&draw.vertices[2], [0; 4]));
+        assert!(
+            unlit(&draw.vertices[3], [0, 0, 0, 1]),
+            "the cull mark stays"
+        );
+        assert!(
+            unlit(&draw.vertices[4], [0, 0, 0, 1]),
+            "a shaded culled face keeps its culling, unshaded"
+        );
+
+        draw.prepared = true;
+        assert!(
+            !draw.defer_model(0, 1, u32::MAX),
+            "an unlit model is drawn on the CPU"
+        );
+        draw.unlit = false;
+        assert!(draw.defer_model(0, 1, u32::MAX), "a lit one is prepared");
     }
 
     #[test]
@@ -3237,6 +3565,97 @@ mod tests {
         assert!(kept.get(seen, KEY, m, 200).is_some());
     }
 
+    /// A block entity drawn inside another frame comes out under that
+    /// frame's pose, its normals turned (by the inverse transpose, so a
+    /// nonuniform scale keeps them across their faces) and unit again,
+    /// whole finite quads only; its quads keep their normals for the shader
+    /// and it inherits the outer frame's glint; a second such draw inside
+    /// it is refused until the first ends, and a refused entry does not
+    /// free the first guard.
+    #[test]
+    fn a_block_entity_drawn_inside_a_frame_is_posed_and_never_nests() {
+        let mut outer = draw();
+        outer.translate([0.0, 1.0, 0.0]);
+        outer.scale([0.5, 0.5, 0.5]);
+        outer.rotate_about([0.0, 1.0, 0.0], 90.0, [0.0; 3]);
+        outer.glint = true;
+        let mut inner = outer.nested();
+        assert_eq!(inner.pose(), Mat4::IDENTITY);
+        assert!(inner.glint, "the nested frame starts with the outer glint");
+        assert!(inner.shader_lit, "its quads keep their normals");
+        let tint = 0x80_40_20;
+        inner.quad(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            [[0.0; 2]; 4],
+            sprite(),
+            tint,
+        );
+        assert!(
+            inner
+                .vertices
+                .iter()
+                .all(|v| v.normal == [0, 127, 0, 127] && v.color == shaded(tint, 1.0)),
+            "a nested quad is lit by the shader where the outer pose turns it"
+        );
+        inner.glint_from(0);
+        assert!(
+            inner
+                .vertices
+                .iter()
+                .all(|v| v.layer & 0xFFFF == horizon_client::mobs::render::ARMOR_GLINT)
+        );
+        let corner = Vertex {
+            pos: [1.0, 0.0, 0.0],
+            normal: [127, 0, 0, 127],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let quad = [corner; 4];
+        let mut five = quad.to_vec();
+        five.push(corner);
+        outer.append_posed(&five);
+        assert_eq!(outer.vertices.len(), 4, "a part of a quad is left out");
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        // +x turned a quarter about +y is -z, then halved, lifted a block and
+        // moved to the frame's origin (10 blocks along +x)
+        assert!(
+            close(outer.vertices[0].pos, [10.0, 1.0, -0.5]),
+            "{:?}",
+            outer.vertices[0].pos
+        );
+        assert_eq!(outer.vertices[0].normal, [0, 0, -127, 127]);
+        // A quad that is not finite under the pose is left out whole.
+        let bad = Vertex {
+            pos: [f32::NAN, 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(outer.append_posed(&[bad; 4]), 0);
+        assert_eq!(outer.vertices.len(), 4);
+        // Under a nonuniform scale a normal takes the inverse transpose:
+        // (1, 1, 0) scaled by (2, 1, 1) heads (2, 1, 0) directly and
+        // (1, 2, 0) across its face.
+        let mut stretched = draw();
+        stretched.scale([2.0, 1.0, 1.0]);
+        let diagonal = Vertex {
+            normal: [90, 90, 0, 127],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        assert_eq!(stretched.append_posed(&[diagonal; 4]), 4);
+        assert_eq!(stretched.vertices[0].normal, [57, 114, 0, 127]);
+        let first = NestedBlockEntity::enter().expect("nothing is drawn inside yet");
+        assert!(NestedBlockEntity::enter().is_none());
+        assert!(
+            NestedBlockEntity::enter().is_none(),
+            "a refused entry does not free the first guard"
+        );
+        drop(first);
+        assert!(NestedBlockEntity::enter().is_some());
+    }
+
     #[test]
     fn special_light_inverts_vertex_light_for_every_packed_byte() {
         for packed in 0..=u8::MAX {
@@ -3273,6 +3692,48 @@ mod tests {
         for plain in ["stone", "oak_planks", "piston_head", "air", "furnace"] {
             assert!(!has_special_model(plain), "{plain} should not be special");
         }
+    }
+
+    /// `item` drawn unlit is the item's own colours at full light: no face shaded by the level's
+    /// lights (a lit block item's side faces are), whatever light the draw has.
+    #[test]
+    #[ignore = "daily"]
+    fn an_unlit_item_is_unshaded_at_full_light() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.gui.atlas = horizon_client::hud::HudAtlas::build(
+                &horizon_assets::resource_source::ResourceSource::directory(
+                    game.options.resources.to_path_buf(),
+                ),
+            )
+            .unwrap();
+            let stack = ItemStack::new("minecraft:white_concrete", 1);
+            let drawn = |unlit: bool| {
+                let mut surface = draw();
+                surface.light = 0;
+                game.native_draw_unlit(&mut surface, unlit);
+                assert!(game.native_draw_item(
+                    &mut surface,
+                    &stack,
+                    DisplayContext::Ground,
+                    None,
+                    0
+                ));
+                surface.vertices
+            };
+            let lit = drawn(false);
+            assert!(!lit.is_empty());
+            assert!(lit.iter().all(|v| v.light == 0));
+            assert!(
+                lit.iter().any(|v| v.color != u32::MAX),
+                "a lit cube's side faces are shaded"
+            );
+            let unlit = drawn(true);
+            assert_eq!(unlit.len(), lit.len());
+            for v in &unlit {
+                assert_eq!(v.color, u32::MAX, "white, opaque, unshaded");
+                assert_eq!(v.light, 0xF0F0);
+            }
+        });
     }
 
     #[test]
