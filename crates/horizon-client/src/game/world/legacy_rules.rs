@@ -11,7 +11,7 @@ impl Game<'_> {
         self.remote.is_none() && self.pvp_legacy_rules()
     }
 
-    /// `melee_damage` under legacy rules: (damage, attack strength, critical, enchanted).
+    /// `melee_damage_with_admission` under legacy rules: (damage, attack strength, critical, enchanted).
     /// The strength is always full: 1.8.9 had no cooldown.
     pub(super) fn legacy_melee_damage(
         &mut self,
@@ -30,7 +30,8 @@ impl Game<'_> {
         let spin = self.player.as_ref().map_or(0.0, |p| p.auto_spin_attack_dmg);
         let mut base = if spin > 0.0 { spin } else { attribute };
         // A mace's smash: not in 1.8.9, kept as 26.3 adds it.
-        base += self.smash_damage_bonus(target_kind);
+        // The legacy path names no victim entity to take ORIGIN from.
+        base += self.smash_damage_bonus(target_kind, None);
         let enchant = match (&held, living) {
             (Some(s), true) => legacy_combat::enchant_bonus(s.enchantments(), target_kind),
             _ => 0.0,

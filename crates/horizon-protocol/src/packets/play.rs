@@ -3,8 +3,8 @@ use crate::{
     Error, Result,
     buf::{
         Bool, Byte, BytesN, ChunkPos, Codec, Double, Float, Ident, Int, List, Long, LpVec3, Nbt,
-        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, UByte, Uuid, VarInt, VarLong,
-        VarVec3i, Vec3d, Writer,
+        Opt, OptVarInt, Pos, Reader, SectionPos, Short, Str, StrN, TrustedNbt, UByte, Uuid, VarInt,
+        VarLong, VarVec3i, Vec3d, Writer,
     },
     chunk::{ChunkData, LightData},
     entity_data::{EntityData, Particle, Value},
@@ -96,7 +96,7 @@ packet!(
     SelectAdvancementsTab { tab: Option<String> => Opt<Ident> }
 );
 packet!(BlockDestruction { id: i32 => VarInt, pos: [i32; 3] => Pos, progress: u8 => UByte });
-packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => Nbt });
+packet!(BlockEntityData { pos: [i32; 3] => Pos, kind: i32 => VarInt, tag: Tag => TrustedNbt });
 packet!(BlockUpdate { pos: [i32; 3] => Pos, state: i32 => VarInt });
 // ClientboundAddTransientBlockPacket: a block the client shows for a moment
 // while its section mesh catches up (a falling block that landed).
@@ -154,7 +154,7 @@ pub enum DialogHolder {
 impl Codec<DialogHolder> for DialogHolder {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            0 => Self::Direct(r.nbt()?),
+            0 => Self::Direct(r.nbt_trusted()?),
             id => Self::Registry(id.wrapping_sub(1)),
         })
     }
@@ -172,11 +172,125 @@ packet!(
     /// ClientboundShowDialogPacket.
     ShowDialog { dialog: DialogHolder => DialogHolder }
 );
+/// `ChatTypeDecoration` (`translation_key`, `parameters`, `style`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatTypeDecoration {
+    pub translation_key: String,
+    pub parameters: Vec<i32>,
+    pub style: Tag,
+}
+impl Codec<ChatTypeDecoration> for ChatTypeDecoration {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            translation_key: Str::read(r)?,
+            parameters: List::<VarInt>::read(r)?,
+            style: r.nbt_trusted()?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        Str::write(&v.translation_key, w);
+        List::<VarInt>::write(&v.parameters, w);
+        Nbt::write(&v.style, w);
+    }
+}
+impl ChatTypeDecoration {
+    fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        let params: Vec<Tag> = self
+            .parameters
+            .iter()
+            .filter_map(|p| match p {
+                0 => Some(Tag::String(JavaString::from("sender"))),
+                1 => Some(Tag::String(JavaString::from("target"))),
+                2 => Some(Tag::String(JavaString::from("content"))),
+                _ => None,
+            })
+            .collect();
+        Tag::Compound(
+            [
+                (
+                    JavaString::from("translation_key"),
+                    Tag::String(JavaString::from(self.translation_key.as_str())),
+                ),
+                (JavaString::from("parameters"), Tag::List(params)),
+                (JavaString::from("style"), self.style.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// Inline `ChatType` (`chat` and `narration` decorations).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineChatType {
+    pub chat: ChatTypeDecoration,
+    pub narration: ChatTypeDecoration,
+}
+impl Codec<InlineChatType> for InlineChatType {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(Self {
+            chat: ChatTypeDecoration::read(r)?,
+            narration: ChatTypeDecoration::read(r)?,
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        ChatTypeDecoration::write(&v.chat, w);
+        ChatTypeDecoration::write(&v.narration, w);
+    }
+}
+impl InlineChatType {
+    pub fn to_tag(&self) -> Tag {
+        use horizon_core::nbt::JavaString;
+        Tag::Compound(
+            [
+                (JavaString::from("chat"), self.chat.to_tag()),
+                (JavaString::from("narration"), self.narration.to_tag()),
+            ]
+            .into_iter()
+            .collect(),
+        )
+    }
+}
+
+/// `Holder<ChatType>` as `ChatType.STREAM_CODEC` sends it: a `minecraft:chat_type`
+/// registry entry, or an inline `ChatType` (`0` followed by `chat` and `narration`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatTypeHolder {
+    Registry(i32),
+    Direct(InlineChatType),
+}
+impl ChatTypeHolder {
+    pub fn registry_id(&self) -> i32 {
+        match self {
+            Self::Registry(id) => *id,
+            Self::Direct(_) => 0,
+        }
+    }
+}
+impl Codec<ChatTypeHolder> for ChatTypeHolder {
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(match r.varint()? {
+            0 => Self::Direct(InlineChatType::read(r)?),
+            id => Self::Registry(id.wrapping_sub(1)),
+        })
+    }
+    fn write(v: &Self, w: &mut Writer) {
+        match v {
+            Self::Registry(id) => w.varint(id + 1),
+            Self::Direct(inline) => {
+                w.varint(0);
+                InlineChatType::write(inline, w);
+            }
+        }
+    }
+}
+
 packet!(
     /// ChatType.Bound.
-    ChatTypeBound { chat_type: i32 => HolderId, name: Tag => Nbt, target: Option<Tag> => Opt<Nbt> }
+    ChatTypeBound { chat_type: ChatTypeHolder => ChatTypeHolder, name: Tag => TrustedNbt, target: Option<Tag> => Opt<TrustedNbt> }
 );
-packet!(DisguisedChat { message: Tag => Nbt, chat_type: ChatTypeBound => ChatTypeBound });
+packet!(DisguisedChat { message: Tag => TrustedNbt, chat_type: ChatTypeBound => ChatTypeBound });
 packet!(EntityEvent { id: i32 => Int, event: i8 => Byte });
 /// PositionPath: Linear(end position) or Stepped(list of (position, tick offset)).
 #[derive(Clone, Debug, PartialEq)]
@@ -195,14 +309,9 @@ impl PositionPath {
 impl Codec<PositionPath> for PositionPath {
     fn read(r: &mut Reader) -> Result<Self> {
         Ok(match r.varint()? {
-            1 => {
-                let n = r.count(r.remaining() / 25)?;
-                Self::Stepped(
-                    (0..n)
-                        .map(|_| Ok((Vec3d::read(r)?, r.varint()?)))
-                        .collect::<Result<_>>()?,
-                )
-            }
+            1 => Self::Stepped(
+                r.collect(r.remaining() / 25, |r| Ok((Vec3d::read(r)?, r.varint()?)))?,
+            ),
             _ => Self::Linear(Vec3d::read(r)?),
         })
     }
@@ -418,7 +527,7 @@ macro_rules! move_entity {
 move_entity!(MoveEntityPos, pos: true, rot: false);
 move_entity!(MoveEntityPosRot, pos: true, rot: true);
 move_entity!(MoveEntityRot, pos: false, rot: true);
-packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => Nbt });
+packet!(OpenScreen { container: i32 => VarInt, menu: i32 => VarInt, title: Tag => TrustedNbt });
 // ClientboundMountScreenOpenPacket: a horse's or llama's inventory, with its
 // chest's columns (`getInventoryColumns`).
 packet!(MountScreenOpen { container: i32 => VarInt, columns: i32 => VarInt, entity: i32 => Int });
@@ -505,7 +614,7 @@ packet!(PlayerChat {
     timestamp: i64 => Long,
     salt: i64 => Long,
     last_seen: Vec<(i32, Option<Vec<u8>>)> => List<PackedSignature>,
-    unsigned_content: Option<Tag> => Opt<Nbt>,
+    unsigned_content: Option<Tag> => Opt<TrustedNbt>,
     filter: (i32, Vec<i64>) => FilterMask,
     chat_type: ChatTypeBound => ChatTypeBound,
 });
@@ -514,7 +623,12 @@ packet!(
     /// named by its packed signature.
     DeleteChat { signature: (i32, Option<Vec<u8>>) => PackedSignature }
 );
-packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => Nbt });
+packet!(PlayerCombatKill { id: i32 => VarInt, message: Tag => TrustedNbt });
+packet!(
+    /// ClientboundPlayerCombatEndPacket: how long the fight it ends lasted,
+    /// in ticks (`CombatTracker.getCombatDuration`), one VarInt.
+    PlayerCombatEnd { duration: i32 => VarInt }
+);
 packet!(PlayerPosition {
     teleport: i32 => VarInt,
     position: [f64; 3] => Vec3d,
@@ -554,7 +668,7 @@ packet!(
     /// Each change is `state << 12 | x << 8 | z << 4 | y` within the section.
     SectionBlocksUpdate { section: [i32; 3] => SectionPos, changes: Vec<i64> => List<VarLong> }
 );
-packet!(Text { text: Tag => Nbt });
+packet!(Text { text: Tag => TrustedNbt });
 packet!(SetChunkCacheCenter { x: i32 => VarInt, z: i32 => VarInt });
 packet!(
     /// ClientboundTickingStatePacket: the tick rate and whether the level is frozen.
@@ -676,7 +790,7 @@ packet!(Sound {
     pitch: f32 => Float,
     seed: i64 => Long,
 });
-packet!(SystemChat { content: Tag => Nbt, overlay: bool => Bool });
+packet!(SystemChat { content: Tag => TrustedNbt, overlay: bool => Bool });
 packet!(
     /// ClientboundTagQueryPacket: the answer to a debug NBT query (F3+I), with
     /// the transaction it answers; `Tag::End` when there was no block entity.
@@ -707,7 +821,7 @@ packet!(
         warning_time: i32 => VarInt,
     }
 );
-packet!(TabList { header: Tag => Nbt, footer: Tag => Nbt });
+packet!(TabList { header: Tag => TrustedNbt, footer: Tag => TrustedNbt });
 packet!(
     /// ClientboundSetBorderCenterPacket.
     SetBorderCenter { x: f64 => Double, z: f64 => Double }
@@ -839,7 +953,7 @@ impl Codec<Explode> for Explode {
         w.bool(v.play_sound);
     }
 }
-packet!(ServerData { motd: Tag => Nbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
+packet!(ServerData { motd: Tag => TrustedNbt, icon: Option<Vec<u8>> => Opt<crate::buf::Bytes> });
 packet!(
     /// ClientboundUpdateMobEffectPacket; flags: 1 ambient, 2 visible, 4 icon, 8 blend.
     UpdateMobEffect { id: i32 => VarInt, effect: i32 => VarInt, amplifier: i32 => VarInt, duration: i32 => VarInt, flags: i8 => Byte }
@@ -920,10 +1034,41 @@ packet!(
 pub struct StatList;
 impl Codec<Vec<(i32, i32, i32)>> for StatList {
     fn read(r: &mut Reader) -> Result<Vec<(i32, i32, i32)>> {
-        let n = r.count(r.remaining())?;
-        (0..n)
-            .map(|_| Ok((r.varint()?, r.varint()?, r.varint()?)))
-            .collect()
+        let raw: Vec<(i32, i32, i32)> = r.collect(r.remaining(), |r| {
+            Ok((r.varint()?, r.varint()?, r.varint()?))
+        })?;
+        // While an older server's packet is decoded, its stat type and
+        // value ids are its own numbering: renumber them to the pinned
+        // version's, as the 26.2 down-conversion in `layout_26_2` does in
+        // the other direction. A stat with no pinned counterpart is
+        // dropped, as there. The value's registry follows the stat type:
+        // mined blocks are blocks, kills are entity types, custom stats
+        // are custom stats, and the rest are items.
+        if !matches!(
+            crate::adapter::ids::active(),
+            Some((_, crate::adapter::ids::Way::Up))
+        ) {
+            return Ok(raw);
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for (kind, value, count) in raw {
+            let kind = crate::adapter::ids::stat_type(kind);
+            if kind < 0 {
+                continue;
+            }
+            let value = match kind {
+                crate::adapter::ids::STAT_MINED => crate::adapter::ids::block(value),
+                crate::adapter::ids::STAT_KILLED | crate::adapter::ids::STAT_KILLED_BY => {
+                    crate::adapter::ids::entity_type(value)
+                }
+                crate::adapter::ids::STAT_CUSTOM => crate::adapter::ids::custom_stat(value),
+                _ => crate::adapter::ids::item(value),
+            };
+            if value >= 0 {
+                out.push((kind, value, count));
+            }
+        }
+        Ok(out)
     }
     fn write(v: &Vec<(i32, i32, i32)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -996,6 +1141,9 @@ packet_enum!(Clientbound, crate::ids::play::clientbound {
     PongResponse(crate::packets::status::Ping) = PONG_RESPONSE,
     PlayerAbilities(PlayerAbilities) = PLAYER_ABILITIES,
     PlayerChat(PlayerChat) = PLAYER_CHAT,
+    // ClientboundPlayerCombatEnterPacket: a unit codec (`StreamCodec.unit`).
+    PlayerCombatEnter(Empty) = PLAYER_COMBAT_ENTER,
+    PlayerCombatEnd(PlayerCombatEnd) = PLAYER_COMBAT_END,
     PlayerCombatKill(PlayerCombatKill) = PLAYER_COMBAT_KILL,
     PlayerInfoRemove(PlayerInfoRemove) = PLAYER_INFO_REMOVE,
     PlayerInfoUpdate(PlayerInfoUpdate) = PLAYER_INFO_UPDATE,
@@ -1118,10 +1266,7 @@ packet!(ChatAck { offset: i32 => VarInt });
 pub struct ArgumentSignatures;
 impl Codec<Vec<(String, Vec<u8>)>> for ArgumentSignatures {
     fn read(r: &mut Reader) -> Result<Vec<(String, Vec<u8>)>> {
-        let n = r.count(8)?;
-        (0..n)
-            .map(|_| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
-            .collect()
+        r.collect(8, |r| Ok((r.string(16)?, r.bytes(256)?.to_vec())))
     }
     fn write(v: &Vec<(String, Vec<u8>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1158,14 +1303,13 @@ packet!(
     /// ServerboundClientCommandPacket.Action: 0 respawn, 1 request stats, 2 request game rules.
     ClientCommand { action: i32 => VarInt }
 );
+/// The most changed slots a container click may carry, as vanilla decodes it.
+pub const MAX_CHANGED_SLOTS: usize = 128;
 /// Changed slots: (slot, hashed stack) pairs.
 pub struct ChangedSlots;
 impl Codec<Vec<(i16, Option<Hashed>)>> for ChangedSlots {
     fn read(r: &mut Reader) -> Result<Vec<(i16, Option<Hashed>)>> {
-        let n = r.count(128)?;
-        (0..n)
-            .map(|_| Ok((r.i16()?, HashedSlot::read(r)?)))
-            .collect()
+        r.collect(MAX_CHANGED_SLOTS, |r| Ok((r.i16()?, HashedSlot::read(r)?)))
     }
     fn write(v: &Vec<(i16, Option<Hashed>)>, w: &mut Writer) {
         w.varint(v.len() as i32);
@@ -1305,8 +1449,12 @@ impl SetStructureBlock {
     const FLAG_STRICT: i8 = 8;
 }
 impl Codec<SetStructureBlock> for SetStructureBlock {
-    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets,
-    /// sizes and integrity are clamped as they are read.
+    /// `ServerboundSetStructureBlockPacket(FriendlyByteBuf)`: the offsets are
+    /// read raw and only the sizes are clamped from below (negative sizes are
+    /// nonsense and the vanilla `Mth.clamp(size, 0, 48)` lower bound), so the
+    /// upper bound is left for the `structure_block_size_limit` hook to enforce
+    /// — Horizon intentionally reads sizes beyond 48 to let that hook widen the
+    /// vanilla limit. `integrity` is clamped as it is read.
     fn read(r: &mut Reader) -> Result<Self> {
         let pos = Pos::read(r)?;
         let update_type = r.varint()?;
@@ -1314,11 +1462,11 @@ impl Codec<SetStructureBlock> for SetStructureBlock {
         let name = r.string(32767)?;
         let mut offset = [0; 3];
         for v in &mut offset {
-            *v = i32::from(r.i8()?).clamp(-48, 48);
+            *v = i32::from(r.i8()?);
         }
         let mut size = [0; 3];
         for v in &mut size {
-            *v = i32::from(r.i8()?).clamp(0, 48);
+            *v = i32::from(r.i8()?).max(0);
         }
         let mirror = r.varint()?;
         let rotation = r.varint()?;
@@ -1572,6 +1720,39 @@ impl crate::retained::OwnedHeap for HolderId {
     }
 }
 impl crate::retained::OwnedHeap for DialogHolder {
+    fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Registry(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+            Self::Direct(field_0) => {
+                0usize.saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(field_0))
+            }
+        }
+    }
+}
+impl crate::retained::OwnedHeap for ChatTypeDecoration {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.translation_key,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.parameters,
+            ))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.style))
+    }
+}
+impl crate::retained::OwnedHeap for InlineChatType {
+    fn owned_heap_bytes(&self) -> usize {
+        0usize
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(&self.chat))
+            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(
+                &self.narration,
+            ))
+    }
+}
+impl crate::retained::OwnedHeap for ChatTypeHolder {
     fn owned_heap_bytes(&self) -> usize {
         match self {
             Self::Registry(field_0) => {

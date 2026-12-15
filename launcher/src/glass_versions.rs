@@ -545,7 +545,7 @@ impl Launcher {
             .w(px(180.))
             .child(progress_bar(fraction.map(|_| self.bar), &t))
             .child(
-                ui::text(13., FontWeight::NORMAL, ink::QUIET)
+                ui::tabular(ui::text(13., FontWeight::NORMAL, ink::QUIET))
                     .flex_none()
                     .child(word),
             )
@@ -735,6 +735,7 @@ impl Launcher {
                 }
                 cx.notify();
             }));
+        let toggle = keyboard(toggle, &self.theme);
         let body = open.then(|| {
             div()
                 .max_w(px(640.))
@@ -814,6 +815,7 @@ impl Launcher {
                 }
                 cx.notify();
             }));
+        let toggle = keyboard(toggle, &self.theme);
         let bullets = |items: Vec<String>| {
             div()
                 .flex()

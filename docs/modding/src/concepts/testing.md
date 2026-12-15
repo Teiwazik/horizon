@@ -5,6 +5,21 @@ Enable the `testing` feature on your `horizon-mod-api` test dependency. Then
 It restores the previous list even if the closure panics. The test allocation is retained because dispatch exposes
 a static slice. Call `dispatch_<hook>(&mut host, args…)` inside the closure to build the event as the game does.
 
+A native mod asks for the feature in its root crate's `[dev-dependencies]`, beside the plain `[dependencies]`
+line, so only `cargo test` turns it on:
+
+```toml
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+[dev-dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api", features = ["testing"] }
+```
+
+`native-build` compiles the mod against the SDK's pinned features and never builds tests, so it accepts this
+line. It refuses features asked for in `[dependencies]`, in a `[features]` table and in a local crate's
+dependencies (`E_NATIVE_FEATURES`).
+
 `testing::FakeHost` is a server and client host built from one small fake per service, so you can test without
 the game: `registries` (item reports, items with slots of their own, the loaded mods), `players` (who is online,
 their inventories by slot, what you give to them and show on their action bar), `level` (blocks, block entities
@@ -43,7 +58,9 @@ assert_eq!(into.count("minecraft:stone"), 3);
 Sounds and game events a hook plays in the level are kept in `host.sounds` and `host.game_events`, in order and
 outside the journal, as the game sends them at once. Fluids a test uses are resolved with
 `host.registries.resolve_fluids([...])`, and `host.registries.fluid_sounds(fluid, fill, empty)` gives one the
-bucket sounds `fluid_pickup_sound` and `fluid_empty_sound` answer.
+bucket sounds `fluid_pickup_sound` and `fluid_empty_sound` answer. Set `host.world_dir` to a temporary folder
+your test owns so code calling `ServerHost::world_dir` receives that path; a fresh fake returns `None` and
+never creates files on disk.
 
 A fake's constructors do not install or resolve entity types. Declare its entities with
 `host.level.entity(id, kind)`, then call `host.resolve_entity_types().unwrap()` explicitly.

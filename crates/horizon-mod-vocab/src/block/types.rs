@@ -86,6 +86,11 @@ impl<'a> ModBlockEntityView<'a> {
         self.entity.id()
     }
 
+    /// Borrow this block entity as a read-only [`BlockEntityDataView`].
+    pub fn data_view(&self) -> BlockEntityDataView<'_> {
+        BlockEntityDataView::from(self)
+    }
+
     /// Begin one tick listener's lazy payload checkpoint.
     // hidden: the generated listener dispatch brackets each tick listener with this; mods never call it
     #[doc(hidden)]
@@ -209,6 +214,10 @@ impl BlockUpdateFlags {
     pub const SKIP_BLOCK_ENTITY_SIDE_EFFECTS: Self = Self(256);
     /// Skip the new block's on-place behavior.
     pub const SKIP_ON_PLACE: Self = Self(512);
+    /// Whether every flag set in `other` is also set here.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
     // hidden: a game-side helper, not part of the mod surface
     #[doc(hidden)]
     pub fn bits(self) -> i32 {

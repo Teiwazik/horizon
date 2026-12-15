@@ -18,12 +18,35 @@ pub(super) struct GuestMerchant {
     pub(super) window: i32,
     state: i32,
     /// The payment slots and the result.
-    slots: [Option<ItemStack>; 3],
+    pub(super) slots: [Option<ItemStack>; 3],
     pub(super) merchant: Box<MerchantState>,
     /// The offers the client was last sent.
     sent: Vec<merchant::MerchantOffer>,
     sent_level: i32,
     sent_xp: i32,
+}
+
+#[cfg(test)]
+impl GuestMerchant {
+    /// A trade with no offers open in `window`, for tests that only ask which windows are open.
+    pub(super) fn open_for_test(window: i32) -> Self {
+        Self {
+            window,
+            state: 0,
+            slots: [None, None, None],
+            merchant: Box::new(MerchantState {
+                session: Box::new(merchant::Session::new(Vec::new(), true)),
+                scroll: 0,
+                dragging: false,
+                focused: None,
+                mob: None,
+                name: None,
+            }),
+            sent: Vec::new(),
+            sent_level: 0,
+            sent_xp: 0,
+        }
+    }
 }
 
 /// A guest's UUID as gossip targets it.
@@ -88,7 +111,10 @@ impl Game<'_> {
             state.session.reputation = self.villager_reputation_of(id, uuid);
             state.session.update_special_prices();
         }
-        if let Some(mob) = state.mob.and_then(|id| self.mobs.iter_mut().find(|m| m.id == id)) {
+        if let Some(mob) = state
+            .mob
+            .and_then(|id| self.mobs.iter_mut().find(|m| m.id == id))
+        {
             mob.extra.trade.get_or_insert_default().offers = state.session.offers.clone();
         }
         let title = self.merchant_display_name(&state);
@@ -307,6 +333,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: None,
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: Some(&trade_env),
@@ -315,6 +342,7 @@ impl Game<'_> {
             can_equip: None,
             known_recipes: Some(&g.recipe_book),
             slot_rules: Some(self),
+            item_names: Some(self),
         };
         let mut menu = Menu::new(Kind::Merchant);
         menu.set_registry_id(Some("minecraft:merchant"));
@@ -363,11 +391,7 @@ impl Game<'_> {
         let opaque = gm
             .merchant
             .mob
-            .and_then(|id| self.mobs.iter().find(|m| m.id == id))
-            .is_some_and(|m| {
-                m.species() == horizon_client::mobs::Species::Villager
-                    && m.extra.profession.index().is_none()
-            });
+            .is_some_and(|id| self.lan_merchant_opaque(id));
         let offers_refreshed = session
             .events
             .iter()
@@ -404,6 +428,19 @@ impl Game<'_> {
         }
         true
     }
+    /// A villager whose profession doesn't resolve in the world's table (a saved
+    /// id no loaded mod provides): its trades aren't applied, as the host's own
+    /// `merchant_apply` path refuses them. A mod-registered profession resolves.
+    pub(super) fn lan_merchant_opaque(&self, id: u32) -> bool {
+        self.mobs.iter().find(|m| m.id == id).is_some_and(|m| {
+            m.species() == horizon_client::mobs::Species::Villager
+                && self
+                    .stations()
+                    .professions
+                    .state_index(&m.extra.profession)
+                    .is_none()
+        })
+    }
     /// Close an open merchant whose profession became unresolved, returning inputs.
     pub(super) fn close_opaque_merchant(&mut self, id: u32) {
         if self
@@ -435,8 +472,40 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn lan_resync_merchant(&mut self, conn: u32) {
+        let Some(mut merchant) = self
+            .lan
+            .as_mut()
+            .and_then(|host| host.play.get_mut(&conn))
+            .and_then(|play| play.merchant.take())
+        else {
+            return;
+        };
+        self.lan_send_merchant_content(conn, &mut merchant);
+        if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
+            play.merchant = Some(merchant);
+        }
+    }
+
     /// A container click on the guest's trading window.
     pub(super) fn lan_merchant_click(&mut self, conn: u32, p: &play::ContainerClick) -> bool {
+        if p.slot == 2
+            && self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+                .is_some_and(|menu| {
+                    menu.window == p.container
+                        && menu.slots[..2]
+                            .iter()
+                            .flatten()
+                            .any(|stack| self.quarantine_holds(stack))
+                })
+        {
+            self.lan_resync_merchant(conn);
+            return true;
+        }
         let input = match p.input {
             0 => Input::Pickup,
             1 => Input::QuickMove,
@@ -447,9 +516,56 @@ impl Game<'_> {
             _ => Input::PickupAll,
         };
         let (slot, button) = (i32::from(p.slot), i32::from(p.button));
-        self.lan_merchant_op(conn, Some(p.container), false, |menu, env| {
+        let mut observation = None;
+        if let Some(mut before) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.play.get(&conn))
+            .and_then(|play| play.merchant.as_ref())
+            .is_some_and(|menu| menu.window == p.container)
+            .then(|| self.provenance_click_before(conn, p))
+            .flatten()
+            && let Some(gm) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+        {
+            let mut slots = [gm.slots[0].clone(), gm.slots[1].clone()];
+            self.provenance_menu_input_before(&mut before, &mut slots);
+            observation = Some(before);
+        }
+        let mut transformed = false;
+        let handled = self.lan_merchant_op(conn, Some(p.container), false, |menu, env| {
             let _ = menu.click(env, slot, button, input);
-        })
+            transformed = !menu.crafted_counts.is_empty();
+        });
+        if handled && let Some(mut observation) = observation {
+            observation.closed = !transformed;
+            observation.consumed_inputs = transformed;
+            if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Trade;
+            }
+            let Some(gm) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.play.get(&conn))
+                .and_then(|play| play.merchant.as_ref())
+            else {
+                return true;
+            };
+            let mut slots = [gm.slots[0].clone(), gm.slots[1].clone()];
+            self.provenance_menu_input_after(observation, p, &mut slots);
+            if let Some(gm) = self
+                .lan
+                .as_mut()
+                .and_then(|host| host.play.get_mut(&conn))
+                .and_then(|play| play.merchant.as_mut())
+            {
+                [gm.slots[0], gm.slots[1]] = slots;
+            }
+        }
+        handled
     }
     /// ServerboundSelectTradePacket: the selection hint, then tryMoveItems.
     pub(super) fn lan_select_trade(&mut self, conn: u32, index: i32) {
@@ -464,9 +580,61 @@ impl Game<'_> {
         else {
             return;
         };
-        if self.lan_merchant_op(conn, None, false, |menu, env| {
-            menu.merchant_select(env, index)
+        if self.lan.as_ref().is_some_and(|host| {
+            let Some(standing) = host.hub.provenance_host().filter(|s| s.held_items()) else {
+                return false;
+            };
+            let menu = host.play.get(&conn).and_then(|play| play.merchant.as_ref());
+            // `tryMoveItems` sends what the payment slots hold back to the inventory first.
+            if menu.is_some_and(|menu| {
+                let mut paid = menu.slots[..2].iter().flatten();
+                paid.any(|stack| standing.holds(stack))
+            }) {
+                return true;
+            }
+            let offer = menu.and_then(|menu| menu.merchant.session.offers.get(index));
+            host.hub
+                .guest(conn)
+                .zip(offer)
+                .is_some_and(|(guest, offer)| {
+                    guest.inventory.iter().flatten().any(|stack| {
+                        standing.holds(stack)
+                            && (offer.base_cost_a.test(stack)
+                                || offer.cost_b.as_ref().is_some_and(|b| b.test(stack)))
+                    })
+                })
         }) {
+            self.lan_resync_merchant(conn);
+            return;
+        }
+        // The choice moves stacks between the inventory and the payment slots as shift-clicks
+        // do, and the ledger sees it as one: a stack it splits keeps its ID in one place only.
+        let paid = |game: &Self| {
+            let menu = game.lan.as_ref()?.play.get(&conn)?.merchant.as_ref()?;
+            Some((menu.window, [menu.slots[0].clone(), menu.slots[1].clone()]))
+        };
+        let mut observation = None;
+        if let Some((window, mut slots)) = paid(self)
+            && let Some(mut before) = self.provenance_window_before(conn, window)
+        {
+            self.provenance_menu_input_before(&mut before, &mut slots);
+            before.closed = true;
+            observation = Some(before);
+        }
+        let selected = self.lan_merchant_op(conn, None, false, |menu, env| {
+            menu.merchant_select(env, index)
+        });
+        if let Some(observation) = observation
+            && let Some((menu, mut slots)) = paid(self)
+        {
+            let cause = horizon_core::provenance::Cause::Click { menu, mode: 1 };
+            self.provenance_menu_input_after_as(observation, cause, &mut slots);
+            let play = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn));
+            if let Some(menu) = play.and_then(|play| play.merchant.as_mut()) {
+                [menu.slots[0], menu.slots[1]] = slots;
+            }
+        }
+        if selected {
             let villager = self
                 .lan
                 .as_ref()
@@ -479,7 +647,47 @@ impl Game<'_> {
     /// The guest closed the trading window (or it is closed for them):
     /// MerchantMenu.removed, then the villager gets its state back.
     pub(super) fn lan_merchant_closed(&mut self, conn: u32, window: Option<i32>) -> bool {
-        if !self.lan_merchant_op(conn, window, false, |menu, env| menu.merchant_close(env)) {
+        let held = self.lan_merchant_take_held(conn, window);
+        // MerchantMenu.removed for a player who is not alive: the cursor stack
+        // (AbstractContainerMenu.removed), then both payment slots, drop where
+        // it died. Held stacks are already aside in custody: a held payment in
+        // `retained_inputs`, a held cursor restored below. Only what remains
+        // in the slots and on the cursor drops.
+        let dead = self.lan.as_mut().and_then(|host| {
+            let gi = host.hub.guests.iter().position(|g| g.conn == conn && g.dead)?;
+            let gm = host
+                .play
+                .get_mut(&conn)?
+                .merchant
+                .as_mut()
+                .filter(|gm| window.is_none_or(|w| gm.window == w))?;
+            let payment: Vec<ItemStack> =
+                gm.slots[..2].iter_mut().filter_map(Option::take).collect();
+            let carried = host.hub.guests.update(gi, |g| {
+                let carried = g.carried.take();
+                if carried.is_some() {
+                    g.retained_cursor = false;
+                }
+                carried
+            });
+            Some((gi, carried.into_iter().chain(payment).collect::<Vec<_>>()))
+        });
+        if let Some((gi, stacks)) = dead
+            && !stacks.is_empty()
+        {
+            self.drop_guest_items(gi, stacks);
+        }
+        let closed =
+            self.lan_merchant_op(conn, window, false, |menu, env| menu.merchant_close(env));
+        if let Some((gi, cursor)) = held {
+            if cursor.is_some()
+                && let Some(host) = self.lan.as_mut()
+            {
+                host.hub.guests.update(gi, |guest| guest.carried = cursor);
+            }
+            self.guest_return_retained_inputs(gi);
+        }
+        if !closed {
             return false;
         }
         let Some(mut gm) = self
@@ -496,8 +704,36 @@ impl Game<'_> {
         }
         true
     }
+    /// Quarantine: takes the held stacks out of a trade that is about to close, which would
+    /// put them back in the inventory, into other stacks or on the ground. A held payment is
+    /// kept for a free slot, as a station's held input is. A held stack on the cursor goes to
+    /// a free slot, or comes back from here to stay on the cursor.
+    fn lan_merchant_take_held(
+        &mut self,
+        conn: u32,
+        window: Option<i32>,
+    ) -> Option<(usize, Option<ItemStack>)> {
+        let host = self.lan.as_ref()?;
+        let gi = host.hub.guests.iter().position(|g| g.conn == conn)?;
+        let menu = host.play.get(&conn)?.merchant.as_ref()?;
+        if window.is_some_and(|window| window != menu.window) {
+            return None;
+        }
+        let mut paid = [menu.slots[0].clone(), menu.slots[1].clone()];
+        self.retain_held_menu_inputs(gi, &mut paid);
+        let menu = self.lan.as_mut()?.play.get_mut(&conn)?.merchant.as_mut()?;
+        [menu.slots[0], menu.slots[1]] = paid;
+        if !self.guest_return_held_cursor(gi) {
+            return Some((gi, None));
+        }
+        let host = self.lan.as_mut()?;
+        let cursor = host.hub.guests.update(gi, |guest| guest.carried.take());
+        Some((gi, cursor))
+    }
     /// `Merchant.stillValid` for a trader: it is alive and the guest is within
-    /// the entity interaction range plus 4 of its box.
+    /// the entity interaction range plus 4 of its box. A villager's profession
+    /// must resolve in the world's table: vanilla's, none, or one a mod
+    /// registered (an unknown saved id closes the screen).
     pub(super) fn lan_merchant_valid(
         &self,
         g: &horizon_client::lan::guest::Guest,
@@ -506,7 +742,11 @@ impl Game<'_> {
         self.mobs.iter().find(|m| m.id == id).is_some_and(|m| {
             m.alive()
                 && (m.species() != horizon_client::mobs::Species::Villager
-                    || m.extra.profession.index().is_some())
+                    || self
+                        .stations()
+                        .professions
+                        .state_index(&m.extra.profession)
+                        .is_some())
                 && guest_within_entity_range(g, &m.bounds(), 4.0)
         })
     }
@@ -571,7 +811,12 @@ impl Game<'_> {
                         .iter()
                         .find(|g| g.conn == conn && host.hub.here(g))
                 })
-                .map(|g| (uuid_words(g.uuid), g.effects.amplifier("hero_of_the_village")))
+                .map(|g| {
+                    (
+                        uuid_words(g.uuid),
+                        g.effects.amplifier("hero_of_the_village"),
+                    )
+                })
             else {
                 continue;
             };
@@ -639,7 +884,8 @@ impl Game<'_> {
             session.selection_hint = session
                 .selection_hint
                 .min(session.offers.len().saturating_sub(1));
-            let sound_time = std::mem::replace(&mut session.ambient_sound_time, -80);
+            let reset = session.ambient_sound_interval.wrapping_neg();
+            let sound_time = std::mem::replace(&mut session.ambient_sound_time, reset);
             menu.merchant_update(env);
             if let Some(session) = menu.merchant.as_mut() {
                 session.ambient_sound_time = sound_time;
@@ -1229,6 +1475,146 @@ mod tests {
                     )
                 );
             });
+        });
+    }
+
+    /// `MerchantMenu.removed` for a player who is not alive: the cursor stack and both
+    /// payment slots drop where it died, none goes back into its inventory.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_traders_payment_and_cursor_drop_where_it_died() {
+        with_game(|game| {
+            let _ = open_trade(game, 1);
+            let gm = game
+                .lan
+                .as_mut()
+                .unwrap()
+                .play
+                .get_mut(&12)
+                .unwrap()
+                .merchant
+                .as_mut()
+                .unwrap();
+            gm.slots[0] = Some(ItemStack::new("minecraft:wheat", 20));
+            gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
+            let dimension = game.dim.id().to_owned();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = dimension.into();
+                g.carried = Some(ItemStack::new("minecraft:apple", 3));
+                g.health = 0.0;
+                g.dead = true;
+            });
+            let since = game.dropped.len();
+            // The close a dead player's menu gets (the tick after its death, or its respawn).
+            game.guest_close_menus_and_tell(12);
+            assert!(game.lan.as_ref().unwrap().play[&12].merchant.is_none());
+            let g = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert!(g.carried.is_none());
+            assert!(g.inventory.iter().all(Option::is_none), "{:?}", g.inventory);
+            let mut ground: Vec<(String, u32)> = game
+                .dropped
+                .iter()
+                .skip(since)
+                .map(|e| (e.stack.item.to_string(), e.stack.count))
+                .collect();
+            ground.sort();
+            assert_eq!(
+                ground,
+                [
+                    ("minecraft:apple".to_owned(), 3),
+                    ("minecraft:coal".to_owned(), 2),
+                    ("minecraft:wheat".to_owned(), 20),
+                ]
+            );
+        });
+    }
+
+    /// A held payment stays in the dead trader's custody through the close, as
+    /// `drop_inventory` keeps held stacks through the death; the other payment
+    /// slot and the cursor stack drop where it died.
+    #[test]
+    #[ignore = "daily"]
+    fn a_dead_traders_held_payment_stays_in_custody_while_the_rest_drops() {
+        use horizon_core::provenance::{
+            Actor, Loaded, Location, MintSource, Minted, Query, StackId,
+        };
+        with_game(|game| {
+            let _ = open_trade(game, 1);
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let mut wheat = ItemStack::new("minecraft:wheat", 20);
+            wheat.stack_id = StackId::from_raw(sink.reserve(1).start);
+            sink.minted(&Minted {
+                tick: 0,
+                id: wheat.stack_id,
+                item: wheat.item.clone(),
+                count: wheat.count,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::PlayerSlot { player: 12, slot: 0 },
+            });
+            assert!(
+                sink.query_as(0, &Query::Quarantine(wheat.stack_id), 1, Actor::Server).lines[0]
+                    .ends_with("held.")
+            );
+            let wheat_id = wheat.stack_id.raw();
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            let gm = game
+                .lan
+                .as_mut()
+                .unwrap()
+                .play
+                .get_mut(&12)
+                .unwrap()
+                .merchant
+                .as_mut()
+                .unwrap();
+            gm.slots[0] = Some(wheat);
+            gm.slots[1] = Some(ItemStack::new("minecraft:coal", 2));
+            let dimension = game.dim.id().to_owned();
+            game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+                g.dimension = dimension.into();
+                g.carried = Some(ItemStack::new("minecraft:apple", 3));
+                g.health = 0.0;
+                g.dead = true;
+            });
+            let since = game.dropped.len();
+            game.guest_close_menus_and_tell(12);
+            assert!(game.lan.as_ref().unwrap().play[&12].merchant.is_none());
+            let g = &game.lan.as_ref().unwrap().hub.guests[0];
+            assert!(g.carried.is_none());
+            let mut custody: Vec<u64> = g
+                .inventory
+                .iter()
+                .chain([&g.carried])
+                .flatten()
+                .map(|s| s.stack_id.raw())
+                .collect();
+            custody.extend(g.retained_inputs.iter().map(|s| s.stack_id.raw()));
+            assert_eq!(custody.iter().filter(|&&id| id == wheat_id).count(), 1);
+            let mut ground: Vec<(String, u32)> = game
+                .dropped
+                .iter()
+                .skip(since)
+                .map(|e| (e.stack.item.to_string(), e.stack.count))
+                .collect();
+            ground.sort();
+            assert_eq!(
+                ground,
+                [
+                    ("minecraft:apple".to_owned(), 3),
+                    ("minecraft:coal".to_owned(), 2),
+                ]
+            );
         });
     }
 }

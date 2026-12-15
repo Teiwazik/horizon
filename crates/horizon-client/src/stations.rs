@@ -19,6 +19,7 @@ use serde_json::Value;
 use std::{collections::HashSet, fs, path::Path, sync::Arc};
 
 /// Everything the workstation menus read, loaded once with the resources.
+#[derive(Clone)]
 pub struct StationData {
     /// The same registry `Items` carries (`Items::enchantments`).
     pub enchantments: std::sync::Arc<Enchantments>,
@@ -311,7 +312,7 @@ pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
         .data()
         .and_then(|d| d.written.as_ref())
         .map(|w| w.title.as_str())
-        .filter(|t| !t.trim().is_empty())
+        .filter(|t| !horizon_core::java_character::is_blank(t))
     {
         return title.to_owned();
     }
@@ -440,7 +441,7 @@ pub fn anvil_result(
         }
     }
     match name {
-        Some(n) if !n.trim().is_empty() => {
+        Some(n) if !horizon_core::java_character::is_blank(n) => {
             if n != hover_name {
                 naming_cost = 1;
                 price += 1;
@@ -498,8 +499,8 @@ pub fn anvil_result(
 
 /// `ItemStack.getMaxStackSize`: the stack's `MAX_STACK_SIZE` component (a
 /// removed one is vanilla's default of 1), else the item's default.
-fn max_stack_size(items: &Items, stack: &ItemStack) -> u32 {
-    crate::menu::item_max_stack(items, stack)
+fn max_stack_size(context: &LoopContext, items: &Items, stack: &ItemStack) -> u32 {
+    crate::menu::item_max_stack(Some(context), items, stack)
 }
 /// `GrindstoneMenu` slot filter: damageable or enchanted, with the damageable test
 /// `ItemStack.canGrindstoneRepair`'s ([`can_grindstone_repair`]).
@@ -583,7 +584,7 @@ pub fn grindstone_result(
                 + durability * 5 / 100;
             let mut count = 1;
             if !can_grindstone_repair(context, items, a) {
-                let stack_max = max_stack_size(items, a);
+                let stack_max = max_stack_size(context, items, a);
                 if stack_max < 2 || a != b {
                     return None;
                 }
@@ -676,9 +677,13 @@ pub enum Smithing {
 }
 #[derive(Clone, Debug)]
 pub struct Stonecutting {
+    /// Empty for a choice a client read from a server's packet.
     pub id: String,
     pub input: Ingredient,
     pub result: ItemStack,
+    /// A server's choice whose input names an item tag before this client
+    /// received the server's item tags: it lists for no input until they come.
+    pub waiting: bool,
 }
 /// One canonical parse shared by the station tables and the mod recipe view.
 #[derive(Clone, Debug)]
@@ -731,6 +736,7 @@ impl ParsedStationRecipe {
                 id,
                 input: Ingredient::parse(&v["ingredient"], items)?,
                 result: crate::crafting::Template::parse(&v["result"])?.create(),
+                waiting: false,
             })),
             _ => None,
         }
@@ -769,7 +775,7 @@ impl ParsedStationRecipe {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StationRecipes {
     pub smithing: Vec<Smithing>,
     /// Sorted by recipe id, the registry order vanilla lists them in.
@@ -956,6 +962,9 @@ impl StationRecipes {
                     {
                         // `applyComponents` keeps no value equal to the prototype.
                         let mut output = result.over(base, 0);
+                        if base.count == 1 && output.count == 1 {
+                            output.stack_id = base.stack_id;
+                        }
                         if let Some(prototype) = self.prototypes.get(&*output.item) {
                             item_data::drop_prototype_values(&mut output, prototype);
                         }
@@ -1511,6 +1520,30 @@ mod tests {
             apply_enchantment(&e, &items, 99, 2, 30, &ItemStack::new("minecraft:book", 1)).unwrap();
         assert_eq!(&*books.item, "minecraft:enchanted_book");
         assert!(!books.stored_enchantments().is_empty());
+    }
+
+    #[test]
+    fn provenance_anvil_and_grindstone_preserve_the_base_sword() {
+        let enchantments = sample();
+        let items = sample_items();
+        let mut base = sword(&[("minecraft:sharpness", 2)]);
+        base.stack_id = horizon_core::provenance::StackId::from_raw(123);
+        let enchanted = anvil_result(
+            &enchantments,
+            &items,
+            Some(&base),
+            Some(&book(&[("minecraft:sharpness", 2)])),
+            None,
+            "Diamond Sword",
+            false,
+        )
+        .result
+        .unwrap();
+        assert!(enchanted.stack_id.same_id(base.stack_id));
+        let cleaned =
+            grindstone_result(context(), &enchantments, &items, Some(&enchanted), None).unwrap();
+        assert!(cleaned.stack_id.same_id(base.stack_id));
+        assert!(cleaned.enchantments().is_empty());
     }
 
     #[test]
@@ -2159,7 +2192,7 @@ mod tests {
     }
 
     #[test]
-    fn smithing_transform_omitted_slots_match_empty() {
+    fn provenance_smithing_transform_omitted_slots_match_empty_and_preserve_identity() {
         let items = Items::for_tests(Default::default());
         let json = serde_json::json!({"type":"minecraft:smithing_transform","base":"minecraft:stone","result":"minecraft:diamond"});
         let parsed = ParsedStationRecipe::parse("test:smith".into(), &json, &items).unwrap();
@@ -2178,14 +2211,15 @@ mod tests {
             smithing: vec![recipe],
             ..Default::default()
         };
-        let base = ItemStack::new("minecraft:stone", 1);
+        let mut base = ItemStack::new("minecraft:stone", 1);
+        base.stack_id = horizon_core::provenance::StackId::from_raw(123);
         let ench = Enchantments::default();
         let ctx = crate::test_resources::server_loop_context();
-        assert!(
-            stations
-                .smithing_result(ctx, &ench, None, Some(&base), None)
-                .is_some()
-        );
+        let output = stations
+            .smithing_result(ctx, &ench, None, Some(&base), None)
+            .unwrap();
+        assert_eq!(&*output.item, "minecraft:diamond");
+        assert!(output.stack_id.same_id(base.stack_id));
         assert!(
             stations
                 .smithing_result(ctx, &ench, Some(&base), Some(&base), None)
@@ -2331,6 +2365,7 @@ mod tests {
             brewing: &brewing,
             banners: &banners,
             station_recipes: &stations,
+            stonecutting: None,
             enchantments: &e,
             names: &names,
             trade: None,
@@ -2339,6 +2374,7 @@ mod tests {
             can_equip: None,
             known_recipes: None,
             slot_rules: None,
+            item_names: None,
         };
         let mut menu = menu::Menu::new(menu::Kind::Smithing);
         menu.set_slot(&env, 1, Some(base));

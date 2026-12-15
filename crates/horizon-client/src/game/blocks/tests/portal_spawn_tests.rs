@@ -10,41 +10,16 @@ use horizon_core::geometry::Vec3;
 use horizon_core::position::ChunkPos;
 use std::sync::Arc;
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     game.build_registries();
     game.set_allow_commands(true);
@@ -79,7 +54,8 @@ fn spawned(game: &Game<'_>) -> Vec<String> {
 #[test]
 #[ignore = "daily"]
 fn a_portal_over_glowstone_or_bedrock_spawns_no_piglin() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     for floor in ["glowstone", "bedrock"] {
         portal_on(&mut game, floor);
         game.portal_spawn([0, 64, 0]);
@@ -97,7 +73,8 @@ fn a_portal_over_glowstone_or_bedrock_spawns_no_piglin() {
 #[test]
 #[ignore = "daily"]
 fn a_portal_over_obsidian_spawns_a_grunting_piglin() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     portal_on(&mut game, "obsidian");
     game.audio.capture = Some(Vec::new());
     game.portal_spawn([0, 64, 0]);
@@ -124,5 +101,44 @@ fn a_portal_over_obsidian_spawns_a_grunting_piglin() {
         (0.8..=1.2).contains(&sounds[0].pitch),
         "voice pitch {}",
         sounds[0].pitch
+    );
+}
+
+/// `NetherPortalBlock.randomTick` also calls `setPortalCooldown` on the new
+/// piglin's vehicle: a baby that `Zombie.finalizeSpawn` seats on a chicken
+/// (about 0.25 % of spawns) keeps the chicken in the portal for 300 ticks
+/// too, so it does not carry the baby through at once. The level random is
+/// reseeded until a spawn comes out a chicken jockey.
+#[test]
+#[ignore = "daily"]
+fn a_portal_chicken_jockey_puts_its_chicken_on_portal_cooldown() {
+    use horizon_core::random::{LegacyRandom, LevelRandom};
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    portal_on(&mut game, "obsidian");
+    let (piglin, chicken) = (0..20_000_i64)
+        .find_map(|seed| {
+            game.mobs.clear();
+            game.portals.entities.clear();
+            game.world.random = LevelRandom::for_level(LegacyRandom::new(seed));
+            game.portal_spawn([0, 64, 0]);
+            game.mobs
+                .iter()
+                .find(|m| m.kind.id == "minecraft:zombified_piglin")
+                .and_then(|m| Some((m.id, m.extra.mount?)))
+        })
+        .expect("some seed spawns a chicken jockey");
+    assert!(
+        game.mobs
+            .iter()
+            .any(|m| m.id == chicken && m.kind.id == "minecraft:chicken"),
+        "the piglin rides a chicken"
+    );
+    let cooldown = |id| game.portals.entities.get(&id).map(|p| p.cooldown);
+    assert_eq!(cooldown(piglin), Some(300), "the baby's portal cooldown");
+    assert_eq!(
+        cooldown(chicken),
+        Some(300),
+        "its chicken's portal cooldown"
     );
 }

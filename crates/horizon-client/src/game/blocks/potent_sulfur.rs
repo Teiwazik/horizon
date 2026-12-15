@@ -143,11 +143,18 @@ impl Game<'_> {
     /// `PotentSulfurBlock.getTicker` on the server, for the block entity at
     /// `pos`: a wet block gives nausea; a dormant one counts down, then gives
     /// nausea; an erupting one pushes entities, then counts down; a continuous
-    /// one pushes entities. A dry block has no ticker.
-    pub(super) fn tick_potent_sulfur(&mut self, pos: Pos) -> Result<()> {
+    /// one pushes entities. A dry block has no ticker. The push itself may
+    /// already have run among the moving pistons (`launch_potent_sulfur`,
+    /// recorded in `geyser_early_launches`); a block entity pass on its own
+    /// (no moving pistons that tick) still launches here.
+    pub(super) fn tick_potent_sulfur(&mut self, pos: Pos, ticker: (Pos, u32)) -> Result<()> {
         let Some((state, geyser)) = self.potent_sulfur_state(pos) else {
             return Ok(());
         };
+        let launched_early = self
+            .geyser_early_launches
+            .iter()
+            .any(|&(t, time)| t == ticker && time == self.world.game_time);
         match geyser {
             Geyser::Dry => {}
             Geyser::Wet => self.server_nausea_effect_ticker(pos),
@@ -156,12 +163,37 @@ impl Game<'_> {
                 self.server_nausea_effect_ticker(pos);
             }
             Geyser::Erupting => {
-                self.launch_entity_ticker(pos);
+                if !launched_early {
+                    self.launch_entity_ticker(pos);
+                }
                 self.server_waiting_countdown_ticker(pos, state, geyser)?;
             }
-            Geyser::Continuous => self.launch_entity_ticker(pos),
+            Geyser::Continuous => {
+                if !launched_early {
+                    self.launch_entity_ticker(pos);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Whether the geyser at `pos` has the push in its ticker
+    /// (`LAUNCH_ENTITY_TICKER`): erupting or continuous.
+    pub(super) fn launches(&self, pos: Pos) -> bool {
+        matches!(
+            self.potent_sulfur_state(pos),
+            Some((_, Geyser::Erupting | Geyser::Continuous))
+        )
+    }
+
+    /// The push of an erupting or continuous geyser at `pos`
+    /// (`LAUNCH_ENTITY_TICKER`), which `tick_moving_pistons` runs among the
+    /// tick's moving pistons, in join order. Checked again here: a piston
+    /// ticked before it may have changed its state since the pass began.
+    pub(super) fn launch_potent_sulfur(&mut self, pos: Pos) {
+        if self.launches(pos) {
+            self.launch_entity_ticker(pos);
+        }
     }
 
     /// `PotentSulfurBlockEntity.SERVER_NAUSEA_EFFECT_TICKER`: every 10 ticks,
@@ -335,7 +367,7 @@ impl Game<'_> {
         };
         let at = BlockPos::new(pos.0, pos.1, pos.2);
         self.with_level(|b, level, ticks| b.set_block(level, ticks, at, next, flags::UPDATE_ALL));
-        self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+        self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         if to_set == "dormant" {
             self.post_block_game_event(
                 "minecraft:block_deactivate",
@@ -350,8 +382,8 @@ impl Game<'_> {
     /// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER` on the server: mobs, items,
     /// primed TNT, projectiles, boats and minecarts in the geyser's column with less than
     /// `0.3 + 0.1 * water` upward speed get 0.2 more, unless they ride
-    /// something or are of a type geysers do not move. Players are moved by
-    /// their own client.
+    /// something or are of a type geysers do not move. Guests keep their
+    /// client's launch motion, but their fall distance is capped here too.
     fn launch_entity_ticker(&mut self, pos: Pos) {
         let Some(source) = self.potent_sulfur_source(pos) else {
             return;
@@ -366,6 +398,28 @@ impl Game<'_> {
         };
         let height = unobstructed_block_count(&level, [pos.0, pos.1 + 1, pos.2], water_blocks);
         let area = launch_area(pos, height);
+        if let Some(host) = &mut self.lan {
+            for i in 0..host.hub.guests.len() {
+                let guest = &host.hub.guests[i];
+                // Entity.checkFallDistanceAccumulation comes before the
+                // velocity exclusions for flying and riding. Horizon does not
+                // simulate guest travel; use the last accepted vertical movement
+                // as the guest's delta movement, as for the server elytra check.
+                if host.hub.here(guest)
+                    && !guest.dead
+                    && !guest.spectator()
+                    && guest.known_movement[1] > -0.5
+                    && guest
+                        .motion
+                        .as_ref()
+                        .is_some_and(|p| !p.health.dead_or_dying() && p.fall_distance > 1.0)
+                    && guest.bounds().intersects(area)
+                    && let Some(player) = host.hub.guests.motion_mut(guest.conn)
+                {
+                    player.fall_distance = 1.0;
+                }
+            }
+        }
         let limit = f64::from(0.3f32) + f64::from(water_blocks) * 0.1;
         let push = f64::from(0.2f32);
         let mut near = Vec::new();
@@ -432,8 +486,10 @@ impl Game<'_> {
     }
 
     /// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER` on the client: the local
-    /// player in the column, unless spectating, flying or riding.
-    fn launch_local_player_ticker(&mut self, pos: Pos) {
+    /// player in the column, unless spectating, flying or riding. Run among
+    /// the moving pistons by `launch_geyser` when the push already ran there
+    /// this tick (stamped in `geyser_early_launches`); otherwise here.
+    pub(super) fn launch_local_player_ticker(&mut self, pos: Pos) {
         let Some(source) = self.potent_sulfur_source(pos) else {
             return;
         };
@@ -501,6 +557,13 @@ impl Game<'_> {
             return;
         };
         let time = self.world.game_time;
+        // The player's push already ran among the moving pistons this tick
+        // (`launch_geyser`, stamped): the plume and sound still tick here,
+        // the push does not run again after the piston pushes.
+        let launched_early = self
+            .geyser_early_launches
+            .iter()
+            .any(|&(t, at)| t.0 == pos && at == time);
         // PotentSulfurBlockEntity.setLevel.
         let eruption_tick = match self.world.block_entities.get_mut(&pos) {
             Some(BlockEntity::PotentSulfur(sulfur)) => {
@@ -539,7 +602,9 @@ impl Game<'_> {
                         self.audio.play_unshared(sound, Some(at), 1.0, 1.0);
                     }
                 }
-                self.launch_local_player_ticker(pos);
+                if !launched_early {
+                    self.launch_local_player_ticker(pos);
+                }
             }
         }
     }

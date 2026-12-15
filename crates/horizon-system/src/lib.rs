@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+pub mod power;
 pub mod scrub;
 
 /// What `program args` prints, trimmed, when it succeeds and prints something. On Windows the
@@ -285,33 +286,47 @@ fn processor_name_from_reg_query(query: &str) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
+fn windows_ram_bytes() -> Option<u64> {
+    horizon_threads::physical_ram_bytes()
+}
+
+#[cfg(not(windows))]
+fn windows_ram_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_cores() -> Option<u16> {
+    horizon_threads::physical_core_count()
+}
+
+#[cfg(not(windows))]
+fn windows_cores() -> Option<u16> {
+    None
+}
+
 /// Installed memory, in bytes.
 pub fn ram_bytes() -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        let kib = read("/proc/meminfo").and_then(|t| field(&t, "MemTotal"))?;
-        kib.split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-            .map(|k| k * 1024)
-    } else if cfg!(target_os = "macos") {
-        command_output("sysctl", &["-n", "hw.memsize"])?
-            .parse()
-            .ok()
-    } else if cfg!(windows) {
-        command_output(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ],
-        )?
-        .parse()
-        .ok()
-    } else {
-        None
-    }
+    static RAM_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM_BYTES.get_or_init(|| {
+        if cfg!(target_os = "linux") {
+            let kib = read("/proc/meminfo").and_then(|t| field(&t, "MemTotal"))?;
+            kib.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|k| k * 1024)
+        } else if cfg!(target_os = "macos") {
+            command_output("sysctl", &["-n", "hw.memsize"])?
+                .parse()
+                .ok()
+        } else if cfg!(windows) {
+            windows_ram_bytes()
+        } else {
+            None
+        }
+    })
 }
 
 /// The machine's hardware threads. On Linux the processors /proc/cpuinfo lists, as `cores` counts
@@ -335,19 +350,20 @@ fn threads() -> u16 {
 
 /// Physical cores.
 fn cores() -> Option<u16> {
-    if cfg!(target_os = "linux") {
-        cores_from_cpuinfo(&read("/proc/cpuinfo")?)
-    } else if cfg!(target_os = "macos") {
-        command_output("sysctl", &["-n", "hw.physicalcpu"])?
-            .parse()
-            .ok()
-    } else if cfg!(windows) {
-        powershell("(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum")?
-            .parse()
-            .ok()
-    } else {
-        None
-    }
+    static CORES: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        if cfg!(target_os = "linux") {
+            cores_from_cpuinfo(&read("/proc/cpuinfo")?)
+        } else if cfg!(target_os = "macos") {
+            command_output("sysctl", &["-n", "hw.physicalcpu"])?
+                .parse()
+                .ok()
+        } else if cfg!(windows) {
+            windows_cores()
+        } else {
+            None
+        }
+    })
 }
 
 /// Distinct (package, core) pairs; a listing without them (ARM boards) counts its processors.
@@ -527,37 +543,14 @@ fn field_spaced(text: &str, key: &str) -> Option<String> {
     })
 }
 
-/// `ac` or `battery`; `None` where it can't be read.
+/// `ac` or `battery`; `None` where it can't be read. Read once, here and now: what the crash
+/// report and telemetry keep as the machine's state at the start. [`power::sample`] is the live
+/// channel, sampled off the frame loop.
 pub fn power() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        let batt = command_output("pmset", &["-g", "batt"])?;
-        return Some(if batt.contains("'Battery Power'") {
-            "battery"
-        } else {
-            "ac"
-        });
+    match power::read_source() {
+        power::Source::Unknown => None,
+        source => Some(source.as_str()),
     }
-    if cfg!(windows) {
-        // BatteryStatus 1: discharging.
-        let status =
-            powershell("(Get-CimInstance Win32_Battery | Select-Object -First 1).BatteryStatus")?;
-        return Some(if status.trim() == "1" {
-            "battery"
-        } else {
-            "ac"
-        });
-    }
-    let mut on_battery = None;
-    for entry in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
-        let read =
-            |name: &str| std::fs::read_to_string(entry.path().join(name)).unwrap_or_default();
-        match read("type").trim() {
-            "Mains" if read("online").trim() == "1" => return Some("ac"),
-            "Battery" => on_battery = Some("battery"),
-            _ => {}
-        }
-    }
-    on_battery
 }
 
 /// `laptop` or `desktop`: the firmware's chassis type, else whether there is a battery.
@@ -1227,5 +1220,22 @@ mod tests {
             assert!(rss_bytes(std::process::id()).unwrap() > 1 << 20);
             assert!(cpu_seconds(std::process::id()).unwrap() >= 0.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ram_and_cores_are_fast_and_cached() {
+        let start = std::time::Instant::now();
+        let ram = ram_bytes();
+        let c = cores();
+        let elapsed = start.elapsed();
+        assert!(ram.is_some_and(|b| b > 0));
+        assert!(c.is_some_and(|n| n > 0));
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "took {elapsed:?}"
+        );
+        assert_eq!(ram_bytes(), ram);
+        assert_eq!(cores(), c);
     }
 }

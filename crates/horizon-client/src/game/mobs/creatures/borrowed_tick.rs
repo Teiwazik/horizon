@@ -22,13 +22,20 @@ fn route_player_events(
             };
             events.insert(k, *event);
         }
-        // A hoglin broadcast carries the source's player, not the receiving
-        // hoglin's independently selected player.
+        // A hoglin broadcast or an alert carries the source's player as it is now,
+        // not the receiver's independently selected player, nor the source's
+        // binding when the batch is delivered (an earlier alert may rebind it).
         if let MobEvent::HoglinAttackTarget {
             target: Who::Player,
             player,
             ..
-        } = &mut events[k]
+        }
+        | MobEvent::SetTarget {
+            target: Who::Player,
+            player,
+            ..
+        }
+        | MobEvent::PiglinUniversalAnger { player, .. } = &mut events[k]
         {
             *player = conn;
         }
@@ -56,9 +63,13 @@ fn route_player_events(
 
 pub(super) struct BorrowedMobTick<'a> {
     pub(super) mobs: &'a mut horizon_client::join_seq::JoinList<Mob>,
+    /// The clouds' mob doses due in this pass, given before the turn of the
+    /// first mob that joined after each (`potions/cloud_tick.rs`).
+    pub(super) doses: &'a mut super::super::potions::CloudDoses,
     pub(super) snapshot: &'a mut Vec<Seen>,
     pub(super) passenger_objects: &'a [Seen],
     pub(super) blocked: &'a std::collections::HashSet<u32>,
+    pub(super) lazy_passengers: &'a std::collections::HashSet<u32>,
     pub(super) events: &'a mut Vec<MobEvent>,
     pub(super) pushes: &'a mut horizon_client::mobs::PendingPushes,
     pub(super) dead: &'a mut Vec<Mob>,
@@ -78,7 +89,7 @@ pub(super) struct BorrowedMobTick<'a> {
     pub(super) laps: &'a mut horizon_client::spans::Laps,
     pub(super) uuid: Option<[i32; 4]>,
     pub(super) level_id: &'static str,
-    pub(super) round: &'a super::super::native_ticks::TickRound,
+    pub(super) round: &'a mut super::super::native_ticks::TickRound,
 }
 impl Game<'_> {
     pub(super) fn tick_borrowed_creatures(
@@ -90,7 +101,9 @@ impl Game<'_> {
     ) {
         let passenger_objects = state.passenger_objects;
         let mut blocked = std::borrow::Cow::Borrowed(state.blocked);
+        let lazy_passengers = state.lazy_passengers;
         let mut mobs = state.mobs.take_owned_pass();
+        let doses = state.doses;
         let mut snapshot = std::mem::take(state.snapshot);
         let mut events = std::mem::take(state.events);
         let mut dead = std::mem::take(state.dead);
@@ -126,24 +139,38 @@ impl Game<'_> {
         };
         let mut section_moves = section_table
             .as_ref()
-            .map(|sections| std::mem::take(&mut sections.borrow_mut().ticked))
+            .map(|sections| {
+                std::mem::take(
+                    &mut sections
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .ticked,
+                )
+            })
             .unwrap_or_default();
         crate::mobs::living::section_writes::begin(section_table.is_some());
         let mut dispatch_panic = None;
         let mut pushes = std::mem::take(state.pushes);
         let original_len = snapshot.len();
-        let mut keep = vec![true; original_len];
-        let mut grid =
-            horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
+        let mut keep = std::mem::take(&mut self.creatures.tick_keep);
+        keep.clear();
+        keep.resize(original_len, true);
+        let mut grid = std::mem::take(&mut self.creatures.tick_grid);
+        grid.rebuild(snapshot.iter().map(|s| s.bounds));
         // Snapshot slots stay stable even if a full-host listener removes an
         // earlier row or adds a new one. Only that rare boundary needs a map
         // from stable identities to the owning list's current positions.
         let mut positions: Option<horizon_client::fast_hash::FxHashMap<u32, usize>> = None;
-        let mut index = horizon_client::fast_hash::FxHashMap::<u32, u32>::default();
-        let mut villager_slots = Vec::new();
+        let mut index = std::mem::take(&mut self.creatures.tick_index);
+        index.clear();
+        index.reserve(original_len);
+        let mut villager_slots = std::mem::take(&mut self.creatures.tick_villager_slots);
+        villager_slots.clear();
         let mut village = horizon_client::mobs::village_index::VillageIndex::default();
-        let mut solid_slots = Vec::new();
-        let mut species_slots = horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+        let mut solid_slots = std::mem::take(&mut self.creatures.tick_solid_slots);
+        solid_slots.clear();
+        let mut species_slots = std::mem::take(&mut self.creatures.tick_species_slots);
+        species_slots.rebuild(&snapshot);
         for (i, s) in snapshot.iter().enumerate() {
             index.entry(s.id).or_insert(i as u32);
             if s.may_block_mobs() {
@@ -163,24 +190,35 @@ impl Game<'_> {
         let mut resume_was_on_fire = false;
         let mut resume_sampled = None;
         let mut resume_guest = None;
+        let mut pre_done_for: Option<u32> = None;
+        // The template mobs that hear `general_entity_tick` (#20596): no part
+        // subscribed resolves nothing, and a vanilla type never hears it.
+        let mut template_ticks = super::template_tick::TemplateTicks::resolve();
         loop {
             let mut pause = None;
             let mut retry_rider = None;
+            let mut tick_pre_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
+            let mut tick_post_each: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
+            // A template mob that ticked, for its mod's own tick after it.
+            let mut tick_template: Option<(u32, Arc<horizon_client::mobs::MobType>)> = None;
             // A mob's list is lifted while its world view is borrowed.  Once a
             // position write was captured, stop after this mob, restore the
             // list, and tell its writes while the live row is readable.
             let mut section_yield = false;
             {
                 let ticking = self.entity_ticking_area();
+                let listed = self.entity_tick_list_area();
                 let players = self.level_players();
                 let nearest = super::super::natural_spawning::NearestPlayers::new(&players);
                 // All but the snapshot is the same for every mob of the tick, so
                 // build it once: the player view and the teams scan every UUID.
-                self.leash_boats = self
-                    .boats
-                    .iter()
-                    .map(super::super::boat_leads::boat_state)
-                    .collect();
+                self.leash_boats.clear();
+                self.leash_boats.extend(
+                    self.boats
+                        .iter()
+                        .map(super::super::boat_leads::boat_state),
+                );
+                self.stand_targets = self.armor_stand_targets();
                 let mut base = self.mob_world_base(&[]);
                 // Install the shared observer only on the per-mob view below; keeping the
                 // reusable base empty lets its reference fields remain copyable between rows.
@@ -217,6 +255,32 @@ impl Game<'_> {
                             i
                         }
                     };
+                    // A cloud that joined before this mob doses it now, at its place in the join
+                    // order (`potions/cloud_tick.rs`): `i` is that place, and `index` the mobs'
+                    // snapshot slots. A resumed turn was dosed before its pause; the mobs after
+                    // it find theirs through the rebuilt list.
+                    if !resuming {
+                        // A panic in a dose's callback (an instant damage's hooks, a mod's
+                        // notice) unwinds the pass like one in a mob's turn.
+                        let dosed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.run_cloud_doses(
+                                doses,
+                                &mut level,
+                                i,
+                                &mut mobs,
+                                &index,
+                                &keep,
+                                (&mut snapshot, &mut grid),
+                                &mut player_credit,
+                                &mut dead,
+                                &mut died,
+                            );
+                        }));
+                        if let Err(payload) = dosed {
+                            dispatch_panic = Some(payload);
+                            break;
+                        }
+                    }
                     let m = &mut mobs[i];
                     let retried = retried_rider.take() == Some(m.id);
                     if blocked.contains(&m.id) {
@@ -235,8 +299,23 @@ impl Game<'_> {
                         continue;
                     }
                     let (bx, bz) = (m.position.x.floor() as i32, m.position.z.floor() as i32);
+                    let each_mob = round.each(&m.kind.id);
+                    if each_mob
+                        && !resuming
+                        && !retried
+                        && pre_done_for != Some(m.id)
+                        && !round.canceled(m.id)
+                        && !lazy_passengers.contains(&m.id)
+                        && base.world.loaded(bx, bz)
+                        && ticking(bx, bz)
+                    {
+                        tick_pre_each = Some((m.id, m.kind.clone()));
+                        break;
+                    }
+                    let post_each = each_mob.then(|| (m.id, m.kind.clone()));
                     if !resuming
                         && !retried
+                        && !lazy_passengers.contains(&m.id)
                         && m.species() == horizon_client::mobs::Species::Mannequin
                         && m.extra.static_env_stamp
                             == Some((
@@ -282,6 +361,9 @@ impl Game<'_> {
                         if !player_near
                             && clear_of_mobs
                             && m.is_static_mannequin()
+                            // A type that hears `general_entity_tick` takes the full tick, which
+                            // tells it once per tick as `Entity.tick` would.
+                            && !template_ticks.hears(&m.kind)
                             && m.position.y >= f64::from(base.world.bottom_y() - 64)
                         {
                             m.despawn = mod_api::Despawn::default();
@@ -332,10 +414,19 @@ impl Game<'_> {
                     let nearest_player = nearest
                         .nearest(m.position.x, m.position.y, m.position.z)
                         .map(|p| p.position);
-                    // ServerLevel's EntityTickList contains only entity-ticking mobs
+                    // ServerLevel's EntityTickList contains only the mobs of chunks whose
+                    // loading status is entity ticking
                     // (PersistentEntitySectionManager.startTicking/stopTicking).
                     // Keep this guard before both checkDespawn and its native event (#16749).
-                    if !resuming && !ticking(bx, bz) {
+                    if !resuming && !listed(bx, bz) {
+                        keep[slot] = true;
+                        cursor += 1;
+                        continue;
+                    }
+                    // `ServerLevel.tickPassenger`: a mounted mob whose vehicle
+                    // chain does not tick this tick is not ticked on its own,
+                    // even in a ticking chunk of its own.
+                    if !resuming && lazy_passengers.contains(&m.id) {
                         keep[slot] = true;
                         cursor += 1;
                         continue;
@@ -434,6 +525,28 @@ impl Game<'_> {
                             difficulty
                         }
                     };
+                    // In the tick list but past the simulation distance: `ServerLevel.tick`
+                    // runs `checkDespawn`, then `inEntityTickingRange` skips the tick (#20587).
+                    if !resuming && !ticking(bx, bz) {
+                        let w = MobWorld {
+                            others: snapshot.as_slice(),
+                            difficulty,
+                            nearest_player,
+                            ..base.clone()
+                        };
+                        if horizon_client::mobs::ai::despawn_check(m, &w) {
+                            keep[slot] = true;
+                        } else {
+                            keep[slot] = false;
+                            died.remove(&m.id);
+                            village.mark(slot, &snapshot[slot], &snapshot[slot]);
+                            snapshot[slot].alive = false;
+                            snapshot[slot].removed = true;
+                        }
+                        m.despawn = mod_api::Despawn::default();
+                        cursor += 1;
+                        continue;
+                    }
                     horizon_client::mobs::apply_mob_pushes(m, &mut pushes);
                     horizon_client::mobs::blocks_changed(m, &path_changes);
                     if !resuming {
@@ -466,9 +579,33 @@ impl Game<'_> {
                     // A listener can redirect to any real player in this level. Keep
                     // immutable views for this tick so changing selection never
                     // invalidates a view a goal already borrowed. No allocation is
-                    // made when nobody listens for target changes.
+                    // made when nobody listens for target changes — except for a
+                    // tame pet in a level with several players: its owner-defence
+                    // goals resolve the owner and the hurt player by UUID among
+                    // every player (and switch the selection to the victim), which
+                    // the one lent view cannot answer when they are not the
+                    // selected player.
+                    let tame_pet = m.extra.tame
+                        && matches!(m.species(), Species::Wolf | Species::Cat | Species::Parrot);
+                    let several_players = || {
+                        let mut count = usize::from(active_identity.is_some());
+                        if seen_guest.is_some() && base.player_identity.is_some() {
+                            count += 1;
+                        }
+                        if count < 2 {
+                            count += guests
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| Some(*index) != lent)
+                                .filter(|(_, (conn, _))| self.guest_identity(*conn).is_some())
+                                .count();
+                        }
+                        count > 1
+                    };
                     let selection =
-                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget) {
+                        if mod_api::__private::listened(mod_api::HookId::LivingChangeTarget)
+                            || (tame_pet && several_players())
+                        {
                             use horizon_client::mobs::player_selection::{
                                 PlayerSelection, TickPlayer,
                             };
@@ -709,6 +846,12 @@ impl Game<'_> {
                         died.remove(&m.id);
                     }
                     keep[slot] = kept;
+                    // `Entity.tick` overridden: the template's tick ran, the mod's
+                    // follows it, with the list back in the game, before the Post.
+                    // A mob its own tick removed hears none.
+                    if kept && !m.removed && template_ticks.hears(&m.kind) {
+                        tick_template = Some((m.id, m.kind.clone()));
+                    }
                     // ServerLevel ticks entities one after another: the ones
                     // after this mob see it as it is now.
                     let fresh = seen(m, uuid, world_items!(self));
@@ -716,8 +859,7 @@ impl Game<'_> {
                     let reclassified = snapshot[slot].species != fresh.species;
                     snapshot[slot] = fresh;
                     if reclassified {
-                        species_slots =
-                            horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+                        species_slots.rebuild(&snapshot);
                     }
                     snapshot[slot].alive &= kept;
                     snapshot[slot].removed |= !kept;
@@ -729,12 +871,25 @@ impl Game<'_> {
                         from,
                     );
                     cursor += 1;
+                    if let Some(post) = post_each {
+                        tick_post_each = Some(post);
+                        break;
+                    }
+                    if tick_template.is_some() {
+                        break;
+                    }
                     if section_yield {
                         break;
                     }
                 }
             }
-            if pause.is_none() && retry_rider.is_none() && !section_yield {
+            if pause.is_none()
+                && retry_rider.is_none()
+                && !section_yield
+                && tick_pre_each.is_none()
+                && tick_post_each.is_none()
+                && tick_template.is_none()
+            {
                 break;
             }
             // No MobWorld, DamageLevel or navigation loan crosses this boundary.
@@ -767,7 +922,9 @@ impl Game<'_> {
             let callback_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if section_yield && let Some(sections) = section_table.as_ref() {
                     self.entity_sections_ticked_live(
-                        &mut sections.borrow_mut(),
+                        &mut sections
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
                         &mut section_moves,
                     );
                 }
@@ -775,6 +932,26 @@ impl Game<'_> {
                     self.dismount_mob(id);
                 } else if let Some(decision) = pause.as_ref() {
                     self.apply_fox_consumption(decision);
+                } else if let Some((id, kind)) = tick_pre_each.take() {
+                    let mut canceled = false;
+                    self.native_entity_tick_pre(self.dim.id(), id, &kind.id, &mut canceled);
+                    if canceled {
+                        round.cancel(id);
+                    } else {
+                        pre_done_for = Some(id);
+                        if mod_api::__private::listened(mod_api::HookId::CanContinueSleeping)
+                            && let Some(idx) = self.mobs.iter().position(|m| m.id == id)
+                        {
+                            self.sync_sleeping_mob(idx);
+                        }
+                    }
+                } else {
+                    if let Some((id, kind)) = tick_template.take() {
+                        self.tick_template_mob(id, &kind.id);
+                    }
+                    if let Some((id, kind)) = tick_post_each.take() {
+                        self.native_entity_tick_post(self.dim.id(), id, &kind.id);
+                    }
                 }
             }))
             .err();
@@ -827,7 +1004,7 @@ impl Game<'_> {
             }
             villager_slots.clear();
             village = horizon_client::mobs::village_index::VillageIndex::default();
-            species_slots = horizon_client::mobs::species_slots::SpeciesSlots::new(&snapshot);
+            species_slots.rebuild(&snapshot);
             solid_slots.clear();
             for (slot, s) in snapshot.iter().enumerate() {
                 if s.species == Species::Villager {
@@ -837,14 +1014,15 @@ impl Game<'_> {
                     solid_slots.push(slot as u32);
                 }
             }
-            grid =
-                horizon_client::mobs::seen_grid::SeenGrid::new(snapshot.iter().map(|s| s.bounds));
+            grid.rebuild(snapshot.iter().map(|s| s.bounds));
             positions = Some(current);
             if let Some(writes) = self.world.path_writes.as_mut() {
                 path_writes.append(writes);
             }
             lent = horizon_client::health::LentLevel::take(&mut self.world);
-            resuming = retry_rider.is_none() && !section_yield;
+            // Only a consumption pause stopped a mob mid-tick: a per-entity Pre yields
+            // before the mob's tick starts and a Post after it ends, so neither resumes.
+            resuming = pause.is_some() && retry_rider.is_none() && !section_yield;
             retried_rider = retry_rider;
         }
         laps.lap("creature_loop");
@@ -871,7 +1049,7 @@ impl Game<'_> {
                 }
             }
             if positions.is_none() {
-                let mut flags = keep.into_iter();
+                let mut flags = keep.iter().copied();
                 mobs.retain(|_| flags.next().unwrap_or(true));
             } else {
                 mobs.retain(|m| {
@@ -892,12 +1070,20 @@ impl Game<'_> {
         // consumed every record that belonged to this family tick.
         section_moves.clear();
         if let Some(table) = section_table {
-            let mut sections = table.borrow_mut();
+            let mut sections = table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sections.ticked = section_moves;
             std::mem::swap(&mut self.native_lifecycle.entity_sections, &mut sections);
         } else {
             self.native_lifecycle.entity_sections.ticked = section_moves;
         }
+        self.creatures.tick_keep = keep;
+        self.creatures.tick_grid = grid;
+        self.creatures.tick_index = index;
+        self.creatures.tick_villager_slots = villager_slots;
+        self.creatures.tick_solid_slots = solid_slots;
+        self.creatures.tick_species_slots = species_slots;
         *state.pushes = pushes;
         *state.mobs = mobs;
         *state.snapshot = snapshot;
@@ -1062,6 +1248,37 @@ mod hoglin_routing_tests {
                 player, ..
             } if player == expected));
         }
+    }
+}
+
+#[cfg(test)]
+mod alert_routing_tests {
+    use super::*;
+
+    /// Player 12 hit zombified piglin 9001 and player 13 hit 9002 before one tick. 9001's
+    /// tick alerts 9002, and 9002's alerts 9003. The batch is delivered after the tick, so
+    /// 9001's alert has rebound 9002 to player 12 by the time 9002's alert is applied; vanilla
+    /// hands each alerted mob `getLastHurtByMob()` as it alerts, so 9003 still goes for 13.
+    #[test]
+    fn two_attackers_in_one_tick_each_alert_carries_its_own() {
+        let mut events = Vec::new();
+        for (source, seen, alerted) in [(9001, Some(12), 9002), (9002, Some(13), 9003)] {
+            let from = events.len();
+            events.push(MobEvent::SetTarget {
+                mob: alerted,
+                target: Who::Player,
+                player: None,
+            });
+            route_player_events(&mut events, from, seen, &[], &mut Vec::new(), source);
+        }
+        let carried: Vec<(u32, Option<u32>)> = events
+            .iter()
+            .map(|e| match e {
+                MobEvent::SetTarget { mob, player, .. } => (*mob, *player),
+                other => panic!("an alert stays an alert: {other:?}"),
+            })
+            .collect();
+        assert_eq!(carried, [(9002, Some(12)), (9003, Some(13))]);
     }
 }
 

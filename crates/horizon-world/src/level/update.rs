@@ -8,7 +8,7 @@ use crate::{fluid::FluidState, registry::BlockStateId};
 use horizon_core::{
     geometry::Direction,
     position::BlockPos,
-    random::{LegacyRandom, RandomSource},
+    random::LegacyRandom,
     ticks::{ScheduleResult, TickPriority},
 };
 
@@ -230,10 +230,21 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     pub fn emit(&mut self, event: LevelEvent) {
         self.level.emit(event);
     }
-    /// `TntBlock.prime` without a source: `new PrimedTnt` draws its push angle
-    /// from the level random, then the primed sound and `prime_fuse` event.
-    pub fn prime_tnt(&mut self, pos: BlockPos) {
-        let rot = self.random().next_double() * f64::from(std::f32::consts::TAU);
+    /// `TntBlock.prime` without a source: false on a client or with the
+    /// `tnt_explodes` rule off, before anything is emitted. Else it announces
+    /// the prime, then the primed sound and `prime_fuse` event, and answers
+    /// true. Only an accepted prime draws the push angle (`new PrimedTnt`), so
+    /// a refused prime leaves the level random untouched.
+    pub fn prime_tnt(&mut self, pos: BlockPos) -> bool {
+        if self.level.is_client_side() || !self.level.game_rules().tnt_explodes {
+            return false;
+        }
+        // `new PrimedTnt` draws the push angle as the prime happens, before the primed sound and
+        // whatever else this tick draws, so the draw belongs here and not to whoever handles the
+        // event later.
+        // `level.random.nextDouble() * (float) (Math.PI * 2)`.
+        let rot = horizon_core::random::RandomSource::next_double(self.random())
+            * f64::from(std::f32::consts::TAU);
         self.emit(LevelEvent::PrimeTnt { pos, rot });
         self.sound(
             pos,
@@ -241,7 +252,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             1.0,
             1.0,
         );
-        self.game_event(pos, "minecraft:prime_fuse");
+        // `prime(level, pos)` is `prime(level, pos, null)`: `gameEvent(null, PRIME_FUSE, pos)`.
+        self.sourceless(|sim| sim.game_event(pos, "minecraft:prime_fuse"));
+        true
     }
     pub fn level_event(&mut self, id: i32, pos: BlockPos, data: i32) {
         self.level_event_from(None, id, pos, data);
@@ -269,20 +282,42 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             pitch,
         });
     }
+    /// `Level.gameEvent`. Inside a neighbour or shape update, or [`Sim::sourceless`] code,
+    /// vanilla's source entity is null (`NoteBlock.neighborChanged` plays `playNote(null, …)`),
+    /// so the event is [`LevelEvent::GameEvent::sourceless`]; elsewhere the caller's actor
+    /// is its source.
     pub fn game_event(&mut self, pos: BlockPos, event: &'static str) {
+        let sourceless = self.posts_sourceless();
         self.level.emit(LevelEvent::GameEvent {
             pos,
             event,
             state: None,
+            sourceless,
         });
     }
     /// `Level.gameEvent(event, pos, Context.of(state))`.
     pub fn game_event_state(&mut self, pos: BlockPos, event: &'static str, state: BlockStateId) {
+        let sourceless = self.posts_sourceless();
         self.level.emit(LevelEvent::GameEvent {
             pos,
             event,
             state: Some(state),
+            sourceless,
         });
+    }
+    /// Whether a game event posted now has no source entity in vanilla: the neighbour
+    /// updater is running (`neighborChanged`, `updateShape` and what they call take no
+    /// entity), or [`Sim::sourceless`] code is.
+    fn posts_sourceless(&self) -> bool {
+        self.ticks.updater.count > 0 || self.ticks.sourceless > 0
+    }
+    /// Runs `f` as vanilla code that has no entity to name (`onPlace`,
+    /// `Level.destroyBlock(pos, drop)`): its game events are sourceless.
+    pub(crate) fn sourceless<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.ticks.sourceless += 1;
+        let out = f(self);
+        self.ticks.sourceless -= 1;
+        out
     }
     pub fn block_of(&self, state: BlockStateId) -> BlockId {
         self.b.table.block(state)
@@ -436,7 +471,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 .is(super::classes::Class::BaseRail))
             && (update_flags & flags::UPDATE_NEIGHBORS != 0 || moved)
         {
-            self.affect_neighbors_after_removal(old, pos, moved);
+            self.sourceless(|sim| sim.affect_neighbors_after_removal(old, pos, moved));
         }
         if self.block_of(self.state(pos)) != new_block {
             return None;
@@ -446,7 +481,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         // level takes the state the server sent and waits for the server's
         // block events, so no onPlace tick, neighbour report or sound runs there.
         if !self.level.is_client_side() && update_flags & flags::UPDATE_SKIP_ON_PLACE == 0 {
-            self.on_place(state, pos, old, moved);
+            self.sourceless(|sim| sim.on_place(state, pos, old, moved));
         }
         let landed = self.state(pos);
         if self.block_of(landed) == new_block {
@@ -501,7 +536,8 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let legacy = self.b.legacy_block(fluid);
         let destroyed = self.set_block_limit(pos, legacy, 3, limit);
         if destroyed {
-            self.game_event_state(pos, "minecraft:block_destroy", state);
+            // `Context.of(null, state)`: a torch that loses its support blames nobody.
+            self.sourceless(|sim| sim.game_event_state(pos, "minecraft:block_destroy", state));
         }
         destroyed
     }

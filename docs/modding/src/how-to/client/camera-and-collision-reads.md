@@ -29,13 +29,18 @@ above 8 is `OutOfRange { slot }`, a client with no world or player is `NoWorld`,
 back with `player_selected_slot` on the local player. Native and wasm mods use the same call.
 
 `ClientHost::clipboard_text()` reads the system clipboard (`KeyboardHandler.getClipboard`, empty text when it
-holds none) and `ClientHost::set_clipboard_text(text)` writes it (`setClipboard`; empty text copies nothing). Both
-work only while the game handles a key, mouse or typed-text event, from the window or from the control socket
-(`horizon-ctl key`, `mouse`, `type` and its clicks): a key, mouse or screen hook that fires inside one, such as
-Ctrl+V into a mod's own field. At any other moment (a tick, a frame, a packet) the read is `None` and the write
-is `false` with nothing copied, so no mod reaches the clipboard without the player doing something. Both are
-`None` and `false` on a server, and take `&self`, so a screen hook can call them. Vanilla's `KeyboardHandler`
-has no such rule: Horizon adds it.
+holds none) and `ClientHost::set_clipboard_text(text)` writes it (`setClipboard`; empty text copies nothing).
+For native mods, these still work only while the game handles a key, mouse or typed-text event from the
+window or control socket. At other times or on a server, the read returns `None` and the write returns `false`
+without copying. Vanilla's own clipboard shortcuts are unchanged.
+
+Wasm mods cannot read or write the system clipboard through the host, even during input callbacks.
+The host dispatcher returns `None` for reads and `false` for writes without copying, and the Wasm
+loader refuses existing Wasm binaries that import `clipboard_text` or `set_clipboard_text` (including
+shared text widgets built against an older SDK, whose Cut handler would otherwise delete the
+selection) until they are rebuilt against the updated SDK. Shared text widgets built with the updated
+SDK still accept typing, selection, navigation and deletion while ignoring Copy, Cut and Paste
+shortcuts in Wasm.
 
 ## Camera snapshots and perspective
 
@@ -56,7 +61,7 @@ of the kind vanilla picks, and only while the camera is the player (a rider send
 packet). Several calls in one tick send the last values once, and a call after the sync goes out the
 next tick. NaN or infinity returns `NotFinite` and changes nothing; outside a world the call returns
 `NoWorld`. The server sees an ordinary client look, at tick granularity, as from a mouse.
-`calculate_player_turn` changes how far the mouse turns the view; `set_local_rotation` sets it directly.
+`calculate_player_turn` changes how far the mouse turns the view; `set_local_rotation` sets it directly. `player_turn` fires before the view turns at all, with the turn's (`xo`, `yo`) in `Entity.turn` units (0.15 degrees each): change either to redirect the turn, or set `cancelled` to leave the view where it is. It catches every look source — mouse, pad, arrow keys and an agent's `turn` — where `calculate_player_turn` only shapes the mouse path.
 
 `ClientHost::set_camera_type(type)` is a queued client-only effect and takes `&self`, so
 shared callbacks such as `camera_pose` can request a perspective. `camera_type()` reports
@@ -74,6 +79,18 @@ scaled by Distortion Effects (unlike `camera_shake`), and a value that isn't fin
 world, its culling, the billboards facing the camera and `Camera.view` follow it; the
 first-person hand and the HUD stay level. It is a hook of its own rather than a field of
 `CameraPoseEvent` so that wasm mods built before it keep loading.
+
+## Hurt feedback
+
+Use `hurt_camera` to change vanilla's camera reaction itself. Multiply the event's `strength` to scale
+the Damage Tilt setting, or set `hurt_dir` to `0.0` for a straight roll. Cancel the event to skip the
+damage tilt and death twist for both the world and the first-person hand. The callback does not
+change damage, walking bob, or additive `camera_shake`.
+
+`heart_blink` changes the blink argument of the vanilla heart draw without replacing the health
+layout or changing its history. From a writable client callback, `host.show_action_bar(text)` shows
+a styled `Text` above this client's hotbar. It works on servers without operator access and does
+not send a packet.
 
 ## Viewed levels
 
@@ -95,6 +112,24 @@ levels too, but keeps the client level, so the old handle reads again after the 
 server-only reads, the other level reads and the entity reads (`entities_in`) refuse a viewed level.
 Native and wasm mods use the same handle methods.
 
+## Loaded map reads
+
+Use `client_surface_columns(&columns, heightmap)` to paint loaded terrain. It returns one
+entry per input `(x, z)`, in order: the same first-free Y as `client_surface_heights`, plus the
+complete block state, unblended biome name, and sky and block light at the surface (`height - 1`).
+For an empty column the state is air and biome and light are sampled at the build floor.
+Unloaded columns are `None`; no client world or more than 65,536 columns is `Err` without
+reading any column.
+
+Poll `level_chunk_deltas(level, None)` with the client's current `host.level(dimension)` to
+get the loaded chunk keys. Pass the returned `cursor` back on the next poll, including in
+singleplayer. If `full` is true, replace the old roster: redraw every returned chunk, since its
+blocks may have changed while the history was missed, and drop tiles for keys not in it. Otherwise
+redraw keys marked `loaded` and remove those marked not loaded. The keys are unique and sorted by
+chunk x and z. Reacquire the level handle when the client switches dimensions or reconnects (a
+handle from an earlier connection returns `None`, even for the same dimension); missed history
+automatically returns a full snapshot. Neither call loads chunks.
+
 ## Far terrain reads
 
 A map drawing past the loaded chunks reads the far terrain the player already sees there:
@@ -108,8 +143,15 @@ from the server.
 A column no tile covers yet is `None`, and every column is `None` while far terrain is off
 (LOD Distance 0) or not started. The tiles follow the camera, so a column can go back to `None`
 after the player moves away: keep what you read. Inside the loaded chunks read them instead
-(`client_surface_heights`), since a far tile can lag an edit. No client world, or more than
+(`client_surface_columns`), since a far tile can lag an edit. No client world, or more than
 65,536 columns in one call, is `Err` and reads nothing.
+
+`client_lod_columns(&[(tile_x, tile_z, level)])` reads the exact retained CPU tiles, without
+substituting another level. Each ready tile returns its cell width and 256 cells in
+`z * 16 + x` order. A cell holds the top drawn material run, its half-open Y range, biome and
+retained light, or `None` when empty. This also covers detailed runs without ground-picking
+surface metadata. A missing tile is `None`, not 256 empty cells. A call can request at most
+256 tiles and never schedules terrain or reads anything new from the server.
 
 ## Crosshair reads
 
@@ -138,12 +180,16 @@ client query, and the result sends nothing and authorizes no action on the serve
 
 ## Local player reads
 
-These read the local player as the client sees it. They take no mod-controlled numbers and send nothing.
+These read the local player as the client sees it. None of them sends packets.
 
 - `ClientHost::client_session().client_latency()` is the player's latency in milliseconds as the
   tab list draws it (`PlayerInfo.getLatency`): the server's smoothed keep-alive average, refreshed by
   the server's own broadcast. It reads 0 before the server's first measurement, as vanilla does, and
   `None` outside a world.
+- `ClientHost::client_session().client_server_brand()` is the connected server's brand as it sent
+  it on `minecraft:brand` (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so
+  on, the integrated server's in single player. `None` outside a world or before the server sends
+  one.
 - `ClientHost::client_session().client_tab_list()` is the player list as the Tab overlay draws it:
   `ClientTabList { entries, header, footer }`. Each `ClientTabListEntry` has the profile `name`,
   `uuid`, `game_mode`, `latency` and the `display` text as drawn (`getNameForDisplay`: the display
@@ -159,10 +205,39 @@ These read the local player as the client sees it. They take no mod-controlled n
   (`None` when the server sent none — the bar then colours the dot from the waypoint's id).
   Entries come in the order the server sent them. It is what this client has been sent and
   changes as the server tracks and untracks waypoints; `None` outside a world.
+- `ClientHost::client_session().client_titles()` is the title, subtitle and action bar on screen
+  now: `ClientTitles { title, subtitle, action_bar }`. Each is `None` once its timer has run out,
+  and the subtitle shows only with a title. It is `None` outside a world.
+- `ClientHost::client_session().client_boss_bars()` is the boss bars the window shows, in the
+  order the server added them: `Vec<ClientBossBarEntry>` with each bar's `name` and `progress`
+  (0 to 1, as drawn). It is `None` outside a world.
+- `ClientHost::client_session().client_fishing_hook()` is the local player's fishing hook:
+  `ClientFishingHook { position, biting }`. `position` is the bobber's position as the client
+  tracks it; `biting` is true while a fish is biting. It is `None` outside a world or when
+  no hook is out.
 - `ClientHost::local_item_use()` is the item in use: `ItemUse { hand, ticks_used, ticks_remaining }`
   (`isUsingItem`, `getUsedItemHand`, `getTicksUsingItem`, `getUseItemRemainingTicks`).
   `ticks_used + ticks_remaining` is the use duration. It is `None` when no item is in use or no world
   is open.
+- `ClientHost::local_attack_strength_scale(partial)` is the predicted melee recharge in
+  `0.0..=1.0`, using the same ticker as the HUD. `local_attack_strength_delay()` gives the
+  current full recharge in ticks, including attribute modifiers. A nonfinite `partial` or no
+  local player gives `None` for the scale.
+- `ClientHost::local_sleep_timer()` gives the timer that drives the bed overlay: awake is
+  zero, sleep rises to 100, and the wake fade uses 100–109 before going back to zero.
+  For current mining, use `host.local_player()?.block_breaking(host)`: it reads predicted
+  local progress, not another player's visible crack overlay.
+- `ClientHost::local_held_stack(hand)` gives the main- or offhand stack, with `None` for an
+  empty hand. Use `ItemResource::of(&stack).value(host, &component)` for the effective value
+  of a component such as `minecraft:container`, `minecraft:bundle_contents`,
+  `minecraft:charged_projectiles`, or `minecraft:food`, including the item's defaults,
+  stack changes and explicit removals.
+- `ClientHost::local_held_cooldown_percent(hand)` reads the held stack's cooldown group:
+  `0.0` means the hand is empty or the group is ready. `local_held_item_translation_key(hand)`
+  reads the item's description ID, independent of custom names, pack display names and
+  the client's language. `local_item_in_use()` gives the stack in the slot currently being
+  used (including the offhand), alongside the timing from `local_item_use()`.
+  These reads return `None` without a logged-in local player.
 - `ClientHost::hover_name(&stack)` is `ItemStack.getHoverName()` as plain text: the custom name, else
   a written book's non-blank title, else the item's name in the client's language, without rarity
   colour or italics. An invalid stack reads an empty string.

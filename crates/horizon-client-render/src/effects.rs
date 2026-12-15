@@ -64,6 +64,14 @@ impl EffectInstance {
         self.show_icon = visible;
         self
     }
+    /// `MobEffectInstance.withScaledDuration`: a copy (`setDetailsFrom`: duration,
+    /// amplifier and the three flags, not the hidden chain) lasting
+    /// [`scaled_duration`].
+    pub fn with_scaled_duration(mut self, scale: f32) -> Self {
+        self.duration = scaled_duration(self.duration, scale);
+        self.hidden = None;
+        self
+    }
     fn infinite(&self) -> bool {
         self.duration == -1
     }
@@ -529,25 +537,27 @@ impl PlayerEffects {
         let effects = potion
             .and_then(potions::potion)
             .map_or(&[][..], |d| d.effects);
-        Self::contents_effects(effects, scale)
+        Self::contents_effects(
+            effects
+                .iter()
+                .map(|(id, duration, amp)| EffectInstance::new(id, *duration, *amp)),
+            scale,
+        )
     }
-    /// `PotionContents.forEachEffect`'s effects, as `potion_effects`.
+    /// `PotionContents.forEachEffect`: an instant effect acts at once, every
+    /// other one is added as `MobEffectInstance.withScaledDuration`'s copy, with
+    /// the instance's ambient, particle and icon flags.
     pub fn contents_effects(
-        effects: &[(&'static str, i32, i32)],
+        effects: impl IntoIterator<Item = EffectInstance>,
         scale: f32,
     ) -> (Vec<EffectInstance>, Vec<EffectAction>) {
         let mut lasting = Vec::new();
         let mut now = Vec::new();
-        for (id, duration, amp) in effects {
-            let id = potions::effect(id).map_or("speed", |e| e.id);
-            if potions::effect(id).is_some_and(|e| e.instant) {
-                now.extend(instant(id, *amp, 1.0));
+        for effect in effects {
+            if potions::effect(effect.id).is_some_and(|e| e.instant) {
+                now.extend(instant(effect.id, effect.amplifier, 1.0));
             } else {
-                lasting.push(EffectInstance::new(
-                    id,
-                    scaled_duration(*duration, scale),
-                    *amp,
-                ));
+                lasting.push(effect.with_scaled_duration(scale));
             }
         }
         (lasting, now)
@@ -573,23 +583,43 @@ impl PlayerEffects {
     pub fn modifiers(&self) -> Vec<(&'static str, &'static str, f64, &'static str)> {
         let mut out = Vec::new();
         for e in &self.list {
-            if let Some((a, id, amount, op)) = effect_modifier(e.id) {
-                out.push((a, id, amount * f64::from(e.amplifier + 1), op));
+            let scale = f64::from(e.amplifier + 1);
+            for (a, id, amount, op) in effect_modifiers(e.id) {
+                out.push((a, id, amount * scale, op));
             }
         }
         out
     }
-    /// `Player.getDestroySpeed` effect factors (haste/conduit, mining fatigue).
-    pub fn mining_speed_factor(&self) -> f32 {
-        let mut f = 1.0;
+    /// Whether [`Self::modifiers`] is `applied`, element for element, without building the list.
+    pub fn modifiers_match(
+        &self,
+        applied: &[(&'static str, &'static str, f64, &'static str)],
+    ) -> bool {
+        let mut applied = applied.iter();
+        for e in &self.list {
+            let scale = f64::from(e.amplifier + 1);
+            for (a, id, amount, op) in effect_modifiers(e.id) {
+                if applied.next() != Some(&(a, id, amount * scale, op)) {
+                    return false;
+                }
+            }
+        }
+        applied.next().is_none()
+    }
+    /// `Player.getDestroySpeed`'s haste factor: `1 + (amplifier + 1) * 0.2`
+    /// for the higher of haste and conduit power
+    /// (`MobEffectUtil.getDigSpeedAmplification`), 1 without either.
+    pub fn haste_mining_factor(&self) -> f32 {
         let haste = self.amplifier("haste").max(self.amplifier("conduit_power"));
-        if let Some(a) = haste {
-            f *= 1.0 + (a + 1) as f32 * 0.2;
-        }
-        if let Some(a) = self.amplifier("mining_fatigue") {
-            f *= horizon_core::jmath::pow(0.3, f64::from(a + 1)) as f32;
-        }
-        f
+        haste.map_or(1.0, |a| 1.0 + (a + 1) as f32 * 0.2)
+    }
+    /// `Player.getDestroySpeed`'s mining fatigue scale:
+    /// `(float) Math.pow(0.3, amplifier + 1)`, 1 without it. Vanilla applies it
+    /// to the speed after the haste factor, not multiplied into it.
+    pub fn mining_fatigue_scale(&self) -> f32 {
+        self.amplifier("mining_fatigue").map_or(1.0, |a| {
+            horizon_core::jmath::pow(0.3, f64::from(a + 1)) as f32
+        })
     }
 }
 /// Effect and equipment facts the movement and damage kernels query.
@@ -699,9 +729,56 @@ pub fn effect_modifier(effect: &str) -> Option<(&'static str, &'static str, f64,
     }
 }
 
+/// Every attribute modifier an effect adds at amplifier 0: vanilla's hardcoded
+/// modifier or a content mod effect's declared `attribute_modifiers`.
+pub fn effect_modifiers(
+    effect: &str,
+) -> impl Iterator<Item = (&'static str, &'static str, f64, &'static str)> {
+    let vanilla = effect_modifier(effect.trim_start_matches("minecraft:"));
+    let declared = if vanilla.is_none() {
+        potions::mod_effect_modifiers(effect)
+    } else {
+        &[]
+    };
+    vanilla.into_iter().chain(
+        declared
+            .iter()
+            .map(|m| (m.attribute, m.id, m.amount, m.operation)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `modifiers_match` says what `applied == modifiers()` says: for the list itself, a changed amount, one entry
+    /// short and one entry over, with effects that give no modifier among them.
+    #[test]
+    fn modifiers_match_is_the_comparison_with_the_list() {
+        let mut fx = PlayerEffects::default();
+        assert!(fx.modifiers_match(&[]));
+        for (id, amplifier) in [
+            ("speed", 1),
+            ("regeneration", 0),
+            ("strength", 2),
+            ("slowness", 0),
+        ] {
+            fx.add(EffectInstance::new(id, 600, amplifier));
+            let applied = fx.modifiers();
+            assert!(fx.modifiers_match(&applied), "{id}");
+            let mut short = applied.clone();
+            if short.pop().is_some() {
+                assert!(!fx.modifiers_match(&short), "{id}: one short");
+            }
+            let mut over = applied.clone();
+            over.push(("minecraft:armor", "minecraft:x", 1.0, "add_value"));
+            assert!(!fx.modifiers_match(&over), "{id}: one over");
+            let mut other = applied.clone();
+            if let Some(first) = other.first_mut() {
+                first.2 += 0.5;
+                assert!(!fx.modifiers_match(&other), "{id}: another amount");
+            }
+        }
+    }
     /// `HealOrHarmMobEffect`: Java's `<<` shifts by the amplifier modulo
     /// 32 and wraps, so amplifier 32 is amplifier 0 again; a ticked heal is
     /// at least 0 (#11386).
@@ -828,12 +905,29 @@ mod tests {
     /// The only test here that registers mod effects (once per process).
     #[test]
     fn a_mod_effect_saves_under_its_namespace() {
-        potions::register_mod_effects([(
-            "ruby:glow".to_owned(),
-            0xFF0000,
-            potions::Category::Neutral,
-            None,
-        )]);
+        potions::register_mod_effects_full([
+            potions::ModEffectRegistration {
+                owner: None,
+                id: "ruby:glow".to_owned(),
+                color: 0xFF0000,
+                category: potions::Category::Neutral,
+                sort_order: None,
+                attribute_modifiers: Vec::new(),
+            },
+            potions::ModEffectRegistration {
+                owner: Some("ruby".to_owned()),
+                id: "ruby:bind".to_owned(),
+                color: 0x333333,
+                category: potions::Category::Harmful,
+                sort_order: None,
+                attribute_modifiers: vec![potions::ModEffectModifier {
+                    attribute: "minecraft:movement_speed".to_owned(),
+                    id: "ruby:effect.bind".to_owned(),
+                    amount: -0.25,
+                    operation: "add_multiplied_total".to_owned(),
+                }],
+            },
+        ]);
         let mut fx = PlayerEffects::default();
         fx.add(EffectInstance::new(
             potions::effect("ruby:glow").unwrap().id,
@@ -843,6 +937,28 @@ mod tests {
         let saved = fx.saved();
         assert_eq!(saved, [SavedEffect::new("ruby:glow", 600, 1)]);
         assert_eq!(PlayerEffects::from_saved(&saved).list, fx.list);
+        assert!(fx.modifiers().is_empty());
+        assert!(fx.modifiers_match(&[]));
+
+        // A content-mod effect's declared attribute modifiers scale by amplifier + 1
+        // while active and disappear when it expires.
+        let bind_id = potions::effect("ruby:bind").unwrap().id;
+        fx.add(EffectInstance::new(bind_id, 2, 1));
+        let expected = [(
+            "minecraft:movement_speed",
+            "ruby:effect.bind",
+            -0.5,
+            "add_multiplied_total",
+        )];
+        assert_eq!(fx.modifiers(), expected);
+        assert!(fx.modifiers_match(&expected));
+        assert!(!fx.modifiers_match(&[]));
+        fx.tick();
+        assert_eq!(fx.modifiers(), expected);
+        fx.tick();
+        assert!(fx.modifiers().is_empty());
+        assert!(fx.modifiers_match(&[]));
+
         let mut ordered = PlayerEffects::default();
         ordered.add(EffectInstance::new("regeneration", 50, 0));
         ordered.add(EffectInstance::new("ruby:glow", 10, 0));
@@ -974,7 +1090,7 @@ mod tests {
         assert_eq!(lasting.len(), 2);
         let mut fx = PlayerEffects::default();
         fx.add(EffectInstance::new("haste", 100, 1));
-        assert!((fx.mining_speed_factor() - 1.4).abs() < 1e-6);
+        assert!((fx.haste_mining_factor() - 1.4).abs() < 1e-6);
         assert_eq!(fx.modifiers().len(), 1);
     }
 

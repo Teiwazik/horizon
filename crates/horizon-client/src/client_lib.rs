@@ -18,10 +18,25 @@ pub mod item_damage;
 pub mod packet_source;
 pub mod parallel;
 pub mod powder_snow;
+pub mod stack_memo;
 #[cfg(test)]
 mod test_log;
 #[cfg(test)]
 mod test_resources;
+#[cfg(test)]
+mod test_cwd_isolation {
+    #[test]
+    fn test_binary_starts_in_isolated_game_dir() {
+        horizon_threads::test_game_dir::ensure_linked();
+        let isolated = horizon_threads::test_game_dir::isolated_dir()
+            .expect("test binary should start in a per-binary scratch game directory");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_ne!(
+            std::fs::canonicalize(isolated).unwrap_or_else(|_| isolated.to_path_buf()),
+            std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf()),
+        );
+    }
+}
 pub use horizon_client_render::{
     assets, atlas_sources, audio, auth, autotune, ban_notice, bidi, biome, block_edit,
     block_entities, block_entity_anim, block_entity_render, block_sprites, block_states,
@@ -112,6 +127,7 @@ pub mod move_gate;
 pub use horizon_core::json_nbt;
 pub mod lan;
 pub mod landing;
+pub mod last_server;
 pub mod legacy_combat;
 pub mod living_attributes;
 pub mod locator_bar;
@@ -144,6 +160,7 @@ pub mod player_sync;
 pub mod portal_sections;
 pub mod pose;
 pub mod pregen;
+pub mod projectile_reach;
 pub mod projectiles;
 pub mod raid;
 pub mod random_tick_sections;
@@ -172,6 +189,7 @@ pub mod controller_notice;
 pub mod server_packs;
 pub mod server_perf;
 pub mod shadows;
+pub mod spawn_chunk_order;
 pub mod spear;
 pub mod spectator_menu;
 pub mod splashes;

@@ -39,6 +39,7 @@ pub(super) struct TagLayers<'a> {
 pub(super) fn merge_tag(
     text: Option<&str>,
     layers: &[TagLayers<'_>],
+    replaced: bool,
     what: &str,
     _conditions: &horizon_world::conditions::LoadConditions,
 ) -> Result<String> {
@@ -94,6 +95,9 @@ pub(super) fn merge_tag(
         }
     }
     doc.remove("remove");
+    if replaced {
+        doc.set("replace", J::Bool(true));
+    }
     Ok(serde_json::to_string_pretty(&doc)?)
 }
 
@@ -337,7 +341,14 @@ pub fn build_with_conditions(
             .filter(|_| !merge.replaced);
         overlay.write(
             file,
-            merge_tag(vanilla.as_deref(), &merge.layers(), file, conditions)?.as_bytes(),
+            merge_tag(
+                vanilla.as_deref(),
+                &merge.layers(),
+                merge.replaced,
+                file,
+                conditions,
+            )?
+            .as_bytes(),
         )?;
         // data/<ns>/tags/block/<path>.json is the block tag <ns>:<path>.
         let Some((ns, path)) = file
@@ -353,7 +364,13 @@ pub fn build_with_conditions(
                 Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
                 _ => None,
             };
-            let merged = merge_tag(text.as_deref(), &merge.layers(), name, conditions)?;
+            let merged = merge_tag(
+                text.as_deref(),
+                &merge.layers(),
+                merge.replaced,
+                name,
+                conditions,
+            )?;
             doc.set(&id, J::Str(merged));
         }
     }
@@ -378,7 +395,13 @@ pub fn build_with_conditions(
                 Some(J::Str(t)) if !merge.replaced => Some(t.clone()),
                 _ => None,
             };
-            let merged = merge_tag(text.as_deref(), &merge.layers(), BIOME_TAGS, conditions)?;
+            let merged = merge_tag(
+                text.as_deref(),
+                &merge.layers(),
+                merge.replaced,
+                BIOME_TAGS,
+                conditions,
+            )?;
             doc.set(&id, J::Str(merged));
         }
         overlay.write(BIOME_TAGS, &serde_json::to_vec(&doc)?)?;
@@ -491,7 +514,16 @@ pub fn build_with_conditions(
             by_item(|i| i.crafting_remainder.as_deref()),
         ),
         (MOD_ITEM_TEMPLATES, by_item(|i| i.template.as_deref())),
-        (MOD_ITEM_BLOCKS, by_item(|i| i.block.as_deref())),
+        // A wall form can be earlier in the block registry than its primary form.
+        // The shared Block.asItem is not enough to choose the item's primary block.
+        (
+            MOD_ITEM_BLOCKS,
+            by_item(|i| {
+                i.block
+                    .as_deref()
+                    .or_else(|| i.wall_pair.as_ref().map(|_| i.rename.to.as_str()))
+            }),
+        ),
     ] {
         if !map.is_empty() {
             overlay.write(name, &serde_json::to_vec(&map)?)?;
@@ -560,17 +592,19 @@ pub fn resource_root_with_conditions(
     }
     let mut stamp = stamp(base, jar_store, mods, inventory)?;
     // Code-only roots never read the conditions, so they keep one root per stamp.
-    if has_content && conditions.has_registered() {
+    if has_content && (conditions.has_registered() || conditions.feature_flags().is_some()) {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         stamp.hash(&mut hash);
         conditions.hash(&mut hash);
-        // Handlers can read config that has no persistent fingerprint. Give each
-        // build a fresh root, leaving every previously usable root untouched.
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-            .hash(&mut hash);
+        if conditions.has_registered() {
+            // Handlers can read config that has no persistent fingerprint. Give each
+            // build a fresh root, leaving every previously usable root untouched.
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+                .hash(&mut hash);
+        }
         stamp = format!("{:016x}{stamp}", hash.finish());
     }
     let roots = cache.join("mod-content");

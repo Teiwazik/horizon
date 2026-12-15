@@ -3,14 +3,17 @@
 use super::{Game, commands::Target};
 
 #[cfg(test)]
+#[path = "tests/damage_command_entities_tests.rs"]
+mod damage_command_entities_tests;
+#[cfg(test)]
 #[path = "tests/infested_roll_tests.rs"]
 mod infested_roll_tests;
 use horizon_client::{
     health::{Attack, HealthEvent},
-    mobs::{Damage, Mob, Species, Who, stuck::Stuck},
+    mobs::{Damage, HurtWho, Mob, Species, Who, stuck::Stuck},
     motion::MotionEvent,
     particles::{ParticleOptions, ParticleType},
-    text::Text,
+    text::{ClickEvent, Style, Text},
 };
 use horizon_core::random::RandomSource;
 
@@ -65,6 +68,20 @@ impl CombatTracker {
         self.last_hurt_by_player = Some((credit, now));
     }
 }
+/// The non-air blocks of a box around one blast centre as a summed table, so whether a smaller box
+/// holds air only is four lookups, not one per block. Built at the third entity box asked about the
+/// same centre; trusted while the stamps of the sections it covers are unchanged.
+#[derive(Default)]
+pub(super) struct AirMemo {
+    pub(super) center: [f64; 3],
+    pub(super) asked: u32,
+    pub(super) built: bool,
+    pub(super) lo: [i32; 3],
+    pub(super) n: [i32; 3],
+    pub(super) stamps: Vec<Option<horizon_client::world::RegionStamp>>,
+    pub(super) sums: Vec<u32>,
+}
+
 #[derive(Default)]
 pub(super) struct CombatTracker {
     /// The arrows and bee stingers stuck in the body.
@@ -72,6 +89,16 @@ pub(super) struct CombatTracker {
     entries: Vec<Entry>,
     last_damage: i64,
     in_combat: bool,
+    /// `CombatTracker.combatStartTime`: when the fight in progress began.
+    combat_start: i64,
+    /// `CombatTracker.combatEndTime`: when `recheckStatus` (or death) ended
+    /// it; `getCombatDuration` reads the span between the two.
+    combat_end: i64,
+    /// The fight was ended by death (`combat_death_message_for` clearing
+    /// `in_combat`), so its `ClientboundPlayerCombatEndPacket` is still owed
+    /// at removal, in `guest_respawn` (`PlayerList.respawn` removes the dead
+    /// player, and `LivingEntity.remove` rechecks the tracker).
+    death_leave_pending: bool,
     /// Attackers of damage dealt this tick, claimed by the matching
     /// `RecordedDamage` event.
     pending: Vec<PendingAttacker>,
@@ -117,6 +144,14 @@ pub(super) struct CombatTracker {
     /// `hurtOrSimulate` was true), so its shooter, when another player, is
     /// sent the arrow-hit ding (`projectile_hits_player`).
     pub(super) arrow_hurt_player: bool,
+    /// The hit on the player now is an attack's, so a landed hit runs its
+    /// post-attack effects (the player's Thorns on the attacker). Vanilla
+    /// calls `EnchantmentHelper.doPostAttackEffects` from the attacks
+    /// (`Mob.doHurtTarget`, `AbstractArrow.onHitEntity`, the fireballs,
+    /// `EvokerFangs.dealDamageTo`...), never from `hurtServer`: a sonic boom,
+    /// `/damage`, a ravager's roar, a pufferfish or a snowball leave it unset.
+    /// `hurt_player_from` takes it.
+    pub(super) post_attack: bool,
     /// The hit on the player now runs its post-attack effects (thorns) only
     /// if the player lives through it (`WitherSkull.onHitEntity`).
     pub(super) post_attack_if_alive: bool,
@@ -126,7 +161,7 @@ pub(super) struct CombatTracker {
     pub(super) melee_mob: Option<u32>,
     /// The attack event handled last hurt its target (`doHurtTarget` returned
     /// true). The events of one blow read it: `Zombie.doHurtTarget` burns only
-    /// once `super.doHurtTarget` did (`MobEvent::ZombieIgnite` follows the
+    /// once `super.doHurtTarget` did (`MobEvent::IgniteIfHit` follows the
     /// attack it rides).
     pub(super) hit_landed: bool,
     /// A firework rocket's burst is hurting the player now: the rocket is
@@ -168,6 +203,8 @@ pub(super) struct CombatTracker {
     /// `.isInWater`): paintings, item frames and cushions ignore it
     /// (`BlockAttachedEntity.ignoreExplosion`).
     pub(super) explosion_in_water: bool,
+    /// `Game::rays_clear`'s count of the non-air blocks around the blast centre now asked about.
+    pub(super) air_memo: std::cell::RefCell<AirMemo>,
     /// The blast now going off comes from a primed TNT, creeper, wither
     /// skull, wither or TNT minecart, the sources that empty a hive they
     /// destroy (`BeehiveBlock.getDrops`).
@@ -201,6 +238,32 @@ pub(super) struct CombatTracker {
     fall_before: f64,
 }
 impl CombatTracker {
+    /// `CombatTracker.getCombatDuration`: ticks from the fight's start to
+    /// now while it runs, to its end once it is over.
+    pub(super) fn combat_duration(&self, now: i64) -> i32 {
+        let end = if self.in_combat { now } else { self.combat_end };
+        (end - self.combat_start) as i32
+    }
+    /// `LivingEntity.remove`'s recheck at death: a fight the death ends
+    /// leaves combat, its end packet owed at removal. Arming is every
+    /// death's, whatever route the death message takes, and idempotent:
+    /// `take_death_leave` sends it once.
+    pub(super) fn note_death_in_combat(&mut self, now: i64) {
+        if self.in_combat && !self.death_leave_pending {
+            self.combat_end = now;
+            self.death_leave_pending = true;
+        }
+    }
+    /// The end packet owed at removal for a fight death ended, taken once.
+    pub(super) fn take_death_leave(&mut self) -> Option<i32> {
+        if self.death_leave_pending {
+            self.death_leave_pending = false;
+            Some((self.combat_end - self.combat_start) as i32)
+        } else {
+            None
+        }
+    }
+
     /// Whether the blast now hurting entities visits `id`: the storages are
     /// the walk, unless a listening `explosion_detonate` left a list, and
     /// then only what that list names is.
@@ -272,6 +335,54 @@ impl Game<'_> {
         let result = f(self);
         self.combat.attack = outer;
         result
+    }
+    /// `DamageSource.is(DamageTypeTags.BYPASSES_INVULNERABILITY)`.
+    pub(super) fn bypasses_invulnerability(&self, damage_type: &str) -> bool {
+        let registry = &self.health_resources.damage;
+        registry
+            .id(damage_type)
+            .is_some_and(|kind| registry.in_tag(kind, "minecraft:bypasses_invulnerability"))
+    }
+    /// `Player.hurtServer`'s refusal of a hit the player's abilities shrug off:
+    /// `abilities.invulnerable` (creative or spectator), which only
+    /// `#bypasses_invulnerability` passes.
+    pub(super) fn abilities_refuse_hit(&self, damage_type: &str) -> bool {
+        (self.creative || self.spectator()) && !self.bypasses_invulnerability(damage_type)
+    }
+    /// The causing entity's `Abilities` the decoration hurt checks read:
+    /// `hasInfiniteMaterials` (`ItemFrame.canHurtWhenFixed`, `Painting.dropItem`)
+    /// and `mayBuild` (`Cushion.isBreakingDeniedFor`).
+    pub(in crate::game) fn causing_abilities(&self, causing: Option<Target>) -> (bool, bool) {
+        match causing {
+            Some(Target::Player) => (self.creative, self.may_build()),
+            Some(Target::Guest(conn)) if self.lan_acting == Some(conn) => {
+                (self.creative, self.may_build())
+            }
+            Some(Target::Guest(conn)) => self
+                .command_guest(conn)
+                .map_or((false, false), |g| (g.creative(), g.abilities.may_build)),
+            _ => (false, false),
+        }
+    }
+    /// `DamageSource.getEntity` for a projectile's owner: the guest who shot it,
+    /// else its owner (`Who::Player` is the host, or the player in place).
+    fn projectile_cause(owner: Option<Who>, guest: Option<u32>) -> Option<Target> {
+        match (guest, owner) {
+            (Some(conn), _) => Some(Target::Guest(conn)),
+            (None, Some(Who::Player)) => Some(Target::Player),
+            (None, Some(Who::Mob(id))) => Some(Target::Mob(id)),
+            (None, None) => None,
+        }
+    }
+    /// A projectile's damage source: its causing entity, and whether that is a
+    /// creative player (`DamageSource.isCreativePlayer`).
+    pub(super) fn projectile_source(
+        &self,
+        owner: Option<Who>,
+        guest: Option<u32>,
+    ) -> (Option<Target>, bool) {
+        let causing = Self::projectile_cause(owner, guest);
+        (causing, self.causing_abilities(causing).0)
     }
     /// The attack the hits on the player land in now (a reader of `combat.attack`).
     pub(super) fn current_attack(&self) -> Attack {
@@ -346,10 +457,21 @@ impl Game<'_> {
             None => Text::translate(&format!("entity.{}", m.kind.id.replace(':', ".")), &[]),
         })
     }
-    /// `getLastHurtByMob`: the last mob to hurt the player, for 100 ticks.
-    pub(super) fn player_hurt_by(&self) -> Option<(horizon_client::mobs::Who, i64)> {
+    /// `getLastHurtByMob`: who hurt the player last, for 100 ticks. The
+    /// recorded entity id is classified itself (mob, guest, acting player
+    /// or host — `hurt_mob_who`), never raced against the
+    /// `lastHurtByPlayer` kill credit: a player's hit writes both records
+    /// at the same tick, and a tame wolf's hit credits its owner at the
+    /// wolf's tick, while `getLastHurtByMob` names the wolf. A tamed pet
+    /// reads this to avenge its owner, so a player attacker must be
+    /// named, not just marked.
+    pub(super) fn player_hurt_by(&self) -> Option<(HurtWho, i64)> {
         let ((id, _), at) = self.combat.last_hurt_by.as_ref()?;
-        (self.world.game_time - at <= 100).then_some((horizon_client::mobs::Who::Mob(*id), *at))
+        let own_id = self
+            .player
+            .as_ref()
+            .and_then(|p| u32::try_from(p.entity_id).ok());
+        (self.world.game_time - at <= 100).then_some((self.hurt_mob_who(*id, own_id), *at))
     }
     /// Remember who deals the next `damage_type` damage to the player.
     pub(super) fn note_attacker(&mut self, damage_type: &str, mob: u32) {
@@ -419,8 +541,7 @@ impl Game<'_> {
                 let uuid = self.lan.as_ref().and_then(|host| {
                     host.hub
                         .guests
-                        .iter()
-                        .find(|g| g.entity_id as u32 == id)
+                        .find_entity(id as i32, |_| true)
                         .map(|g| g.uuid)
                 });
                 if let Some(uuid) = uuid {
@@ -437,6 +558,17 @@ impl Game<'_> {
             Some(_) => {}
         }
     }
+    /// `ServerPlayer.onEnterCombat` / `onLeaveCombat`: the fight's packet
+    /// goes to the fighting player's own connection. In a guest's turn that
+    /// is their queued packets; the host's own player has no connection to
+    /// send on (vanilla's integrated client handler for both packets is a
+    /// no-op), and a fake player never reads its queue.
+    fn send_combat_transition(&mut self, packet: horizon_protocol::packets::play::Clientbound) {
+        if self.lan_acting.is_some() {
+            self.guest_packets.push(packet);
+        }
+    }
+
     /// `CombatTracker.recordDamage` for the motion events of this tick.
     pub(super) fn record_combat(&mut self, events: &[MotionEvent]) {
         self.recheck_combat();
@@ -538,6 +670,15 @@ impl Game<'_> {
                 recorded = Some((name.clone(), a.0));
                 if living && !self.combat.in_combat {
                     self.combat.in_combat = true;
+                    self.combat.combat_start = now;
+                    self.combat.combat_end = now;
+                    self.combat.death_leave_pending = false;
+                    // ServerPlayer.onEnterCombat: the enter packet.
+                    self.send_combat_transition(
+                        horizon_protocol::packets::play::Clientbound::PlayerCombatEnter(
+                            horizon_protocol::packets::Empty,
+                        ),
+                    );
                 }
             }
             if let Some(tenths) = damage_taken_award(amount) {
@@ -579,22 +720,32 @@ impl Game<'_> {
                 .is_some_and(|tag| tag.contains(&*name));
             Some(fall_location_of(&name, trapdoor))
         } else {
-            let f = self.res.facts().get(self.world.block(
-                p.position.x.floor() as i32,
-                (p.position.y + 0.1).floor() as i32,
-                p.position.z.floor() as i32,
-            ));
-            (f.fluid == horizon_client::blocks::Fluid::Water || f.waterlogged).then_some("water")
+            // `Entity.isInWater`: the `wasTouchingWater` flag, not water at
+            // the feet block.
+            p.fluids.was_touching_water.then_some("water")
         };
         (location, distance)
     }
     /// `CombatTracker.recheckStatus`: forget old fights.
     fn recheck_combat(&mut self) {
         let reset = if self.combat.in_combat { 300 } else { 100 };
-        if !self.combat.entries.is_empty() && self.world.game_time - self.combat.last_damage > reset
-        {
+        let now = self.world.game_time;
+        if !self.combat.entries.is_empty() && now - self.combat.last_damage > reset {
+            let was_in_combat = self.combat.in_combat;
             self.combat.entries.clear();
             self.combat.in_combat = false;
+            self.combat.combat_end = now;
+            self.combat.death_leave_pending = false;
+            if was_in_combat {
+                // ServerPlayer.onLeaveCombat: the end packet, with the
+                // duration `getCombatDuration` reads after the leave.
+                let duration = self.combat.combat_duration(now);
+                self.send_combat_transition(
+                    horizon_protocol::packets::play::Clientbound::PlayerCombatEnd(
+                        horizon_protocol::packets::play::PlayerCombatEnd { duration },
+                    ),
+                );
+            }
         }
     }
     fn damage_in_tag(&self, name: &str, tag: &str) -> bool {
@@ -671,6 +822,11 @@ impl Game<'_> {
     pub(super) fn combat_death_message_for(&mut self, me: Text) -> Text {
         self.recheck_combat();
         let entries = std::mem::take(&mut self.combat.entries);
+        // `LivingEntity.remove`'s recheck leaves combat at death; the
+        // packet waits for removal (`guest_respawn`), so only the end
+        // time and the debt are kept here. A mob's borrowed tracker is
+        // discarded by its caller, debt and all.
+        self.combat.note_death_in_combat(self.world.game_time);
         self.combat.in_combat = false;
         let Some(killing) = entries.last() else {
             return Text::translate("death.attack.generic", &[me]);
@@ -697,10 +853,11 @@ impl Game<'_> {
                 let at = knock.fall_location.unwrap_or("generic");
                 return Text::translate(&format!("death.fell.accident.{at}"), &[me]);
             }
-            // CombatTracker.getMessageForAssistedFall: the attacker's item
-            // with a custom name gets the `.item` message.
+            // CombatTracker.getFallMessage compares display names: the attacker
+            // is the killer when the two names are equal, so two unnamed
+            // zombies are the same attacker.
             let (key, args) = match (&knock.attacker, &killer) {
-                (Some(a), k) if k.as_ref().is_none_or(|k| k.0 != a.0) => {
+                (Some(a), k) if k.as_ref().is_none_or(|k| k.1 != a.1) => {
                     horizon_client::scoreboard::death_message_args(
                         "death.fell.assist",
                         &me,
@@ -708,6 +865,8 @@ impl Game<'_> {
                         self.entry_item(knock).as_ref(),
                     )
                 }
+                // CombatTracker.getMessageForAssistedFall: the attacker's item
+                // with a custom name gets the `.item` message.
                 (_, Some(k)) => horizon_client::scoreboard::death_message_args(
                     "death.fell.finish",
                     &me,
@@ -720,9 +879,20 @@ impl Game<'_> {
         }
         let key = format!("death.attack.{}", def.0);
         if def.1 == "intentional_game_design" {
-            let link = Text::literal("[")
-                .append(Text::translate(&format!("{key}.link"), &[]))
-                .append(Text::literal("]"));
+            // CombatTracker.INTENTIONAL_GAME_DESIGN_STYLE:
+            // `ComponentUtils.wrapInSquareBrackets(link)`; the bracketed link
+            // opens the bug tracker and shows its id.
+            let link = Text::translate(
+                "chat.square_brackets",
+                &[Text::translate(&format!("{key}.link"), &[])],
+            )
+                .with_style(&Style {
+                    click: Some(ClickEvent::OpenUrl(
+                        "https://bugs.mojang.com/browse/MCPE-28723".into(),
+                    )),
+                    hover: Some(std::sync::Arc::new(Text::literal("MCPE-28723"))),
+                    ..Style::default()
+                });
             return Text::translate(&format!("{key}.message"), &[me, link]);
         }
         // `getLocalizedDeathMessage`: the causing entity's name, or the
@@ -854,6 +1024,7 @@ impl Game<'_> {
                 let direct = match e.source.kind {
                     _ if attacker.is_some() => None,
                     DamageKind::Arrow => Some(Text::translate("entity.minecraft.arrow", &[])),
+                    DamageKind::Trident => Some(Text::translate("entity.minecraft.trident", &[])),
                     DamageKind::Fireworks => {
                         Some(Text::translate("entity.minecraft.firework_rocket", &[]))
                     }
@@ -933,6 +1104,21 @@ fn fall_location_of(name: &str, trapdoor: bool) -> &'static str {
     }
 }
 
+/// `DamageSource.getEntity()` of a mob's killing blow: the entity that caused
+/// it, which is no player for a fall, lava, fire or the void.
+fn causing_entity(m: &Mob) -> Option<Who> {
+    m.last_damage.and_then(|(d, _)| d.attacker)
+}
+
+/// Whether the killing blow's causing entity was a player: `Raider.die` grants
+/// hero of the village to that entity, not to the player `getKillCredit` names.
+/// `Villager.die` gossips about any causing entity, a mob's included, under its
+/// UUID; no player reputation reads a mob's, so only a player's blow is a murder
+/// here.
+pub(super) fn killed_by_player(m: &Mob) -> bool {
+    matches!(causing_entity(m), Some(Who::Player))
+}
+
 /// Whether the causing entity deals `kind` itself (`DamageSources.mobAttack`,
 /// `playerAttack`, a mace's or a spear's, a ram's no-aggro blow, a sting, a
 /// sonic boom, thorns): the fork's one answer lives with the damage sources.
@@ -995,6 +1181,7 @@ impl Game<'_> {
         };
         let landed = match target {
             Who::Player => {
+                self.combat.post_attack = true;
                 self.hurt_player_from(amount, Some(from), "minecraft:mob_attack", Some(mob), false)
             }
             Who::Mob(id) => self.mob_attacks_mob(id, amount, source),
@@ -1013,12 +1200,16 @@ impl Game<'_> {
                     self.give_player_effect("minecraft:poison", poison_ticks, 0);
                 }
             }
-            Who::Mob(id) if poison_ticks > 0 => {
+            Who::Mob(id) => {
                 if let Some(t) = self.mobs.iter_mut().find(|m| m.id == id) {
-                    t.add_effect("minecraft:poison", poison_ticks, 0);
+                    // `Bee.doHurtTarget`: any hurt living victim keeps the
+                    // stinger, poisoned or not.
+                    t.extra.stuck.add_stinger();
+                    if poison_ticks > 0 {
+                        t.add_effect("minecraft:poison", poison_ticks, 0);
+                    }
                 }
             }
-            Who::Mob(_) => {}
         }
         let Some(mob) = mob else {
             return;
@@ -1209,6 +1400,52 @@ mod pet_credit_tests {
             }
         });
     }
+
+    /// `getLastHurtByMob` names the entity that hit, classified by its id:
+    /// a guest's hit at tick T writes the mob record (the guest's entity
+    /// id) and the kill credit (the guest's UUID) at the same T, and a
+    /// tame wolf's hit credits its owner at the wolf's tick — the record
+    /// must still name the guest, and the wolf, never the credit. During
+    /// a guest's own view the host (body swapped out, in neither the
+    /// guest list nor the body in place) still resolves by id.
+    #[test]
+    #[ignore = "daily"]
+    fn hurt_by_names_the_attacker_by_id_not_the_kill_credit() {
+        use horizon_client::mobs::HurtWho;
+        use horizon_client::text::Text;
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let wolf_kind = game.res.mob_types().get("minecraft:wolf").cloned().unwrap();
+            game.mobs.push(Mob::new(7, wolf_kind, Vec3::ZERO, 0.0));
+            let at = game.world.game_time;
+            for (id, credit, expected) in [
+                (13, 13, HurtWho::Player(uuid_ints(13))),
+                (7, 12, HurtWho::Mob(7)),
+            ] {
+                game.combat.last_hurt_by = Some(((id, Text::literal("attacker")), at));
+                game.combat.last_hurt_by_player = Some((super::PlayerCredit(credit), at));
+                assert_eq!(
+                    game.player_hurt_by(),
+                    Some((expected, at)),
+                    "attacker id {id}, credit {credit}"
+                );
+            }
+            // A guest's view of a hit on the host: the host's body is
+            // swapped out, so their id resolves through the identity the
+            // view carries for them.
+            let host_id = u32::try_from(game.player.as_ref().unwrap().entity_id).unwrap();
+            let host_uuid = game.level.ensure_player_uuid();
+            game.as_guest(13, |g| {
+                g.guest_view_host = Some((host_uuid, host_id));
+                g.combat.last_hurt_by = Some(((host_id, Text::literal("host")), at));
+                assert_eq!(
+                    g.player_hurt_by(),
+                    Some((HurtWho::Player(host_uuid), at)),
+                    "the host hit the guest in place"
+                );
+            })
+            .unwrap();
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1250,6 +1487,8 @@ mod guest_hit_tests {
                         attacker: Some(Who::Mob(5)),
                         from: Some(from),
                         attacker_species: Some(Species::Bee),
+                        direct: false,
+                        direct_on_fire: false,
                     },
                 },
             ];
@@ -1271,3 +1510,10 @@ mod zombie_ignite_tests;
 #[cfg(test)]
 #[path = "combat/bee_sting_tests.rs"]
 mod bee_sting_tests;
+
+#[cfg(test)]
+#[path = "combat/death_message_tests.rs"]
+mod death_message_tests;
+#[cfg(test)]
+#[path = "combat/mob_weapon_hit_tests.rs"]
+mod mob_weapon_hit_tests;

@@ -39,6 +39,12 @@ pub(super) fn fit(
     for stack in gets {
         let mut left = stack.count;
         let max = max(stack).max(1);
+        if stack.has_provenance() {
+            if !crate::game::place_whole_in_empty(inventory, max, stack) {
+                return false;
+            }
+            continue;
+        }
         for slot in inventory.iter_mut().take(36).flatten() {
             if left > 0 && slot.same_item_same_components(stack) && slot.count < max {
                 let n = (max - slot.count).min(left);
@@ -87,11 +93,20 @@ impl Game<'_> {
         uuid: u128,
         rows: u8,
         title: Text,
-        items: Vec<Option<ItemStack>>,
+        mut items: Vec<Option<ItemStack>>,
         replace: MenuReplace,
     ) -> Option<i32> {
         let conn = self.native_conn(uuid)?;
         self.close_for_open(conn, replace);
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.provenance_on())
+        {
+            for stack in items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
         let window = self.lan.as_mut()?.hub.open_native_menu(
             conn,
             rows,
@@ -154,6 +169,7 @@ impl Game<'_> {
         let window = host.hub.open_menu_window(
             conn,
             &id,
+            Some(kind),
             component_nbt(&title.component()),
             pos.map(|[x, y, z]| (x, y, z)),
             horizon_client::lan::menu::Slots::Native,
@@ -187,7 +203,7 @@ impl Game<'_> {
         &mut self,
         uuid: u128,
         window: i32,
-        items: Vec<Option<ItemStack>>,
+        mut items: Vec<Option<ItemStack>>,
     ) -> Result<(), mod_api::MenuItemsRefusal> {
         use mod_api::MenuItemsRefusal;
         if self.remote.is_some() {
@@ -195,6 +211,11 @@ impl Game<'_> {
         }
         let conn = self.native_conn(uuid).ok_or(MenuItemsRefusal::NoPlayer)?;
         let host = self.lan.as_mut().ok_or(MenuItemsRefusal::NoPlayer)?;
+        if host.hub.provenance_on() {
+            for stack in items.iter_mut().flatten() {
+                stack.edit_provenance(&mut |id| *id = horizon_core::provenance::StackId::NONE);
+            }
+        }
         if host.hub.set_native_menu_items(conn, window, items) {
             Ok(())
         } else {
@@ -233,7 +254,10 @@ const MOUNT_MENU: &str = "horizon:mount_inventory";
 /// The menu `conn` has open, whichever way the game keeps it: a block's
 /// container, a trade, a crafting table, a workstation, a lectern or a
 /// mount's inventory. Not the player's own inventory menu.
-pub(super) fn open_menu_of(host: &LanHost, conn: u32) -> Option<(i32, &str, Option<[i32; 3]>)> {
+pub(in crate::game) fn open_menu_of(
+    host: &LanHost,
+    conn: u32,
+) -> Option<(i32, &str, Option<[i32; 3]>)> {
     let g = host.hub.guest(conn)?;
     let play = host.play.get(&conn);
     let menus = host.menus.get(&conn);

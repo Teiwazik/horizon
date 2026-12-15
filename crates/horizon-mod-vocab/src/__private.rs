@@ -2,8 +2,30 @@
 //! game fills for its hooks (`built`) and what it reads of handles and the API's own types
 //! (`game`). None of it is part of the API a mod is written against.
 use crate::*;
+use horizon_core::provenance::StackId;
 #[path = "__private/registry_installation.rs"]
 mod registry_installation;
+
+/// Read the engine's in-memory item provenance.
+pub fn item_stack_origin(stack: &ItemStack) -> StackId {
+    stack.origin()
+}
+
+/// Carry engine provenance into a native item value.
+pub fn set_item_stack_origin(stack: &mut ItemStack, origin: StackId) {
+    stack.set_origin(origin);
+}
+
+/// Read contained provenance in the engine's item walk order.
+pub fn item_stack_nested(stack: &ItemStack) -> &[StackId] {
+    stack.nested()
+}
+
+/// Carry contained identities and the host's current quarantine flag.
+pub fn set_item_stack_provenance(stack: &mut ItemStack, nested: Vec<StackId>, flagged: bool) {
+    stack.set_nested(nested);
+    stack.set_flagged(flagged);
+}
 
 /// Native libraries' launcher-to-game registration contract, not a mod-facing API.
 /// The launcher generates manifest rows independently of hook factories. The game checks
@@ -68,6 +90,11 @@ pub fn mod_index_on(index: usize) -> bool {
     crate::mod_index_on(index)
 }
 
+/// How many times a mod has been switched on or off.
+pub fn mods_switched() -> u64 {
+    crate::runtime::mods_switched()
+}
+
 /// Marks the thread as inside mod `id`'s `call` until the guard drops, as a hook's dispatch does,
 /// so a panic in it names both.
 pub fn enter(id: &'static str, call: &'static str) -> crate::content::crash::ModGuard {
@@ -84,6 +111,12 @@ pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
 }
 
+/// The ids of the installed mods that subscribe to `hook`, in dispatch order: what the game names
+/// when what they wrote together is refused.
+pub fn listening_mods(hook: HookId) -> Vec<&'static str> {
+    crate::runtime::listening_mods(hook)
+}
+
 /// Whether at least one enabled mod subscribes to `hook`, visiting only its subscribers.
 pub fn enabled_listened(hook: HookId) -> bool {
     crate::runtime::enabled_listened(hook)
@@ -96,6 +129,39 @@ pub fn entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool 
     crate::parts::parts(hook, name)
         .for_hook(hook)
         .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
+}
+
+/// Whether any enabled part subscribed to the scoped block-entity hook `hook`
+/// is attached to block entity type `kind`.
+pub fn block_entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
+    if !crate::parts::has_part_hook(hook) {
+        return false;
+    }
+    crate::parts::parts(hook, name)
+        .for_hook(hook)
+        .is_some_and(|table| {
+            table
+                .block_entity_kind(|| Some(kind))
+                .iter()
+                .any(|part| crate::mod_index_on(part.mod_index))
+        })
+}
+
+/// Whether a block entity type has opted into the scene-only ticker.
+pub fn scene_block_entity_ticker(kind: &str) -> Option<BlockEntityTypeKey> {
+    let hook = HookId::BlockEntitySceneTick;
+    if !crate::parts::has_part_hook(hook) {
+        return None;
+    }
+    let parts = crate::parts::parts(hook, "block_entity_scene_tick");
+    if parts
+        .for_hook(hook)?
+        .block_entity_kind(|| Some(kind))
+        .is_empty()
+    {
+        return None;
+    }
+    crate::content::registry_keys::block_entity_type_key(kind)
 }
 
 /// A read backend wrapper for a host the game builds narrowed: the mob tick's
@@ -141,6 +207,18 @@ pub fn client_requirement(id: &str) -> Option<String> {
     }
     let channel = installed.keys.payloads.as_ref()?.client_bound(id)?;
     Some(format!("sends the required payload {channel} to clients"))
+}
+
+/// Which mod registered each entry of the last `register_commands` or `register_node_commands`
+/// dispatch, by index, and cleared. Not part of the mod surface.
+pub fn take_usage_owners() -> Vec<&'static str> {
+    crate::command::owners::take_usage_owners()
+}
+
+/// Runs `f` with `run_mod_command` dispatched only to `owner`: the mod that took over the vanilla
+/// root being run (`replace_vanilla_commands`). Not part of the mod surface.
+pub fn with_run_owner<T>(owner: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    crate::command::owners::with_run_owner(owner, f)
 }
 
 /// The command argument types mods registered at startup, by namespaced id, for the game's
@@ -203,6 +281,71 @@ pub mod built {
             biome,
         }
     }
+    /// What a mod may still create of its dynamic textures, constructed by the game and only read
+    /// by mods.
+    pub fn dynamic_texture_budget(images: u32, bytes: u64) -> crate::DynamicTextureBudget {
+        crate::DynamicTextureBudget { images, bytes }
+    }
+    /// The loaded client surface snapshot, constructed by the game and only read by mods.
+    pub fn surface_column(
+        height: i32,
+        block: crate::BlockState,
+        biome: String,
+        sky_light: u8,
+        block_light: u8,
+    ) -> crate::SurfaceColumn {
+        crate::SurfaceColumn {
+            height,
+            block,
+            biome,
+            sky_light,
+            block_light,
+        }
+    }
+    /// A chunk journal entry, constructed by the game and read by mods.
+    pub fn chunk_delta(pos: [i32; 2], loaded: bool) -> crate::ChunkDelta {
+        crate::ChunkDelta { pos, loaded }
+    }
+    /// The current result of replaying a loaded chunk journal.
+    pub fn chunk_deltas(
+        cursor: crate::ChunkDeltaCursor,
+        full: bool,
+        changes: Vec<crate::ChunkDelta>,
+    ) -> crate::ChunkDeltas {
+        crate::ChunkDeltas {
+            cursor,
+            full,
+            changes,
+        }
+    }
+    /// A retained material run, constructed by the game from the LOD tile.
+    pub fn lod_column_footprint(
+        min_y: i16,
+        top_y: i16,
+        state: crate::BlockStateId,
+        biome: String,
+        sky_light: u8,
+        block_light: u8,
+    ) -> crate::LodColumnFootprint {
+        crate::LodColumnFootprint {
+            min_y,
+            top_y,
+            state,
+            biome,
+            sky_light,
+            block_light,
+        }
+    }
+    /// A retained LOD tile's exact cell ordering and scale.
+    pub fn lod_tile_footprint(
+        cell_width: i32,
+        columns: Vec<Option<crate::LodColumnFootprint>>,
+    ) -> crate::LodTileFootprint {
+        crate::LodTileFootprint {
+            cell_width,
+            columns,
+        }
+    }
     /// The replay this window plays, constructed by the game and only read by mods.
     pub fn replay_state(
         recording: String,
@@ -223,6 +366,45 @@ pub mod built {
             ended,
         }
     }
+    /// The session's recording status, constructed by the game and only read by mods.
+    pub fn recording_status(
+        active: bool,
+        recording: String,
+        elapsed_ms: u64,
+        bytes: u64,
+        failed: bool,
+        finalizing: bool,
+    ) -> crate::RecordingStatus {
+        crate::RecordingStatus {
+            active,
+            recording,
+            elapsed_ms,
+            bytes,
+            failed,
+            finalizing,
+        }
+    }
+
+    /// A saved recording as `recordings` lists it, constructed by the game and only read by mods.
+    pub fn recording_info(
+        id: String,
+        name: String,
+        duration_ms: u32,
+        [size, date]: [u64; 2],
+        [server, version]: [String; 2],
+        singleplayer: bool,
+    ) -> crate::RecordingInfo {
+        crate::RecordingInfo {
+            id,
+            name,
+            duration_ms,
+            size,
+            date,
+            server,
+            version,
+            singleplayer,
+        }
+    }
     /// The mod export's status snapshot, constructed by the game.
     pub fn export_status(
         request: u32,
@@ -234,7 +416,16 @@ pub mod built {
         bytes: u64,
     ) -> crate::ExportStatus {
         crate::ExportStatus {
-            request, name, state, frame, frames, width, height, fps_num, fps_den, bytes,
+            request,
+            name,
+            state,
+            frame,
+            frames,
+            width,
+            height,
+            fps_num,
+            fps_den,
+            bytes,
         }
     }
     /// Wrap a slot in the persistent instance group store.
@@ -266,6 +457,19 @@ pub mod game {
         fn fields(&self) -> Self::Fields<'_>;
     }
 
+    /// A control prompt resolved by the client, with its layout size and any physical pad source.
+    pub fn input_glyph(
+        label: String,
+        size: [f32; 2],
+        controller: Option<(ControllerGlyphFamily, ControllerButton)>,
+    ) -> InputGlyph {
+        InputGlyph {
+            label,
+            size,
+            controller,
+        }
+    }
+
     /// A block entity handle the game names.
     pub fn block_entity_ref(
         level: LevelRef,
@@ -285,6 +489,10 @@ pub mod game {
     /// A boss bar handle the game names.
     pub fn boss_bar_ref(epoch: WorldEpoch, uuid: u128) -> BossBarRef {
         BossBarRef { epoch, uuid }
+    }
+    /// A team handle the game names.
+    pub fn team_ref(epoch: WorldEpoch, name: String) -> TeamRef {
+        TeamRef { epoch, name }
     }
     /// A chunk handle the game names.
     pub fn chunk_ref(level: LevelRef, pos: [i32; 2]) -> ChunkRef {
@@ -400,6 +608,21 @@ pub mod game {
             BossBarRefFields {
                 epoch: self.epoch,
                 uuid: self.uuid,
+            }
+        }
+    }
+
+    #[non_exhaustive]
+    pub struct TeamRefFields<'a> {
+        pub epoch: WorldEpoch,
+        pub name: &'a str,
+    }
+    impl Fields for TeamRef {
+        type Fields<'a> = TeamRefFields<'a>;
+        fn fields(&self) -> TeamRefFields<'_> {
+            TeamRefFields {
+                epoch: self.epoch,
+                name: &self.name,
             }
         }
     }
@@ -648,5 +871,9 @@ pub fn fluid_state(
 
 #[path = "__private/ingredient_parser.rs"]
 pub mod ingredient_parser;
+
+#[doc(hidden)]
+#[path = "__private/render_registrations.rs"]
+pub mod render_registrations;
 
 include!(concat!(env!("OUT_DIR"), "/mod_api_exports_private.rs"));

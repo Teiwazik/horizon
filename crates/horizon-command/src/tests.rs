@@ -1,5 +1,30 @@
 use super::{args::*, vanilla, *};
 
+#[test]
+fn tag_remove_local_completion_does_not_wait_for_server() {
+    let mut tree = vanilla::game_dispatcher().clone();
+    let input = "tag @s remove ";
+    let registries = reg();
+    let parse = tree.parse(input, &registries);
+    let (_, suggestions, ask) = tree.client_suggestions_asking(&parse, input.len(), &registries);
+    assert!(!ask);
+    assert!(suggestions.is_empty());
+    let (parent, _, _) = parse.context.suggestion_context(input.len());
+    assert!(
+        tree.smart_usage(parent, registries.permission)
+            .iter()
+            .any(|(_, usage)| usage == "<name>")
+    );
+
+    let name = tree.nodes[parent].children[0];
+    tree.nodes[name].suggests = Some(Suggests::AskServer);
+    let parse = tree.parse(input, &registries);
+    assert!(
+        tree.client_suggestions_asking(&parse, input.len(), &registries)
+            .2
+    );
+}
+
 fn reg() -> Registries {
     let mut r = Registries {
         permission: 4,
@@ -897,6 +922,27 @@ fn world_command_trees() {
         ("rotate @s facing 0 64 0", "rotate"),
         ("swing", "swing"),
         ("swing @e offhand whack 10", "swing"),
+        (
+            "serverpack push \"https://example.test/pack.zip\"",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.push",
+        ),
+        (
+            "serverpack push \"https://example.test/pack.zip\" 00112233-4455-6677-8899-aabbccddeeff abc123",
+            "serverpack.push",
+        ),
+        (
+            "serverpack pop 00112233-4455-6677-8899-aabbccddeeff",
+            "serverpack.pop",
+        ),
+        ("spawn_armor_trims *_lag_my_game", "spawn_armor_trims.all"),
+        (
+            "spawn_armor_trims minecraft:coast",
+            "spawn_armor_trims.pattern",
+        ),
         ("playsound minecraft:entity.cow.ambient", "playsound"),
         (
             "playsound minecraft:block.stone.break block @s ~ ~ ~ 1 1 0.5",
@@ -1190,9 +1236,14 @@ fn only_a_dedicated_server_has_the_dedicated_commands() {
                 assert!(integrated.find(name).is_some(), "{name}");
                 assert!(server.find(name).is_none(), "{name}");
             }
+            // Horizon's own `/tps` and `/mspt` are every dedicated server's, with or without Horizon's commands, never the integrated server's.
+            for name in ["tps", "mspt"] {
+                assert!(integrated.find(name).is_none(), "{name}");
+                assert!(server.find(name).is_some(), "{name}");
+            }
             assert_eq!(
                 server.nodes[0].children.len(),
-                integrated.nodes[0].children.len() + dedicated.len() - 2
+                integrated.nodes[0].children.len() + dedicated.len() - 2 + 2
             );
         }
     }
@@ -1628,25 +1679,234 @@ fn a_greedy_custom_argument_takes_the_rest_of_the_line() {
 }
 
 #[test]
-fn an_ask_server_node_replies_with_the_token_range_when_it_has_no_suggestion_of_its_own() {
-    // The free `id` node: vanilla's identifier parser with `minecraft:ask_server`. It computes
-    // nothing locally, so the range the server sends must still be the token being typed: the
-    // completions a mod adds in `tab_complete` are applied there, not at the start of the line.
+fn a_token_custom_argument_takes_one_space_free_token_and_the_arguments_after_it_still_parse() {
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:account",
+        CustomArgumentKind::Token,
+        |input| Ok(input.to_owned()),
+        |_, _| Vec::new(),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let eco = dispatcher.literal(0, "eco");
+    let give = dispatcher.literal(eco, "give");
+    let who = dispatcher.argument(give, "who", argument);
+    let amount = dispatcher.argument(
+        who,
+        "amount",
+        ArgType::Integer {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(amount, "test");
+
+    let registries = reg();
+    for (line, token) in [
+        ("eco give * 5", "*"),
+        ("eco give ** 5", "**"),
+        ("eco give mod:acct/1 5", "mod:acct/1"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed.executable().unwrap_or_else(|_| panic!("{line}"));
+        assert_eq!(
+            context.get("who"),
+            Some(&Arg::Custom {
+                kind: "example:account".into(),
+                value: token.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("amount"), Some(&Arg::Int(5)), "{line}");
+    }
+}
+
+#[test]
+fn a_quotable_custom_argument_reads_a_word_or_a_quoted_phrase_before_the_next_argument() {
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        |input| Ok(input.to_owned()),
+        |_, _| Vec::new(),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let open = dispatcher.literal(quests, "open");
+    let object = dispatcher.argument(open, "object", argument);
+    let count = dispatcher.argument(
+        object,
+        "count",
+        ArgType::Integer {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(count, "test");
+
+    let registries = reg();
+    for (line, expected) in [
+        ("quests open 0A1B2C 7", "0A1B2C"),
+        ("quests open a_b-c.d+1 7", "a_b-c.d+1"),
+        (r##"quests open "#chapter_one" 7"##, "#chapter_one"),
+        (r#"quests open "Some Title" 7"#, "Some Title"),
+        (r#"quests open 'say "hi"' 7"#, r#"say "hi""#),
+        (r#"quests open "it's" 7"#, "it's"),
+        (r#"quests open "a \"b\" \\ c" 7"#, r#"a "b" \ c"#),
+        (r#"quests open 'it\'s' 7"#, "it's"),
+        (r#"quests open "" 7"#, ""),
+        ("quests open '' 7", ""),
+        (r#"quests open "Глава один" 7"#, "Глава один"),
+    ] {
+        let parsed = dispatcher.parse(line, &registries);
+        let (context, _) = parsed
+            .executable()
+            .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+        assert_eq!(
+            context.get("object"),
+            Some(&Arg::Custom {
+                kind: "example:quest".into(),
+                value: expected.into(),
+            }),
+            "{line}"
+        );
+        assert_eq!(context.get("count"), Some(&Arg::Int(7)), "{line}");
+    }
+}
+
+#[test]
+fn a_quotable_custom_argument_refuses_a_bad_quote_with_brigadiers_cursor_errors() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        move |input| {
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(input.to_owned())
+        },
+        |_, _| Vec::new(),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let object = dispatcher.argument(quests, "object", argument);
+    let count = dispatcher.argument(
+        object,
+        "count",
+        ArgType::Integer {
+            min: 0,
+            max: i32::MAX,
+        },
+    );
+    dispatcher.executes(count, "test");
+
+    let registries = reg();
+    let unclosed = dispatcher
+        .parse(r#"quests "unclosed"#, &registries)
+        .executable()
+        .unwrap_err();
+    assert_eq!(
+        unclosed.message.translation_key(),
+        Some("parsing.quote.expected.end")
+    );
+    assert_eq!(unclosed.cursor, r#"quests "unclosed"#.len());
+
+    for bad in [r#"quests "\q" 1"#, r#"quests '\"' 1"#, r#"quests "\'" 1"#] {
+        let err = dispatcher.parse(bad, &registries).executable().unwrap_err();
+        assert_eq!(
+            err.message.translation_key(),
+            Some("parsing.quote.escape"),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "mod parser must not run when quote lexing fails"
+    );
+
+    assert!(
+        dispatcher
+            .parse(r#"quests "a"b 1"#, &registries)
+            .executable()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_quotable_custom_completion_replaces_the_partly_quoted_prefix() {
+    let argument = ArgType::Custom(CustomArgument::new(
+        "example:quest",
+        CustomArgumentKind::Quotable,
+        |input| Ok(input.to_owned()),
+        |_, prefix| {
+            let typed = prefix.trim_start_matches(['"', '\'']);
+            if "Getting Started".starts_with(typed) {
+                vec![CustomSuggestion {
+                    text: "\"Getting Started\"".into(),
+                    tooltip: None,
+                    replace_start: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        },
+    ));
+    let mut dispatcher = Dispatcher::new();
+    let quests = dispatcher.literal(0, "quests");
+    let open = dispatcher.literal(quests, "open");
+    let object = dispatcher.argument(open, "object", argument);
+    dispatcher.executes(object, "test");
+
+    let registries = reg();
+    let typed = r#"quests open "Getting St"#;
+    let parse = dispatcher.parse(typed, &registries);
+    let (range, suggestions) = dispatcher.suggestions(&parse, typed.len(), &registries);
+    assert_eq!(range, (12, typed.len()));
+    assert_eq!(suggestions.len(), 1);
+    let completed = suggestions[0].apply(typed);
+    assert_eq!(completed, r#"quests open "Getting Started""#);
+    let parsed = dispatcher.parse(&completed, &registries);
+    let (context, _) = parsed.executable().unwrap();
+    assert_eq!(
+        context.get("object"),
+        Some(&Arg::Custom {
+            kind: "example:quest".into(),
+            value: "Getting Started".into(),
+        })
+    );
+    // A missing token is not a command.
+    assert!(
+        dispatcher
+            .parse("eco give ", &registries)
+            .executable()
+            .is_err()
+    );
+}
+
+#[test]
+fn read_token_stops_at_a_space_and_is_empty_at_one() {
+    let mut reader = Reader::new("a*:/b rest");
+    assert_eq!(reader.read_token(), "a*:/b");
+    assert_eq!(reader.cursor, 5);
+    assert_eq!(reader.read_token(), "");
+    assert_eq!(reader.cursor, 5);
+}
+
+#[test]
+fn an_empty_ask_server_result_keeps_the_request_but_has_no_replacement_range() {
     let mut dispatcher = Dispatcher::new();
     let probe = dispatcher.literal(0, "probe");
     let value = dispatcher.argument(probe, "value", ArgType::Identifier);
     dispatcher.suggests(value, Suggests::AskServer);
     let registries = reg();
-    let typed = "probe ston";
+    let typed = "probe 😀";
     let parse = dispatcher.parse(typed, &registries);
     let (range, list, ask) = dispatcher.client_suggestions_asking(&parse, typed.len(), &registries);
     assert!(ask, "the client asks the server for this node");
     assert!(list.is_empty(), "the identifier itself suggests nothing");
-    assert_eq!(range, (6, typed.len()), "the token, never (0, 0)");
-    // The server answers the same way; its dispatcher has no provider to ask, only its mods.
+    assert_eq!(range, (0, 0));
     let (range, list) = dispatcher.suggestions(&parse, typed.len(), &registries);
     assert!(list.is_empty());
-    assert_eq!(range, (6, typed.len()));
+    assert_eq!(range, (0, 0));
 }
 
 #[test]
@@ -1875,4 +2135,74 @@ fn a_servers_own_profiler_keeps_its_node_and_is_not_horizons() {
         .collect();
     assert_eq!(offered, ["open"]);
     assert!(!vanilla::game_dispatcher().has_horizon_profiler());
+}
+
+/// `warp` (runs), `warp set <amount>` (runs) and `pay <target>` (runs), all open to everyone.
+fn paths_tree() -> Dispatcher {
+    let mut d = Dispatcher::new();
+    let warp = d.literal(0, "warp");
+    d.executes(warp, "warp");
+    let set = d.literal(warp, "set");
+    let amount = d.argument(set, "amount", ArgType::Word);
+    d.executes(amount, "warp_set");
+    let pay = d.literal(0, "pay");
+    let target = d.argument(pay, "target", ArgType::Word);
+    d.executes(target, "pay");
+    d
+}
+
+fn offered_at(tree: &Dispatcher, input: &str) -> Vec<String> {
+    let reg = reg();
+    let parse = tree.parse(input, &reg);
+    tree.client_suggestions(&parse, input.len(), &reg)
+        .1
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
+}
+
+fn child_named(tree: &Dispatcher, parent: usize, name: &str) -> usize {
+    *tree.nodes[parent]
+        .children
+        .iter()
+        .find(|&&child| tree.nodes[child].name() == name)
+        .unwrap()
+}
+
+fn words(path: &[&str]) -> Vec<String> {
+    path.iter().map(|word| (*word).to_owned()).collect()
+}
+
+#[test]
+fn a_refused_path_is_not_suggested_and_a_branch_left_empty_goes_with_it() {
+    let tree = paths_tree();
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+    // `pay <target>` is refused: the literal has nothing left below it, so it is not offered.
+    let pruned = tree.without_paths(&[words(&["pay", "target"])]);
+    assert_eq!(offered_at(&pruned, ""), ["warp"]);
+    // The shared tree is not changed.
+    assert_eq!(offered_at(&tree, ""), ["pay", "warp"]);
+}
+
+#[test]
+fn a_refused_end_of_a_prefix_keeps_the_arguments_below_it_and_a_shared_prefix_stays() {
+    let tree = paths_tree();
+    // `warp set <amount>` is refused: `set` has nothing below it, `warp` still runs.
+    let pruned = tree.without_paths(&[words(&["warp", "set", "amount"])]);
+    assert_eq!(offered_at(&pruned, "warp "), Vec::<String>::new());
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_some());
+    // `warp` itself is refused: it stops running but `set <amount>` is still reached through it.
+    let pruned = tree.without_paths(&[words(&["warp"])]);
+    let warp = child_named(&pruned, 0, "warp");
+    assert!(pruned.nodes[warp].command.is_none());
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
+}
+
+#[test]
+fn a_missing_path_changes_no_suggestion() {
+    let tree = paths_tree();
+    let pruned = tree.without_paths(&[words(&["nothing"]), words(&["warp", "nothing"])]);
+    assert_eq!(offered_at(&pruned, ""), ["pay", "warp"]);
+    assert_eq!(offered_at(&pruned, "warp "), ["set"]);
 }

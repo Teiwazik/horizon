@@ -189,6 +189,10 @@ capabilities = ['registries']
             game.health_resources.damage.id(shock).is_some(),
             "the world loaded the packaged type"
         );
+        assert!(
+            game.bypasses_invulnerability(shock),
+            "the reloaded catalog's bypass tag is the one the checks read"
+        );
 
         game.mobs.push(mob(game, 225015, "minecraft:pig"));
         let victim = game.entity(225015).unwrap();
@@ -546,7 +550,7 @@ fn arrow_hits_name_the_projectile_on_players_mobs_and_the_dragon() {
             game.mobs.push(mob(game, 42, "minecraft:skeleton"));
             game.mobs.push(mob(game, 43, "minecraft:pig"));
             let mut dragon = Dragon::new(Vec3::ZERO, 0.0, 0);
-            // Hover is a sitting phase and correctly shrugs off arrows.
+            // Flying, as a hovering one, the dragon takes the arrow: only perched phases shrug it off.
             dragon.set_native_phase(mod_api::DragonPhase::HoldingPattern);
             dragon.id = 44;
             game.dragon.replace(dragon);

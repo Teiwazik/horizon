@@ -145,9 +145,10 @@ pub(in crate::gfx) enum Switch {
     Off,
 }
 
-/// This process's switch: the one place the environment is read.
-pub(in crate::gfx) fn switch() -> Switch {
-    resolve(std::env::var_os("HORIZON_RAY_TRACING").as_deref())
+/// Effective switch combining `HORIZON_RAY_TRACING` (when set, it overrides the setting)
+/// and the player's `Graphics::ray_tracing` setting.
+pub(in crate::gfx) fn switch_with(mode: crate::graphics::RayTracingMode) -> Switch {
+    resolve_with(std::env::var_os("HORIZON_RAY_TRACING").as_deref(), mode)
 }
 
 /// The switch `HORIZON_RAY_TRACING` set to `var` makes: only `1` forces it on, and a value that
@@ -157,6 +158,17 @@ fn resolve(var: Option<&std::ffi::OsStr>) -> Switch {
         None => Switch::Pack,
         Some(v) if v == "1" => Switch::On,
         Some(_) => Switch::Off,
+    }
+}
+
+fn resolve_with(var: Option<&std::ffi::OsStr>, mode: crate::graphics::RayTracingMode) -> Switch {
+    if var.is_some() {
+        return resolve(var);
+    }
+    match mode {
+        crate::graphics::RayTracingMode::Auto => Switch::Pack,
+        crate::graphics::RayTracingMode::On => Switch::On,
+        crate::graphics::RayTracingMode::Off => Switch::Off,
     }
 }
 
@@ -170,14 +182,32 @@ pub(in crate::gfx) fn wanted(switch: Switch, traces: bool) -> bool {
     }
 }
 
-/// The features to request on `adapter`: ray queries, when wanted and offered. `traces`: the
-/// shader pack picked at startup declares `[ray_tracing]` (the device can't add them later).
-pub(in crate::gfx) fn features(adapter: &wgpu::Adapter, traces: bool) -> wgpu::Features {
-    let wanted = wanted(switch(), traces);
-    let features = pick(wanted, adapter.features());
+/// Whether `info` is a CPU software adapter (e.g. `lavapipe`, `llvmpipe`, WARP) whose offered
+/// ray queries should not be enabled automatically under `Auto`. `RayTracingMode::On` or
+/// `HORIZON_RAY_TRACING=1` (`Switch::On`) can still force them on.
+pub(in crate::gfx) fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    info.device_type == wgpu::DeviceType::Cpu
+}
+
+/// The features to request on `adapter`: ray queries, when `wanted` and offered on a non-CPU
+/// adapter (or when `forced` via `HORIZON_RAY_TRACING=1` / `RayTracingMode::On`).
+pub(in crate::gfx) fn features(
+    adapter: &wgpu::Adapter,
+    wanted: bool,
+    forced: bool,
+) -> wgpu::Features {
+    let info = adapter.get_info();
+    let offered = adapter.features();
+    let features = pick_for_adapter(wanted, forced, offered, &info);
     if wanted {
-        let info = adapter.get_info();
-        if features.is_empty() {
+        if features.is_empty() && offered.contains(RAY_QUERY) {
+            log::warn!(
+                "Horizon renderer: ray tracing asked for, but {} on {:?} is a CPU software adapter; \
+                 it stays off under Auto (set Ray Tracing to On or HORIZON_RAY_TRACING=1 to force)",
+                info.name,
+                info.backend
+            );
+        } else if features.is_empty() {
             log::warn!(
                 "Horizon renderer: ray tracing asked for, but {} on {:?} has no hardware ray \
                  queries; it stays off",
@@ -193,6 +223,15 @@ pub(in crate::gfx) fn features(adapter: &wgpu::Adapter, traces: bool) -> wgpu::F
         }
     }
     features
+}
+
+pub(super) fn pick_for_adapter(
+    wanted: bool,
+    forced: bool,
+    offered: wgpu::Features,
+    info: &wgpu::AdapterInfo,
+) -> wgpu::Features {
+    pick(wanted && (forced || !is_software_adapter(info)), offered)
 }
 
 pub(super) fn pick(requested: bool, offered: wgpu::Features) -> wgpu::Features {
@@ -214,14 +253,24 @@ pub(super) fn experimental(features: wgpu::Features) -> wgpu::ExperimentalFeatur
 }
 
 /// What ray tracing is on a renderer to a pack that declares `[ray_tracing]`: `offered`, its
-/// adapter has ray queries; `enabled`, its device was opened with them.
-fn status(switch: Switch, offered: bool, enabled: bool) -> crate::gfx::output::RayStatus {
+/// adapter has ray queries; `enabled`, its device was opened with them; `until_asked`, its
+/// adapter is on a compiler without them only because the start didn't ask for them
+/// (`dx12_compiler::fxc_until_asked`).
+fn status(
+    switch: Switch,
+    offered: bool,
+    enabled: bool,
+    until_asked: bool,
+    software_disabled: bool,
+) -> crate::gfx::output::RayStatus {
     use crate::gfx::output::RayStatus;
-    match (switch, offered, enabled) {
+    match (switch, offered, enabled, software_disabled) {
         (Switch::Off, ..) => RayStatus::Off,
-        (_, _, true) => RayStatus::Ready,
-        (_, false, _) => RayStatus::Unsupported,
-        (_, true, false) => RayStatus::Restart,
+        (_, _, true, _) => RayStatus::Ready,
+        (_, _, false, true) => RayStatus::SoftwareDisabled,
+        (_, false, _, _) if until_asked => RayStatus::Compiler,
+        (_, false, _, _) => RayStatus::Unsupported,
+        (_, true, false, _) => RayStatus::Restart,
     }
 }
 
@@ -230,9 +279,19 @@ impl crate::gfx::Renderer {
     /// ray tracing is to a pack that asks for it.
     pub(in crate::gfx) fn output_with_rays(&self) -> crate::gfx::output::EffectiveOutput {
         let output = (self.output).with_pack(self.shader_pack_kind().is_some());
-        let offered = self.adapter.features().contains(RAY_QUERY);
+        let sw = switch_with(self.ray_tracing_mode);
+        let raw_offered = self.adapter.features().contains(RAY_QUERY);
+        let software_disabled =
+            raw_offered && sw != Switch::On && is_software_adapter(&self.adapter.get_info());
+        let offered = raw_offered && !software_disabled;
         crate::gfx::output::EffectiveOutput {
-            rays: Some(status(switch(), offered, on(&self.device))),
+            rays: Some(status(
+                sw,
+                offered,
+                on(&self.device),
+                crate::gfx::dx12_compiler::fxc_until_asked(),
+                software_disabled,
+            )),
             ..output
         }
     }
@@ -246,7 +305,7 @@ mod tests {
     /// pack; any other value forces it off.
     #[test]
     fn the_pack_turns_ray_tracing_on_unless_the_variable_says_otherwise() {
-        use crate::gfx::output::RayStatus::{Off, Ready, Restart, Unsupported};
+        use crate::gfx::output::RayStatus::{Compiler, Off, Ready, Restart, Unsupported};
         let os = |v: &str| Some(std::ffi::OsString::from(v));
         let cases = [
             (None, Switch::Pack),
@@ -263,11 +322,39 @@ mod tests {
         assert!(wanted(Switch::Pack, true) && !wanted(Switch::Pack, false));
         assert!(wanted(Switch::On, false) && !wanted(Switch::Off, true));
         // (switch, offered, enabled) -> what the shader pack screen says
-        assert_eq!(status(Switch::Pack, true, true), Ready);
-        assert_eq!(status(Switch::Pack, true, false), Restart);
-        assert_eq!(status(Switch::Pack, false, false), Unsupported);
-        assert_eq!(status(Switch::On, false, false), Unsupported);
-        assert_eq!(status(Switch::Off, true, false), Off);
+        assert_eq!(status(Switch::Pack, true, true, false, false), Ready);
+        assert_eq!(status(Switch::Pack, true, false, false, false), Restart);
+        assert_eq!(
+            status(Switch::Pack, false, false, false, false),
+            Unsupported
+        );
+        assert_eq!(status(Switch::On, false, false, false, false), Unsupported);
+        assert_eq!(status(Switch::Off, true, false, false, false), Off);
+        // A start on DirectX 12's FXC that didn't ask: the next one, asked, compiles with DXC.
+        assert_eq!(status(Switch::On, false, false, true, false), Compiler);
+        assert_eq!(status(Switch::Off, false, false, true, false), Off);
+    }
+
+    #[test]
+    fn graphics_ray_tracing_setting_respects_env_override_and_modes() {
+        use crate::graphics::RayTracingMode;
+        let os = |v: &str| Some(std::ffi::OsString::from(v));
+        assert_eq!(resolve_with(None, RayTracingMode::Auto), Switch::Pack);
+        assert_eq!(resolve_with(None, RayTracingMode::On), Switch::On);
+        assert_eq!(resolve_with(None, RayTracingMode::Off), Switch::Off);
+        // Environment override always takes precedence over the persisted setting.
+        assert_eq!(
+            resolve_with(os("1").as_deref(), RayTracingMode::Off),
+            Switch::On
+        );
+        assert_eq!(
+            resolve_with(os("0").as_deref(), RayTracingMode::On),
+            Switch::Off
+        );
+        assert_eq!(
+            resolve_with(os("0").as_deref(), RayTracingMode::Auto),
+            Switch::Off
+        );
     }
 
     #[test]
@@ -313,5 +400,80 @@ mod tests {
         // A buffer that fits is still made: the refusal above is the device's, not a call
         // that never works.
         assert!(quad_indices(&device, 4).is_some());
+    }
+
+    #[test]
+    fn software_cpu_adapters_do_not_enable_pack_ray_queries_automatically() {
+        use crate::gfx::output::RayStatus::{Ready, SoftwareDisabled};
+        let info =
+            |name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend| wgpu::AdapterInfo {
+                name: name.to_owned(),
+                vendor: 0,
+                device: 0,
+                device_type,
+                device_pci_bus_id: String::new(),
+                driver: String::new(),
+                driver_info: String::new(),
+                backend,
+                subgroup_min_size: 32,
+                subgroup_max_size: 32,
+                transient_saves_memory: None,
+                limit_bucket: None,
+            };
+        let offered = RAY_QUERY;
+
+        for (name, backend) in [
+            ("llvmpipe (LLVM 18.1, 256 bits)", wgpu::Backend::Vulkan),
+            ("Microsoft Basic Render Driver", wgpu::Backend::Dx12),
+        ] {
+            let cpu = info(name, wgpu::DeviceType::Cpu, backend);
+            assert!(is_software_adapter(&cpu), "{name}");
+            assert!(
+                pick_for_adapter(true, false, offered, &cpu).is_empty(),
+                "{name}"
+            );
+            assert_eq!(
+                pick_for_adapter(true, true, offered, &cpu),
+                RAY_QUERY,
+                "{name}"
+            );
+        }
+
+        for (name, device_type, backend) in [
+            (
+                "NVIDIA GeForce RTX 4070",
+                wgpu::DeviceType::DiscreteGpu,
+                wgpu::Backend::Vulkan,
+            ),
+            (
+                "AMD Radeon RX 9060 XT",
+                wgpu::DeviceType::DiscreteGpu,
+                wgpu::Backend::Dx12,
+            ),
+            (
+                "Apple M3",
+                wgpu::DeviceType::IntegratedGpu,
+                wgpu::Backend::Metal,
+            ),
+        ] {
+            let gpu = info(name, device_type, backend);
+            assert!(!is_software_adapter(&gpu), "{name}");
+            assert_eq!(
+                pick_for_adapter(true, false, offered, &gpu),
+                RAY_QUERY,
+                "{name}"
+            );
+            assert!(
+                pick_for_adapter(false, false, offered, &gpu).is_empty(),
+                "{name}"
+            );
+        }
+
+        // UI status reports SoftwareDisabled under Auto instead of Unsupported, and Ready once forced On.
+        assert_eq!(
+            status(Switch::Pack, false, false, false, true),
+            SoftwareDisabled
+        );
+        assert_eq!(status(Switch::On, true, true, false, false), Ready);
     }
 }

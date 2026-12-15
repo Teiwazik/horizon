@@ -9,7 +9,7 @@ use horizon_client::lan::recipes;
 use horizon_client::{
     containers::{BlockEntity, ModMenuType},
     furnace::FurnaceCooking,
-    items::ItemStack,
+    items::{ItemStack, Items},
     lan::{
         guest::Guest,
         menu::{ModCraft, Slots, linked_slot_count, read_links, write_links},
@@ -46,8 +46,8 @@ pub(super) struct GuestCrafting {
 /// The most containers `native_recipe_sources` adds to one placement.
 const MAX_RECIPE_SOURCES: usize = 64;
 /// `GuestPlay::recipe_checks`: what one viewer check adds, and from what the
-/// next goes unanswered: ten at once, then one a second.
-const RECIPE_CHECK_COST: u32 = 20;
+/// next goes unanswered: 40 at once, then four a second.
+const RECIPE_CHECK_COST: u32 = 5;
 const RECIPE_CHECK_LIMIT: u32 = 200;
 /// The most containers `native_menu_links` links one menu's slots to.
 const MAX_MENU_LINKS: usize = 64;
@@ -82,6 +82,18 @@ pub(super) fn load_player(menu: &mut Menu, g: &Guest) {
     menu.creative = g.creative();
     menu.levels = g.xp_level;
     menu.carried = g.carried.clone();
+}
+
+/// The guest's 2x2 crafting grid (`craft_grid`) into their kept inventory menu: only the slots
+/// that differ. In vanilla the grid lives in the menu, so a click on an unchanged grid makes no
+/// result again; writing the same stacks back would, with no recipe hint, and replace what a
+/// recipe-book placement made (`InventoryMenu.finishPlacingRecipe`) with the first match.
+fn load_craft_grid(menu: &mut Menu, env: &Env, grid: [Option<ItemStack>; 4]) {
+    for (k, stack) in grid.into_iter().enumerate() {
+        if menu.slot(1 + k) != stack.as_ref() {
+            menu.set_slot(env, 1 + k, stack);
+        }
+    }
 }
 
 /// The vanilla menu engine's kind for a guest's menu over block entity `entity`, with the
@@ -124,6 +136,13 @@ pub(super) fn store_player(menu: &mut Menu, g: &mut Guest) {
     g.carried = menu.carried.take();
 }
 
+/// Try intact insertion into the guest's main inventory. The rest stay saved with the player.
+fn return_retained_inputs(guest: &mut Guest, items: &Items) {
+    guest.retained_inputs.retain(|stack| {
+        !crate::game::place_whole_in_empty(&mut guest.inventory, stack.max_stack_size(items), stack)
+    });
+}
+
 /// Inventory.placeItemBackInInventory for each stack: what doesn't fit is
 /// left for Player.drop (creative players keep it too).
 fn place_back(menu: &mut Menu, env: &Env, stacks: Vec<ItemStack>) {
@@ -162,6 +181,7 @@ impl Game<'_> {
             brewing: &self.stations().brewing,
             banners: &self.stations().banners,
             station_recipes: &self.stations().recipes,
+            stonecutting: self.recipe_ui.server_properties.stonecutting.as_ref(),
             enchantments: &self.stations().enchantments,
             names: &self.pack.names,
             trade: None,
@@ -170,6 +190,7 @@ impl Game<'_> {
             can_equip: None,
             known_recipes: Some(&self.level.recipe_book),
             slot_rules: Some(self),
+            item_names: Some(self),
         }
     }
 
@@ -214,6 +235,9 @@ impl Game<'_> {
             limited_crafting: host.hub.limited_crafting,
             can_equip: Some(&parts),
             known_recipes: Some(&host.hub.guests[gi].recipe_book),
+            // A remote guest's client lists the packet's stonecutter
+            // choices; the integrated server's owner, the window's own.
+            stonecutting: host.hub.stonecutter_table(host.hub.guests[gi].uuid),
             ..self.menu_env()
         };
         let limits = host.hub.guests[gi]
@@ -320,7 +344,13 @@ impl Game<'_> {
         let uuid = g.uuid;
         let mut result = self
             .recipes()
-            .find(&self.loop_context, &g.craft_grid, 2)
+            .find_for(
+                &self.loop_context,
+                horizon_client::crafting::Crafter::player(Some(uuid)),
+                &g.craft_grid,
+                2,
+                &|_| None,
+            )
             .map(|(_, stack)| stack);
         if mod_api::__private::listened(mod_api::HookId::PrepareItemCraft) {
             let name = g.name.clone();
@@ -379,6 +409,11 @@ impl Game<'_> {
         if p.container != 0 {
             return false;
         }
+        // handleContainerClick: window 0 is the current menu only while no other
+        // window is open; a click on it behind a chest or a trade changes nothing.
+        if self.guest_window_open(conn) {
+            return true;
+        }
         let Some(host) = self.lan.as_mut() else {
             return true;
         };
@@ -388,6 +423,18 @@ impl Game<'_> {
         if host.hub.guests[gi].spectator() {
             return true;
         }
+        if p.slot == 0
+            && host.hub.provenance_host().is_some_and(|standing| {
+                host.hub.guests[gi]
+                    .craft_grid
+                    .iter()
+                    .flatten()
+                    .any(|stack| standing.holds(stack))
+            })
+        {
+            host.hub.send_inventory(gi);
+            return true;
+        }
         let crafting = host.menus.entry(conn).or_default();
         let mut menu = crafting
             .crafting
@@ -395,14 +442,17 @@ impl Game<'_> {
             .take()
             .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
         let grid = host.hub.guests[gi].craft_grid.clone();
+        let mut observation = self.provenance_click_before(conn, p);
+        let mut transformed = false;
         let Some(changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
-            for (k, s) in grid.into_iter().enumerate() {
-                menu.set_slot(env, 1 + k, s);
-            }
+            load_craft_grid(menu, env, grid);
             let before: Vec<_> = (0..menu.slot_count())
                 .map(|s| menu.slot(s).cloned())
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            transformed = !menu.crafted_counts.is_empty()
+                || !menu.item_crafted.is_empty()
+                || !menu.crafted.is_empty();
             (0..menu.slot_count())
                 .filter(|&s| menu.slot(s) != before[s].as_ref())
                 .collect::<Vec<_>>()
@@ -429,6 +479,14 @@ impl Game<'_> {
         });
         *host.menus.entry(conn).or_default().crafting.inventory = Some(menu);
         host.hub.inventory_clicked(conn, p, &self.world, &changed);
+        if let Some(observation) = &mut observation {
+            observation.closed = !transformed;
+            if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
+                observation.provenance_consumed_crafting_grid();
+            }
+        }
+        self.provenance_click_after(observation, p);
         true
     }
 
@@ -521,11 +579,14 @@ impl Game<'_> {
         // A crafting grid's result is what the guest was shown, the mods' say
         // included, while the grid is as it was then.
         let shown = Self::lan_mod_craft_shown(self.lan.as_ref().unwrap(), gi, &items);
+        let mut observation = self.provenance_click_before(conn, p);
+        let mut transformed = false;
         let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
             if matches!(kind, Kind::Mod(_)) {
                 menu.load_container(env, &items);
-                if let Some((slot, result)) = shown {
+                if let Some((slot, result, recipe)) = shown {
                     menu.set_slot(env, slot, result);
+                    menu.restore_recipe_used(recipe);
                 }
             } else {
                 for (k, s) in items.iter().enumerate() {
@@ -543,6 +604,10 @@ impl Game<'_> {
                 .map(|s| menu.slot(s).cloned())
                 .collect();
             let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+            transformed = matches!(kind, Kind::Mod(_))
+                && (!menu.crafted_counts.is_empty()
+                    || !menu.item_crafted.is_empty()
+                    || !menu.crafted.is_empty());
             (0..menu.slot_count())
                 .filter(|&s| menu.slot(s) != before[s].as_ref())
                 .collect::<Vec<_>>()
@@ -620,7 +685,10 @@ impl Game<'_> {
                     taken,
                 );
             }
-            self.award_furnace_recipes(pos, at);
+            let recipes = self.award_furnace_recipes(pos, at);
+            if !recipes.is_empty() {
+                self.as_guest(conn, |g| g.award_furnace_used_recipes(pos, &recipes));
+            }
         }
         // Slot.setChanged on a changed container slot: BlockEntity.setChanged,
         // so the chunk is saved and comparators read the block again.
@@ -643,6 +711,17 @@ impl Game<'_> {
             *host.menus.entry(conn).or_default().crafting.machine = Some((p.container, menu));
             host.hub.inventory_clicked(conn, p, &self.world, &changed);
         }
+        if let Some(observation) = &mut observation {
+            observation.closed = !transformed;
+            if furnace && p.slot == 2 {
+                observation.mint = horizon_core::provenance::MintSource::Smelt;
+            }
+            if transformed {
+                observation.mint = horizon_core::provenance::MintSource::Craft;
+                observation.provenance_consumed_block_inputs();
+            }
+        }
+        self.provenance_click_after(observation, p);
         true
     }
 
@@ -677,8 +756,99 @@ impl Game<'_> {
             usize::try_from(slot),
         ) {
             c.set_slot_state(slot, enabled);
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         }
+    }
+
+    fn quarantine_recipe_inputs(&self, guest: &Guest, recipe: &str) -> bool {
+        let Some(standing) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.provenance_host())
+            .filter(|host| host.held_items())
+        else {
+            return false;
+        };
+        world_recipes!(self)
+            .placement(recipe)
+            .is_some_and(|placement| {
+                guest.inventory.iter().flatten().any(|stack| {
+                    standing.holds(stack)
+                        && placement
+                            .ingredients
+                            .iter()
+                            .any(|ingredient| ingredient.items.contains(stack.item.as_ref()))
+                })
+            })
+    }
+
+    /// Quarantine refuses a placement that would move a held stack out of the grid or the
+    /// furnace of window `container`, as it refuses a click on that stack.
+    fn quarantine_recipe_grid(&self, guest: &Guest, container: i32) -> bool {
+        let table = self.table_grid(guest.conn, container);
+        let block = (guest.menu.as_ref())
+            .filter(|menu| container != 0 && menu.window == container)
+            .and_then(|menu| match menu.slots {
+                Slots::Block(pos) => self.world.block_entities.get(&pos),
+                _ => None,
+            });
+        let grid = if container == 0 {
+            &guest.craft_grid[..]
+        } else {
+            &[]
+        };
+        (grid.iter().flatten())
+            .chain(table.iter().flatten().flatten())
+            .chain(
+                block
+                    .into_iter()
+                    .flat_map(|block| block.slots().iter().flatten()),
+            )
+            .any(|stack| self.quarantine_holds(stack))
+    }
+
+    /// The grid of the crafting table guest `conn` has open as window `container`.
+    fn table_grid(&self, conn: u32, container: i32) -> Option<[Option<ItemStack>; 9]> {
+        let table = self.lan.as_ref()?.menus.get(&conn)?.crafting.table.as_ref();
+        let (_, _, menu, _) = table.filter(|(window, ..)| *window == container)?;
+        Some(std::array::from_fn(|n| menu.slot(n + 1).cloned()))
+    }
+
+    /// `place`, which moves a recipe's ingredients into guest `conn`'s window `container`,
+    /// as the ledger sees a click there: a stack it splits between the inventory and the
+    /// grid or the furnace keeps its ID in one place only.
+    fn provenance_placement<R>(
+        &mut self,
+        conn: u32,
+        container: i32,
+        place: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let mut observation = self.provenance_window_before(conn, container);
+        if let Some(observation) = &mut observation
+            && let Some(mut grid) = self.table_grid(conn, container)
+        {
+            self.provenance_menu_input_before(observation, &mut grid);
+        }
+        let result = place(self);
+        if let Some(observation) = observation {
+            let mut grid = self.table_grid(conn, container).unwrap_or_default();
+            // The recipe book moves the stacks as shift-clicks would.
+            let cause = horizon_core::provenance::Cause::Click {
+                menu: container,
+                mode: 1,
+            };
+            self.provenance_menu_input_after_as(observation, cause, &mut grid);
+            let menus = self.lan.as_mut().and_then(|host| host.menus.get_mut(&conn));
+            if let Some((_, _, menu, _)) = menus
+                .and_then(|menus| menus.crafting.table.as_mut())
+                .filter(|(window, ..)| *window == container)
+            {
+                for (n, stack) in grid.into_iter().enumerate() {
+                    menu.load_slot(n + 1, stack);
+                }
+            }
+        }
+        result
     }
 
     /// ServerGamePacketListenerImpl.handlePlaceRecipe: the guest's recipe
@@ -690,6 +860,14 @@ impl Game<'_> {
         conn: u32,
         p: &horizon_protocol::packets::recipes::PlaceRecipe,
     ) {
+        self.provenance_placement(conn, p.container, |game| game.guest_place_recipe(conn, p));
+    }
+
+    fn guest_place_recipe(
+        &mut self,
+        conn: u32,
+        p: &horizon_protocol::packets::recipes::PlaceRecipe,
+    ) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
@@ -697,7 +875,10 @@ impl Game<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        if g.spectator() {
+        // handlePlaceRecipe acts on the current menu only: the 2x2 grid of window 0
+        // is not it while another window is open, and any other id that is not the
+        // open window's is ignored too, before the mods hear of the click.
+        if g.spectator() || !self.guest_window_is_current(conn, p.container) {
             return;
         }
         // The server menu uses the world's active data-pack tables, the same
@@ -712,6 +893,8 @@ impl Game<'_> {
         };
         // An unknown or impossible recipe is refused outright.
         if !g.recipe_book.knows(&id)
+            || self.quarantine_recipe_inputs(g, &id)
+            || self.quarantine_recipe_grid(g, p.container)
             || world_recipes!(self)
                 .placement(&id)
                 .is_none_or(|placement| placement.impossible())
@@ -861,7 +1044,29 @@ impl Game<'_> {
         else {
             return;
         };
-        let blocked = container == 0 && (g.menu.is_some() || g.creative());
+        if self.quarantine_recipe_inputs(g, &id) || self.quarantine_recipe_grid(g, container) {
+            return;
+        }
+        // A transfer moves items in a menu, so it asks `stillValid` first, as
+        // Horizon's handling of the vanilla menu packets does (`guest_validate_menu`):
+        // a table walked away from or broken closes on the spot, and the transfer
+        // finds no window to fill. Vanilla's handlers only ignore such a packet and
+        // leave the close to `ServerPlayer.tick`, which Horizon runs for `Guest::menu`
+        // only, not for a crafting table. What the client sees is vanilla's: the
+        // window's close (sent by the validation, before the reply) and nothing
+        // placed; the `NotIntoMenu` reply names a window the client has closed by
+        // then, and its viewer drops it. Vanilla compares the window id with the
+        // current menu before `stillValid`, so a request for the 2x2 grid made while
+        // another window was open is refused even when that window is the one
+        // validation closes.
+        let window_open = self.guest_window_open(conn);
+        self.guest_validate_menu(conn);
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let g = &host.hub.guests[gi];
+        // The 2x2 grid is the current menu only while no other window is open.
+        let blocked = container == 0 && (window_open || g.creative());
         // A mod menu's part moves the ingredients itself; without one the grid transfer runs.
         let answered = self.guest_menu_transfer(gi, container, &id, all, false);
         let result = if let Some(answer) = answered {
@@ -869,8 +1074,10 @@ impl Game<'_> {
         } else if blocked {
             Err(TransferError::Unavailable)
         } else {
-            self.lan_apply_recipe(gi, container, |menu, env| {
-                menu.transfer_recipe(env, &id, all)
+            self.provenance_placement(conn, container, |game| {
+                game.lan_apply_recipe(gi, container, |menu, env| {
+                    menu.transfer_recipe(env, &id, all)
+                })
             })
             .unwrap_or(Err(TransferError::Unavailable))
         };
@@ -891,10 +1098,15 @@ impl Game<'_> {
     /// and placement `guest_recipe_transfer` makes, the mods' recipe sources
     /// counted, on a copy of the guest's menu (`lan_check_recipe`). Nothing is
     /// written back: no slot, block entity or `container_changed`, and no
-    /// packet but the reply. Ten at once, then one a second
+    /// packet but the reply. 40 at once, then four a second
     /// (`GuestPlay::recipe_checks`); more go unanswered.
     pub(super) fn guest_recipe_check(&mut self, conn: u32, data: &[u8]) {
         use horizon_protocol::buf::{Reader, Writer};
+        // Unlike a transfer, a check doesn't ask `stillValid`: it is a dry run that
+        // writes nothing, a menu's close included. A stale table closes on the
+        // guest's next menu packet or transfer, and that transfer's answer is the
+        // one that moves items.
+        let window_open = self.guest_window_open(conn);
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -905,7 +1117,7 @@ impl Game<'_> {
         if g.brand != "horizon" || g.spectator() {
             return;
         }
-        let unavailable = g.menu.is_some() || g.creative();
+        let unavailable = g.creative() || window_open;
         let mut reader = Reader::new(data);
         let (Ok(container), Ok(tag), Ok(id)) =
             (reader.varint(), reader.varint(), reader.string(512))
@@ -983,8 +1195,9 @@ impl Game<'_> {
             menu.sources = sources.into_iter().map(|(_, items)| items).collect();
             load_player(&mut menu, &host.hub.guests[gi]);
             menu.load_container(&env, &items);
-            if let Some((slot, result)) = shown {
+            if let Some((slot, result, recipe)) = shown {
                 menu.set_slot(&env, slot, result);
+                menu.restore_recipe_used(recipe);
             }
             menu
         } else if container == 0 {
@@ -1037,9 +1250,7 @@ impl Game<'_> {
                 .unwrap_or_else(|| Box::new(Menu::new(Kind::Inventory)));
             let grid = host.hub.guests[gi].craft_grid.clone();
             let placed = self.guest_menu_op(gi, &mut menu, |menu, env| {
-                for (k, s) in grid.into_iter().enumerate() {
-                    menu.set_slot(env, 1 + k, s);
-                }
+                load_craft_grid(menu, env, grid);
                 apply(menu, env)
             })?;
             let host = self.lan.as_mut()?;
@@ -1134,6 +1345,17 @@ impl Game<'_> {
         else {
             return false;
         };
+        if p.slot == 0
+            && host.hub.provenance_host().is_some_and(|standing| {
+                (1..10)
+                    .filter_map(|slot| menu.slot(slot))
+                    .any(|stack| standing.holds(stack))
+            })
+        {
+            *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
+            self.lan_send_table_content(conn);
+            return true;
+        }
         // handleContainerClick: broadcastFullState only for a click on an old
         // state, else only what the client got wrong. The whole menu after every
         // click would undo the clicks it has predicted since.
@@ -1149,11 +1371,20 @@ impl Game<'_> {
                 .portable_station_valid(&host.hub.guests[gi], window)
                 .unwrap_or_else(|| self.lan_table_valid(&host.hub.guests[gi], pos))
         {
+            let mut observation = self.provenance_click_before(conn, p);
+            if let Some(observation) = &mut observation {
+                let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
+                self.provenance_menu_input_before(observation, &mut inputs);
+            }
+            let mut transformed = false;
             let Some(mut changed) = self.guest_menu_op(gi, &mut menu, |menu, env| {
                 let before: Vec<_> = (0..menu.slot_count())
                     .map(|s| menu.slot(s).cloned())
                     .collect();
                 let _ = menu.click(env, i32::from(p.slot), i32::from(p.button), input(p.input));
+                transformed = !menu.crafted_counts.is_empty()
+                    || !menu.item_crafted.is_empty()
+                    || !menu.crafted.is_empty();
                 (0..menu.slot_count())
                     .filter(|&s| menu.slot(s) != before[s].as_ref())
                     .collect::<Vec<_>>()
@@ -1190,6 +1421,18 @@ impl Game<'_> {
                         g.menu_sent[s - 1] = menu.slot(s).cloned();
                     }
                 });
+            }
+            if let Some(mut observation) = observation {
+                observation.closed = !transformed;
+                observation.consumed_inputs = transformed;
+                if transformed {
+                    observation.mint = horizon_core::provenance::MintSource::Craft;
+                }
+                let mut inputs: [_; 9] = std::array::from_fn(|n| menu.slot(n + 1).cloned());
+                self.provenance_menu_input_after(observation, p, &mut inputs);
+                for (n, stack) in inputs.into_iter().enumerate() {
+                    menu.load_slot(n + 1, stack);
+                }
             }
         }
         let Some(host) = self.lan.as_mut() else {
@@ -1266,8 +1509,9 @@ impl Game<'_> {
         menu.sources = sources.iter().map(|(_, items)| items.clone()).collect();
         let out = self.guest_menu_op(gi, &mut menu, |menu, env| {
             menu.load_container(env, &items);
-            if let Some((slot, result)) = shown {
+            if let Some((slot, result, recipe)) = shown {
                 menu.set_slot(env, slot, result);
+                menu.restore_recipe_used(recipe);
             }
             apply(menu, env)
         })?;
@@ -1400,18 +1644,19 @@ impl Game<'_> {
         }
     }
 
-    /// The result guest `gi`'s mod crafting menu shows, with its slot, while
-    /// the block entity's grid (`items`) is the one it was made from.
+    /// The result guest `gi`'s mod crafting menu shows, with its slot and
+    /// its `recipeUsed`, while the block entity's grid (`items`) is the one
+    /// it was made from.
     fn lan_mod_craft_shown(
         host: &super::lan::LanHost,
         gi: usize,
         items: &[Option<ItemStack>],
-    ) -> Option<(usize, Option<ItemStack>)> {
+    ) -> Option<(usize, Option<ItemStack>, Option<String>)> {
         let menu = host.hub.guests[gi].menu.as_ref()?;
         let c = menu.mod_type?.crafting?;
         let craft = menu.craft.as_ref()?;
         (items.get(c.grid_slots()) == Some(&craft.grid[..]))
-            .then(|| (c.result, craft.result.clone()))
+            .then(|| (c.result, craft.result.clone(), craft.recipe.clone()))
     }
 
     /// After the menu engine ran on guest `gi`'s mod crafting menu at `pos`:
@@ -1435,9 +1680,14 @@ impl Game<'_> {
         if changed {
             menu.set_slot(&self.menu_env(), c.result, result.clone());
         }
+        let recipe = menu.recipe_used().map(str::to_owned);
         self.lan.as_mut()?.hub.guests.update(gi, |guest| {
             if let Some(m) = guest.menu.as_mut() {
-                m.craft = Some(ModCraft { grid, result });
+                m.craft = Some(ModCraft {
+                    grid,
+                    result,
+                    recipe,
+                });
             }
         });
         changed.then_some(c.result)
@@ -1493,12 +1743,16 @@ impl Game<'_> {
             .iter()
             .filter_map(|(c, p)| p.crafting.table.as_ref().map(|t| (*c, t.0, t.3)))
             .filter(|&(c, window, pos)| {
-                host.hub.guests.iter().find(|g| g.conn == c).is_some_and(|g| {
-                    host.hub.here(g)
-                        && !self
-                            .portable_station_valid(g, window)
-                            .unwrap_or_else(|| self.lan_table_valid(g, pos))
-                })
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.conn == c)
+                    .is_some_and(|g| {
+                        host.hub.here(g)
+                            && !self
+                                .portable_station_valid(g, window)
+                                .unwrap_or_else(|| self.lan_table_valid(g, pos))
+                    })
             })
             .map(|(c, window, _)| (c, window))
             .collect();
@@ -1511,14 +1765,53 @@ impl Game<'_> {
                 conn,
                 &C::ContainerClose(play::ContainerClose { container: window }),
             );
-            if let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) {
-                self.guest_carried_back(gi);
-            }
         }
     }
 
+    /// `CraftingMenu.slotsChanged` of guest `conn`'s open crafting table with its grid unchanged
+    /// (a mod's `player_crafting_changed`): the grid set again makes the result again, the mods
+    /// have their say as after a click, and the whole menu is sent. False when no table is open.
+    pub(super) fn lan_table_slots_changed(&mut self, conn: u32) -> bool {
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
+            return false;
+        };
+        let Some((window, state, mut menu, pos)) = host
+            .menus
+            .get_mut(&conn)
+            .and_then(|play| play.crafting.table.take())
+        else {
+            return false;
+        };
+        let grid: Vec<Option<ItemStack>> = (1..10).map(|s| menu.slot(s).cloned()).collect();
+        // The table is out of `host.menus` until it is written back below: as on a click, a mod
+        // opening a station meanwhile is refused, so the write back can't drop the new one.
+        self.with_station_busy(conn, |game| {
+            let _ = game.guest_menu_op(gi, &mut menu, |menu, env| {
+                for (k, stack) in grid.into_iter().enumerate() {
+                    menu.set_slot(env, 1 + k, stack);
+                }
+            });
+            if let Some(guest) = game.lan.as_ref().map(|host| &host.hub.guests[gi]) {
+                let (uuid, name) = (guest.uuid, guest.name.clone());
+                let mut result = menu.slot(0).cloned();
+                game.native_prepare_item_craft(uuid, &name, Some(pos), &mut result);
+                let env = game.menu_env();
+                menu.set_slot(&env, 0, result);
+            }
+        });
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        *host.menus.entry(conn).or_default().crafting.table = Some((window, state, menu, pos));
+        self.lan_send_table_content(conn);
+        true
+    }
+
     /// The whole crafting table menu for the client (`sendAllDataToRemote`).
-    fn lan_send_table_content(&mut self, conn: u32) {
+    pub(super) fn lan_send_table_content(&mut self, conn: u32) {
         let Some(host) = self.lan.as_mut() else {
             return;
         };
@@ -1552,10 +1845,6 @@ impl Game<'_> {
         host.hub.guests.update(gi, |g| g.inventory_told());
     }
 
-    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
-    /// (`window`; None closes the table whichever it is, and 0 the inventory
-    /// menu) gives its grid back to the inventory, what doesn't fit is
-    /// dropped. False when no such window is open.
     /// The open crafting table's own slots (result and grid) before the
     /// player's inventory, if the guest has one open.
     pub(super) fn lan_crafting_table_own_slots(&self, conn: u32) -> Option<usize> {
@@ -1570,22 +1859,23 @@ impl Game<'_> {
         Some(menu.slot_count() - 36)
     }
 
+    /// `AbstractContainerMenu.removed` of a crafting menu: the closed window
+    /// (`window`; None closes the table whichever it is, and 0 the inventory
+    /// menu) gives the cursor stack, then its grid, back to the inventory;
+    /// what doesn't fit is dropped. False when no such window is open.
     pub(super) fn lan_crafting_closed(&mut self, conn: u32, window: Option<i32>) -> bool {
         let closed = self.lan_crafting_removed(conn, window, MenuRemoval::Live);
         if closed && window != Some(0) {
-            if let Some(gi) = self
-                .lan
-                .as_ref()
-                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
-            {
-                self.guest_carried_back(gi);
-            }
             self.player_menu_closing(conn);
         }
         closed
     }
 
-    /// Remove only input slots; disconnected players drop their inputs.
+    /// `InventoryMenu.removed` / `CraftingMenu.removed`: `super.removed` puts the
+    /// cursor stack back first, then `clearContainer` the grid, so the cursor
+    /// stack takes the earlier free slot. Disconnected players drop their ordinary
+    /// inputs (their cursor stack is dropped before this); quarantine-held inputs
+    /// stay in the player's custody.
     pub(super) fn lan_crafting_removed(
         &mut self,
         conn: u32,
@@ -1599,11 +1889,11 @@ impl Game<'_> {
             return false;
         };
         let crafting = &mut host.menus.entry(conn).or_default().crafting;
-        let grid: Vec<ItemStack> = if window == Some(0) {
+        let mut grid: Vec<Option<ItemStack>> = if window == Some(0) {
             *crafting.inventory = None;
             host.hub.guests.update(gi, |g| {
                 g.craft_result = None;
-                g.craft_grid.iter_mut().filter_map(Option::take).collect()
+                g.craft_grid.iter_mut().map(Option::take).collect()
             })
         } else {
             match crafting
@@ -1613,18 +1903,25 @@ impl Game<'_> {
                 Some((table, _, menu, _)) => {
                     let mut grid: Vec<Option<ItemStack>> =
                         (1..10).map(|s| menu.slot(s).cloned()).collect();
-                    // A mod's table with no block: the mods may keep its grid first, unless
-                    // the player left.
+                    self.retain_held_menu_inputs(gi, &mut grid);
+                    // A mod's table with no block may keep ordinary inputs, unless the player left.
                     if matches!(removal, MenuRemoval::Live) {
                         self.portable_station_closing(conn, table, "minecraft:crafting", &mut grid);
                     } else {
                         self.portable_station_closed(conn, table);
                     }
-                    grid.into_iter().flatten().collect()
+                    grid
                 }
                 None => return false,
             }
         };
+        if removal == MenuRemoval::Live {
+            self.guest_carried_back(gi);
+        }
+        if window == Some(0) {
+            self.retain_held_menu_inputs(gi, &mut grid);
+        }
+        let grid: Vec<_> = grid.into_iter().flatten().collect();
         if !grid.is_empty() {
             match removal {
                 MenuRemoval::Live => self.lan_place_back(gi, grid),
@@ -1634,9 +1931,54 @@ impl Game<'_> {
         true
     }
 
-    /// `Inventory.placeItemBackInInventory` of `stacks` for guest `gi`, what
-    /// doesn't fit dropped (`clearContainer`).
+    fn take_held_menu_inputs(&self, inputs: &mut [Option<ItemStack>]) -> Vec<ItemStack> {
+        inputs
+            .iter_mut()
+            .filter_map(|slot| slot.take_if(|stack| self.quarantine_holds(stack)))
+            .collect()
+    }
+
+    /// Save held inputs in the player's custody before any ordinary close returns or drops.
+    pub(super) fn retain_held_menu_inputs(&mut self, gi: usize, inputs: &mut [Option<ItemStack>]) {
+        let held = self.take_held_menu_inputs(inputs);
+        if held.is_empty() {
+            return;
+        }
+        if let Some(host) = self.lan.as_mut() {
+            host.hub
+                .guests
+                .update(gi, |guest| guest.retained_inputs.extend(held));
+        }
+    }
+
+    pub(super) fn guest_return_retained_inputs(&mut self, gi: usize) {
+        let Some(guest) = self.lan.as_ref().map(|host| &host.hub.guests[gi]) else {
+            return;
+        };
+        if guest.retained_inputs.is_empty() || guest.inventory.iter().all(Option::is_some) {
+            return;
+        }
+        let items = self.res.items();
+        let host = self.lan.as_mut().unwrap();
+        host.hub
+            .guests
+            .update(gi, |guest| return_retained_inputs(guest, items));
+    }
+
+    /// `AbstractContainerMenu.dropOrPlaceInInventory` of `stacks` for guest `gi`:
+    /// `Inventory.placeItemBackInInventory`, what doesn't fit dropped (`clearContainer`).
+    /// A dead guest's menus close as its body is removed (`Player.remove`), and a removed
+    /// player's stacks drop where it is: its inventory was dropped or kept at its death,
+    /// and nothing comes back into it through a menu.
     pub(super) fn lan_place_back(&mut self, gi: usize, stacks: Vec<ItemStack>) {
+        if self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.guests[gi].dead)
+        {
+            self.drop_guest_items(gi, stacks);
+            return;
+        }
         let mut menu = Menu::new(Kind::Inventory);
         self.guest_menu_op(gi, &mut menu, |menu, env| place_back(menu, env, stacks));
     }
@@ -1650,28 +1992,31 @@ impl Game<'_> {
             return;
         };
         let play = host.menus.get_mut(&g.conn);
-        let mut grid: Vec<ItemStack> = g.craft_grid.iter_mut().filter_map(Option::take).collect();
+        let mut grid: Vec<_> = g.craft_grid.iter_mut().map(Option::take).collect();
         g.craft_result = None;
         if let Some(play) = play {
             if let Some((_, _, menu, _)) = play.crafting.table.take() {
-                grid.extend((1..10).filter_map(|s| menu.slot(s).cloned()));
+                grid.extend((1..10).map(|s| menu.slot(s).cloned()));
             }
             // A workstation's inputs too.
             if let Some(station) = play.station.take() {
                 grid.extend(super::lan_stations::station_inputs(&station));
             }
         }
-        if grid.is_empty() {
-            return;
+        g.retained_inputs
+            .extend(self.take_held_menu_inputs(&mut grid));
+        let grid: Vec<_> = grid.into_iter().flatten().collect();
+        if !grid.is_empty() {
+            let mut menu = Menu::new(Kind::Inventory);
+            load_player(&mut menu, g);
+            place_back(&mut menu, &self.menu_env(), grid);
+            let dropped = std::mem::take(&mut menu.dropped);
+            store_player(&mut menu, g);
+            for stack in dropped {
+                self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
+            }
         }
-        let mut menu = Menu::new(Kind::Inventory);
-        load_player(&mut menu, g);
-        place_back(&mut menu, &self.menu_env(), grid);
-        let dropped = std::mem::take(&mut menu.dropped);
-        store_player(&mut menu, g);
-        for stack in dropped {
-            self.spawn_item(stack, g.position, [0.0, 0.1, 0.0], 40);
-        }
+        return_retained_inputs(g, self.items());
     }
 }
 
@@ -2193,7 +2538,7 @@ mod recipe_check_tests {
         });
     }
 
-    /// Ten checks at once are answered, the next is dropped, and one more
+    /// A burst up to the limit is answered, the next is dropped, and one more
     /// goes through once the throttle has drained.
     #[test]
     #[ignore = "daily"]
@@ -2206,17 +2551,19 @@ mod recipe_check_tests {
                 g.sender = PlayerSender::new(tx, Arc::default());
             });
             let conn = host.hub.guests[0].conn;
-            for tag in 0..11 {
+            let burst = (RECIPE_CHECK_LIMIT / RECIPE_CHECK_COST) as i32;
+            for tag in 0..=burst {
                 game.guest_recipe_check(conn, &request(0, tag, "minecraft:stick"));
             }
             let replies = sent(&rx);
-            assert_eq!(replies.len(), 10);
+            assert_eq!(replies.len(), burst as usize);
             for _ in 0..RECIPE_CHECK_COST {
                 let play = game.lan.as_mut().unwrap().play.entry(conn).or_default();
                 play.recipe_checks = play.recipe_checks.saturating_sub(1);
             }
-            game.guest_recipe_check(conn, &request(0, 11, "minecraft:stick"));
-            assert_eq!(reply(&sent(&rx)).1, 11);
+            let next_tag = burst + 1;
+            game.guest_recipe_check(conn, &request(0, next_tag, "minecraft:stick"));
+            assert_eq!(reply(&sent(&rx)).1, next_tag);
         });
     }
 }
@@ -2228,6 +2575,14 @@ mod lending_tests;
 #[cfg(test)]
 #[path = "lan_crafting/stonecutter_stat_tests.rs"]
 mod stonecutter_stat_tests;
+
+#[cfg(test)]
+#[path = "lan_crafting/recipe_hint_tests.rs"]
+mod recipe_hint_tests;
+
+#[cfg(test)]
+#[path = "lan_crafting/furnace_take_tests.rs"]
+mod furnace_take_tests;
 
 #[cfg(test)]
 mod empty_ingredient_placement_tests {
@@ -2496,5 +2851,264 @@ mod empty_ingredient_placement_tests {
                 });
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod placement_provenance_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_core::provenance::{Actor, Cause, Loaded, Query, Sink, StackId};
+    use horizon_protocol::packets::recipes::PlaceRecipe;
+    use std::sync::Arc;
+
+    const FURNACE: (i32, i32, i32) = (4, 64, 5);
+
+    /// Guest 12 beside a furnace and a crafting table, with every recipe, and a ledger in
+    /// quarantine mode that tracks every stack.
+    fn with_stations(test: impl FnOnce(&mut Game<'_>, &dyn Sink)) {
+        let dir = tempfile::tempdir().unwrap();
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\ntrack='all'\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("ledger did not open");
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            hub.update_guest(12, |guest| guest.place([3.0, 64.0, 5.0]))
+                .unwrap();
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::BlockPos::new(0, 0, 0).chunk())
+                .unwrap();
+            assert!(game.run_command("fill 0 63 0 9 63 9 stone"));
+            assert!(game.run_command("setblock 4 64 5 furnace"));
+            assert!(game.run_command("setblock 2 64 5 crafting_table"));
+            assert!(game.run_command("recipe give @a *"));
+            test(game, &*sink);
+            no_alert(&*sink);
+        });
+    }
+
+    fn no_alert(sink: &dyn Sink) {
+        let mut alerts = Vec::new();
+        sink.alerts(&mut alerts);
+        assert!(alerts.is_empty(), "{alerts:#?}");
+    }
+
+    /// Guest 12's stacks of `item`: the count and the ID of each.
+    fn carried(game: &Game<'_>, item: &str) -> Vec<(u32, u64)> {
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        let stacks = guest.inventory.iter().flatten();
+        stacks
+            .filter(|stack| &*stack.item == item)
+            .map(|stack| (stack.count, stack.stack_id.raw()))
+            .collect()
+    }
+
+    /// `count` of `item` as guest 12's only stack, with the ID the ledger gives it.
+    fn carry(game: &mut Game<'_>, item: &str, count: u32) -> u64 {
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        hub.update_guest(12, |guest| {
+            guest.inventory.fill(None);
+            guest.inventory[0] = Some(ItemStack::new(item, count));
+        })
+        .unwrap();
+        game.provenance_player_action(12, Cause::Command, |_| ());
+        let id = carried(game, item)[0].1;
+        assert_ne!(id, 0);
+        id
+    }
+
+    fn place(game: &mut Game<'_>, container: i32, recipe: &str) {
+        let recipe = game.stations().recipe_index.first_display(recipe);
+        game.lan_guest_packet(
+            12,
+            play::Serverbound::PlaceRecipe(PlaceRecipe {
+                container,
+                recipe: recipe.unwrap(),
+                use_max: false,
+            }),
+        );
+    }
+
+    fn open_furnace(game: &mut Game<'_>) -> i32 {
+        assert!(game.lan_open_container(12, FURNACE));
+        let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+        guest.menu.as_ref().unwrap().window
+    }
+
+    /// The furnace's input: its item, its count and its ID.
+    fn smelting(game: &Game<'_>) -> Option<(String, u32, u64)> {
+        let input = game.world.block_entities[&FURNACE].slots()[0].as_ref();
+        input.map(|stack| (stack.item.to_string(), stack.count, stack.stack_id.raw()))
+    }
+
+    fn open_table(game: &mut Game<'_>) -> i32 {
+        game.lan_open_crafting(12, [2, 64, 5]);
+        let table = game.lan.as_ref().unwrap().menus[&12]
+            .crafting
+            .table
+            .as_ref();
+        table.unwrap().0
+    }
+
+    /// The crafting table's grid: the item, the count and the ID of each stack.
+    fn table(game: &Game<'_>) -> Vec<(String, u32, u64)> {
+        let table = game.lan.as_ref().unwrap().menus[&12]
+            .crafting
+            .table
+            .as_ref();
+        let menu = &table.unwrap().2;
+        let grid = (1..10).filter_map(|slot| menu.slot(slot));
+        grid.map(|stack| (stack.item.to_string(), stack.count, stack.stack_id.raw()))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_recipe_placement_splits_a_stack_without_copying_its_identity() {
+        with_stations(|game, _| {
+            // One of five into the furnace: the inventory keeps the ID.
+            let furnace = open_furnace(game);
+            let iron = carry(game, "minecraft:raw_iron", 5);
+            place(game, furnace, "minecraft:iron_ingot_from_smelting_raw_iron");
+            assert_eq!(carried(game, "minecraft:raw_iron"), [(4, iron)]);
+            let (item, count, smelted) = smelting(game).unwrap();
+            assert_eq!((&*item, count), ("minecraft:raw_iron", 1));
+            assert_ne!(smelted, iron);
+
+            // Nine of twenty onto the crafting table: nine IDs, none of them the inventory's.
+            let window = open_table(game);
+            let coal = carry(game, "minecraft:coal", 20);
+            place(game, window, "minecraft:coal_block");
+            assert_eq!(carried(game, "minecraft:coal"), [(11, coal)]);
+            let grid = table(game);
+            assert_eq!(grid.len(), 9);
+            let mut ids: Vec<u64> = grid.iter().map(|(_, _, id)| *id).collect();
+            ids.push(coal);
+            ids.retain(|id| *id != 0);
+            ids.sort_unstable();
+            let all = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), all, "{grid:?}");
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_keeps_a_held_stack_where_a_recipe_placement_would_clear_it() {
+        fn hold(game: &mut Game<'_>, sink: &dyn Sink, id: u64) {
+            assert_ne!(id, 0);
+            let query = Query::Quarantine(StackId::from_raw(id));
+            let report = sink.query_as(0, &query, 1, Actor::Server);
+            assert!(report.lines[0].ends_with("held."), "{:?}", report.lines);
+            no_alert(sink);
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+        }
+        with_stations(|game, sink| {
+            // The inventory's own grid has a plank; a recipe for stone buttons would take it out.
+            let own = |game: &Game<'_>| -> Vec<u64> {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                let grid = guest.craft_grid.iter().flatten();
+                grid.map(|stack| stack.stack_id.raw()).collect()
+            };
+            let plank = carry(game, "minecraft:oak_planks", 1);
+            place(game, 0, "minecraft:oak_button");
+            assert_eq!(own(game), [plank]);
+            hold(game, sink, plank);
+            let stone = carry(game, "minecraft:stone", 1);
+            place(game, 0, "minecraft:stone_button");
+            assert_eq!(own(game), [plank]);
+            assert_eq!(carried(game, "minecraft:stone"), [(1, stone)]);
+
+            // The furnace smelts raw iron; a recipe for cobblestone would take it out.
+            let furnace = open_furnace(game);
+            carry(game, "minecraft:raw_iron", 1);
+            place(game, furnace, "minecraft:iron_ingot_from_smelting_raw_iron");
+            let smelted = smelting(game).unwrap();
+            assert_eq!(smelted.0, "minecraft:raw_iron");
+            hold(game, sink, smelted.2);
+            let cobblestone = carry(game, "minecraft:cobblestone", 3);
+            place(game, furnace, "minecraft:stone");
+            assert_eq!(carried(game, "minecraft:cobblestone"), [(3, cobblestone)]);
+            assert_eq!(smelting(game), Some(smelted));
+
+            // The crafting table has coal; a recipe for diamonds would take it out.
+            let window = open_table(game);
+            carry(game, "minecraft:coal", 9);
+            place(game, window, "minecraft:coal_block");
+            let grid = table(game);
+            assert_eq!(grid.len(), 9);
+            hold(game, sink, grid[4].2);
+            let diamonds = carry(game, "minecraft:diamond", 9);
+            place(game, window, "minecraft:diamond_block");
+            assert_eq!(carried(game, "minecraft:diamond"), [(9, diamonds)]);
+            assert_eq!(table(game), grid);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_station_result_follows_its_input_to_a_new_identity() {
+        with_stations(|game, _| {
+            assert!(game.run_command("setblock 3 64 6 anvil"));
+            assert!(game.run_command("experience add guest12 30 levels"));
+            game.lan_guest_packet(
+                12,
+                play::Serverbound::UseItemOn(play::UseItemOn {
+                    hand: 0,
+                    pos: [3, 64, 6],
+                    face: 1,
+                    cursor: [0.5, 1.0, 0.5],
+                    inside: false,
+                    world_border: false,
+                    sequence: 1,
+                }),
+            );
+            let station = |game: &Game<'_>, slot| {
+                let station = game.lan.as_ref().unwrap().menus[&12].station.as_ref();
+                let stack = station.unwrap().menu.slot(slot);
+                stack.map(|stack| (stack.count, stack.stack_id.raw()))
+            };
+            let container = game.lan.as_ref().unwrap().menus[&12].station.as_ref();
+            let container = container.unwrap().window;
+            let diamonds = carry(game, "minecraft:diamond", 8);
+            let name = "a name".to_string();
+            game.lan_guest_packet(12, play::Serverbound::RenameItem(play::RenameItem { name }));
+            let click = |game: &mut Game<'_>, slot, button| {
+                game.lan_guest_packet(
+                    12,
+                    play::Serverbound::ContainerClick(play::ContainerClick {
+                        container,
+                        state: 0,
+                        slot,
+                        button,
+                        input: 0,
+                        changed: Vec::new(),
+                        carried: None,
+                    }),
+                );
+            };
+            // One of the eight on the cursor goes into the anvil with an ID of its own, and
+            // the renamed one the anvil offers is that one.
+            click(game, 30, 0);
+            click(game, 0, 1);
+            let (_, one) = station(game, 0).unwrap();
+            assert_ne!(one, diamonds);
+            assert_eq!(station(game, 2), Some((1, one)));
+            click(game, 30, 0);
+            click(game, 2, 0);
+            assert_eq!(carried(game, "minecraft:diamond"), [(7, diamonds)]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            let taken = guest.carried.as_ref().unwrap();
+            assert_eq!((taken.count, taken.stack_id.raw()), (1, one));
+        });
     }
 }

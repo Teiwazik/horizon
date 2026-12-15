@@ -2,12 +2,10 @@
 //! game/interface/dedicated/mod.rs). It reads the vanilla files the supervisor writes, takes console commands on stdin and
 //! logs on stdout.
 
-use horizon_platform::mod_package::{
-    holder,
-    runtime_leases::{self, Claim},
-    selection::LaunchArguments,
-};
-use horizon_server_launch::config::Entities;
+use horizon_platform::mod_package::runtime_leases::Claim;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use horizon_platform::mod_package::{holder, runtime_leases, selection::LaunchArguments};
+use horizon_server_launch::config::{Entities, ParallelTick, Regions};
 use std::process::Command;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -154,8 +152,9 @@ pub fn spawn(
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: bool,
+    parallel_tick: ParallelTick,
     entities: &Entities,
+    regions: &Regions,
     transfers: Option<&str>,
 ) -> Result<(Child, Vec<Claim>), String> {
     let mut command = command(
@@ -165,6 +164,7 @@ pub fn spawn(
         low_memory,
         parallel_tick,
         entities,
+        regions,
         transfers,
     )
     .map_err(|e| format!("{}: {e}", program.display()))?;
@@ -180,6 +180,7 @@ pub fn spawn(
 /// and held. The supervisor re-reads the release before every start, so this covers the restart an
 /// update switches to; a game installed outside a launcher registry takes no leases, and nothing is
 /// written into its folder.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn lease(program: &Path, command: &Command, dir: &Path) -> Result<Vec<Claim>, String> {
     let program =
         std::path::absolute(program).map_err(|e| format!("{}: {e}", program.display()))?;
@@ -220,14 +221,21 @@ fn lease(program: &Path, command: &Command, dir: &Path) -> Result<Vec<Claim>, St
         .map_err(|e| format!("{}: {e}", install.display()))
 }
 
+/// Platforms without the desktop runtime holder take no leases and write no completion markers.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn lease(_program: &Path, _command: &Command, _dir: &Path) -> Result<Vec<Claim>, String> {
+    Ok(Vec::new())
+}
+
 /// The command `spawn` runs.
 fn command(
     program: &Path,
     resources: &Path,
     dir: &Path,
     low_memory: bool,
-    parallel_tick: bool,
+    parallel_tick: ParallelTick,
     entities: &Entities,
+    regions: &Regions,
     transfers: Option<&str>,
 ) -> std::io::Result<Command> {
     let mut command = horizon_server_launch::command_with_transfers(
@@ -235,9 +243,26 @@ fn command(
     )?;
     command.env("HORIZON_SUPERVISED", "1");
     // `[engine] parallel_tick`: the game's switch, for a host that cannot set its environment. Off leaves
-    // the variable alone, so one the operator set still works.
-    if parallel_tick {
-        command.env("HORIZON_PARALLEL_TICK", "1");
+    // the variable alone, so one the operator set still works; Auto hands the decision to the game's own
+    // machine, which then shares only the heavy ticks.
+    match parallel_tick {
+        ParallelTick::Off => {}
+        ParallelTick::On => {
+            command.env("HORIZON_PARALLEL_TICK", "1");
+        }
+        ParallelTick::Auto => {
+            command.env("HORIZON_PARALLEL_TICK", "auto");
+        }
+    }
+    // `[regions] enabled`: region ticking has a switch of its own (`HORIZON_REGIONS`), which `parallel_tick` alone
+    // never turns on. It runs on the parallel tick's helpers, so it turns that on too.
+    // A variable the operator already set wins, so `HORIZON_PARALLEL_TICK=0` or `HORIZON_REGIONS=0` still turn it off.
+    if regions.enabled {
+        for (name, value) in [("HORIZON_REGIONS", "1"), ("HORIZON_PARALLEL_TICK", "1")] {
+            if std::env::var_os(name).is_none() {
+                command.env(name, value);
+            }
+        }
     }
     // `[entities] dab`: the game's switch and its three numbers (mobs/dab.rs). Off leaves the variables alone.
     if entities.dab {
@@ -383,8 +408,9 @@ mod tests {
                 &dir,
                 &dir,
                 low_memory,
-                false,
+                ParallelTick::Off,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -397,8 +423,10 @@ mod tests {
         assert_eq!(thp(false), None);
     }
 
+    /// `[engine] parallel_tick` reaches the game as its variable: nothing for Off (so one the operator
+    /// set still applies), `1` for On and `auto` for Auto, which the game then decides itself.
     #[test]
-    fn parallel_tick_reaches_the_game_only_when_it_is_on() {
+    fn parallel_tick_reaches_the_game_only_when_it_is_set() {
         let switch = |parallel_tick| {
             let dir = std::env::temp_dir();
             let command = command(
@@ -408,6 +436,7 @@ mod tests {
                 false,
                 parallel_tick,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -416,8 +445,47 @@ mod tests {
                 .find(|(k, _)| *k == "HORIZON_PARALLEL_TICK")
                 .and_then(|(_, v)| v.map(|v| v.to_owned()))
         };
-        assert_eq!(switch(true).as_deref(), Some(std::ffi::OsStr::new("1")));
-        assert_eq!(switch(false), None);
+        assert_eq!(switch(ParallelTick::Off), None);
+        assert_eq!(
+            switch(ParallelTick::On).as_deref(),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            switch(ParallelTick::Auto).as_deref(),
+            Some(std::ffi::OsStr::new("auto"))
+        );
+    }
+
+    #[test]
+    fn regions_reach_the_game_only_when_they_are_on() {
+        let env = |regions: Regions, name: &str| {
+            let dir = std::env::temp_dir();
+            let command = command(
+                Path::new("horizon-client"),
+                &dir,
+                &dir,
+                false,
+                ParallelTick::Off,
+                &Entities::default(),
+                &regions,
+                None,
+            )
+            .unwrap();
+            command
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let on = Regions {
+            enabled: true,
+            ..Regions::default()
+        };
+        assert_eq!(
+            env(on.clone(), "HORIZON_PARALLEL_TICK").as_deref(),
+            Some("1")
+        );
+        assert_eq!(env(on, "HORIZON_REGIONS").as_deref(), Some("1"));
+        assert_eq!(env(Regions::default(), "HORIZON_REGIONS"), None);
     }
 
     #[test]
@@ -429,8 +497,9 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                false,
+                ParallelTick::Off,
                 &entities,
+                &Regions::default(),
                 None,
             )
             .unwrap();
@@ -483,8 +552,9 @@ mod tests {
                 &dir,
                 &dir,
                 false,
-                false,
+                ParallelTick::Off,
                 &Entities::default(),
+                &Regions::default(),
                 transfers,
             )
             .unwrap();
@@ -638,8 +708,9 @@ mod tests {
                 &root.join("res"),
                 &server,
                 false,
-                false,
+                ParallelTick::Off,
                 &Entities::default(),
+                &Regions::default(),
                 None,
             ) {
                 Err(e) if e.contains("Text file busy") && tries < 50 => {
@@ -701,6 +772,7 @@ mod tests {
     }
 
     /// The launcher's data folder with a registry, a release it copied and the server's folder.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn managed(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let data = root.join("data");
         std::fs::create_dir_all(data.join("run-leases")).unwrap();
@@ -713,6 +785,7 @@ mod tests {
         (install, server, data)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_managed_release_gets_its_marker_and_its_units() {
         let root =
@@ -755,6 +828,7 @@ mod tests {
     /// `[engine] engine.path` may name a launcher version whose marker Windows cleanup removed
     /// because it couldn't rename the folder. The game still takes its leases there, but the marker
     /// is what lists the version as installed: only the runtime's own release copies are completed.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_launcher_version_keeps_the_marker_the_cleanup_removed() {
         let root =

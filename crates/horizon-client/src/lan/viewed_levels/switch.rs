@@ -52,6 +52,8 @@ impl Hub {
             g.far_sent_chunks.clear();
             g.chunk_queue.clear();
             g.far_queue.clear();
+            g.far_retry = None;
+            g.far_retry_deferred = false;
             // The client drops both levels' entities: the server sends them again.
             g.tracker.clear();
             let answer = g.sender.viewed_levels;
@@ -82,7 +84,7 @@ impl Hub {
             let mut kept: Vec<_> = g.sent_chunks.iter().copied().collect();
             kept.sort_unstable();
             if watching {
-                let ((cx, cz), r) = (g.chunk(), g.view_distance);
+                let ((cx, cz), r) = (g.view_chunk(), g.view_distance);
                 for &key in kept.iter().filter(|&&(x, z)| tracked(cx, cz, r, x, z)) {
                     if g.watched.insert(key) {
                         self.chunk_watches.push(g, ChunkWatchKind::Watch, key);

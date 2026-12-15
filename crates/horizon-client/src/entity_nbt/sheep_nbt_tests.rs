@@ -260,7 +260,35 @@ fn a_mannequin_keeps_its_immovable_flag_and_description() {
     assert_eq!(back.extra.description, D::Custom(own));
 }
 
-/// The only lib test that registers mod effects (once per process).
+/// Shared mod-effect registration for `horizon-client-lib` unit tests so every
+/// lib test sees the same process-wide `MOD_EFFECTS` table regardless of test order.
+pub(crate) fn register_test_mod_effects() {
+    crate::brewing::register_mod_effects_full([
+        crate::brewing::ModEffectRegistration {
+            owner: None,
+            id: "testfx:glow".to_owned(),
+            color: 1,
+            category: crate::brewing::Category::Harmful,
+            sort_order: None,
+            attribute_modifiers: Vec::new(),
+        },
+        crate::brewing::ModEffectRegistration {
+            owner: Some("testfx".to_owned()),
+            id: "testfx:slow_bind".to_owned(),
+            color: 2,
+            category: crate::brewing::Category::Harmful,
+            sort_order: None,
+            attribute_modifiers: vec![crate::brewing::ModEffectModifier {
+                attribute: "minecraft:movement_speed".to_owned(),
+                id: "testfx:effect.slow_bind".to_owned(),
+                amount: -0.2,
+                operation: "add_multiplied_total".to_owned(),
+            }],
+        },
+    ]);
+}
+
+/// Registers mod effects (via the shared lib test table) and verifies NBT round-trip.
 #[test]
 fn a_mob_keeps_a_mod_effect() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -275,12 +303,7 @@ fn a_mob_keeps_a_mod_effect() {
         .into_iter()
         .map(|(k, v)| (k, Arc::new(v)))
         .collect();
-    crate::brewing::register_mod_effects([(
-        "testfx:glow".to_owned(),
-        1,
-        crate::brewing::Category::Harmful,
-        None,
-    )]);
+    register_test_mod_effects();
     let mut m = Mob::new(1, types["minecraft:pig"].clone(), Vec3::ZERO, 0.0);
     m.add_effect(crate::brewing::effect("testfx:glow").unwrap().id, 200, 2);
     let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None, |_| None);
@@ -464,7 +487,25 @@ fn a_baby_villager_keeps_its_age() {
     let tag = mob_to_nbt(&m, [1, 2, 3, 4], None, None, |_| None);
     assert_eq!(number(tag.get("Age")), Some(-21359));
     assert_eq!(number(tag.get("AgeLocked")), Some(0));
-    assert_eq!(number(tag.get("VillagerDataFinalized")), Some(1));
+    assert_eq!(number(tag.get("VillagerDataFinalized")), Some(0));
+
+    let with_data = Tag::compound([
+        ("id", string("minecraft:villager")),
+        ("Pos", doubles(&[0.5, 64.0, 0.5])),
+        ("VillagerData", Tag::Compound(Default::default())),
+    ]);
+    let m_data = mob_from_nbt(&with_data, &types, 2, None).unwrap();
+    let tag_data = mob_to_nbt(&m_data, [1, 2, 3, 5], None, None, |_| None);
+    assert_eq!(number(tag_data.get("VillagerDataFinalized")), Some(1));
+
+    let with_flag = Tag::compound([
+        ("id", string("minecraft:villager")),
+        ("Pos", doubles(&[0.5, 64.0, 0.5])),
+        ("VillagerDataFinalized", Tag::Byte(1)),
+    ]);
+    let m_flag = mob_from_nbt(&with_flag, &types, 3, None).unwrap();
+    let tag_flag = mob_to_nbt(&m_flag, [1, 2, 3, 6], None, None, |_| None);
+    assert_eq!(number(tag_flag.get("VillagerDataFinalized")), Some(1));
 }
 
 /// `Dolphin.addAdditionalSaveData`: a fed dolphin stays fed and a wet one

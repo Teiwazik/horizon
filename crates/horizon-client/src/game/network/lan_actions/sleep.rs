@@ -65,7 +65,7 @@ impl Game<'_> {
             return;
         };
         let g = &host.hub.guests[gi];
-        let player = g.uuid;
+        let (player, conn) = (g.uuid, g.conn);
         if let Some(head) = g.bed
             && mod_api::__private::listened(mod_api::HookId::PlayerBedLeave)
         {
@@ -73,11 +73,12 @@ impl Game<'_> {
             self.native_player_bed_leave(player, &name, head, wake_immediately, update_level);
         }
         // A listener may have woken the guest already, or changed the list:
-        // find the guest again; `wake` does nothing to one already awake.
+        // find the guest again by connection (a fake player's UUID may also
+        // name a record in another level); `wake` does nothing to one already awake.
         let Some(host) = self.lan.as_mut() else {
             return;
         };
-        let Some(gi) = host.hub.guests.iter().position(|g| g.uuid == player) else {
+        let Some(gi) = host.hub.guests.iter().position(|g| g.conn == conn) else {
             return;
         };
         host.hub.wake(gi, wake_immediately);
@@ -102,6 +103,13 @@ impl Game<'_> {
             (identity, g.bed, g.dead || g.health <= 0.0, g.uuid)
         });
         if let Some(head) = bed {
+            // A sleeper restored from its save (`playerdata::apply`) never
+            // passed through `lie_in_bed`, so register its bed here, before
+            // any wake below: `free_left_beds` then frees it (and breaks a
+            // straw bed) however the restored sleeper gets up. A sleeper
+            // who lay down in play is already registered, and `occupy_bed`
+            // leaves an already-occupied bed alone.
+            self.occupy_bed(head);
             let block = self.world.block(head[0], head[1], head[2]);
             let bed_exists = self.res.facts().get(block).name.ends_with("_bed");
             let modded = !mod_api::__private::mods().is_empty();
@@ -163,9 +171,10 @@ impl Game<'_> {
         }
     }
 
-    /// `SleepStatus.update`'s counts over the host's player and the guests:
-    /// the players not in spectator mode, how many are in bed, and how many
-    /// of those have slept 100 ticks.
+    /// `SleepStatus.update`'s counts over the level in place's players (the
+    /// host's player and the guests placed in it, `ServerLevel.players`): the
+    /// players not in spectator mode, how many are in bed, and how many of
+    /// those have slept 100 ticks. A player in another level counts there only.
     pub(in crate::game) fn sleep_counts(&self) -> (i64, i64, i64) {
         let (mut active, mut sleeping, mut deep) = (0i64, 0i64, 0i64);
         let mut count = |in_bed: bool, timer: u32| {
@@ -186,16 +195,23 @@ impl Game<'_> {
                 .hub
                 .guests
                 .iter()
-                .filter(|g| self.guest_counts_for_sleep(g))
+                .filter(|g| host.hub.here(g) && self.guest_counts_for_sleep(g))
             {
                 count(g.bed.is_some(), g.sleep_timer);
             }
         }
+        if let Some(host) = &self.lan {
+            let away = host.hub.away_sleep;
+            active += away.0;
+            sleeping += away.1;
+            deep += away.2;
+        }
         (active, sleeping, deep)
     }
 
-    /// Whether `SleepStatus.update` counts the guest: placed and playing, not
-    /// a spectator, and, when a native mod ignored them, only once in bed.
+    /// Whether `SleepStatus.update` counts the guest in their own level: placed
+    /// and playing, not a spectator, and, when a native mod ignored them, only
+    /// once in bed. `sleep_counts` asks it of the level in place's guests only.
     pub(in crate::game) fn guest_counts_for_sleep(
         &self,
         g: &horizon_client::lan::guest::Guest,
@@ -232,16 +248,29 @@ impl Game<'_> {
     }
 
     /// `ServerLevel.updateSleepingPlayerList` and `announceSleepStatus`: when
-    /// the players or the sleepers change, a published or dedicated world
-    /// shows everyone "n/m players sleeping", or "Sleeping through this
-    /// night" once enough are in bed, on the action bar.
+    /// the level's players or sleepers change, a dedicated world, or a single player world
+    /// once it is open to the LAN, shows that level's players "n/m players sleeping", or
+    /// "Sleeping through this night" once enough are in bed, on the action bar.
     pub(in crate::game) fn announce_sleep_status(&mut self) {
+        // `!this.players.isEmpty()`: a level without players keeps its counts.
+        let host_here = self.player.is_some() && !self.lan_acting_fake;
+        let guests_here = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.guests.simulation_iter().any(|g| host.hub.here(g)));
+        if !host_here && !guests_here {
+            return;
+        }
         let (active, sleeping, _) = self.sleep_counts();
         let (old_active, old_sleeping) = self.sleep_seen;
         self.sleep_seen = (active, sleeping);
         let changed = (old_sleeping > 0 || sleeping > 0)
             && (old_active != active || old_sleeping != sleeping);
-        let published = self.lan.is_some() || self.options.dedicated.is_some();
+        // `!server.isSingleplayer() || server.isPublished()`: single player's
+        // server thread always runs a hub for the window's memory connection,
+        // so it counts only once it is open to the LAN.
+        let published = self.options.dedicated.is_some()
+            || (self.lan.is_some() && (!self.serving() || self.published_port().is_some()));
         if !changed || !published {
             return;
         }
@@ -268,20 +297,37 @@ impl Game<'_> {
         };
         if let Some(host) = self.lan.as_ref() {
             host.hub
-                .overlay_message(horizon_client::lan::data::component_nbt(&text.component()));
+                .overlay_message_here(horizon_client::lan::data::component_nbt(&text.component()));
         }
         if self.options.dedicated.is_none() {
             self.titles.set_overlay(text, false);
         }
     }
 
-    /// `ServerLevel.wakeUpAllPlayers` for the guests.
+    /// `ServerLevel.wakeUpAllPlayers` for the guests of the level in place:
+    /// a sleeper in another level stays in bed.
     pub(in crate::game) fn wake_guests(&mut self) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
-        let count = host.hub.guests.len();
-        for i in 0..count {
+        // A bed-leave listener may change the list: wake whom the level held
+        // when the wake began, found again by connection (a fake player's UUID
+        // may also name a record in another level).
+        let here: Vec<u32> = host
+            .hub
+            .guests
+            .iter()
+            .filter(|g| host.hub.here(g))
+            .map(|g| g.conn)
+            .collect();
+        for conn in here {
+            let Some(i) = self
+                .lan
+                .as_ref()
+                .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+            else {
+                continue;
+            };
             self.wake_guest(i, false, false);
         }
     }
@@ -299,7 +345,74 @@ impl Game<'_> {
             }
             if self.options.dedicated.is_none() {
                 self.system_message(text);
+            } else {
+                // `PlayerList.broadcastSystemMessage`'s other half:
+                // `MinecraftServer.sendSystemMessage` logs the line.
+                crate::game::dedicated::log("INFO", &format!("System chat: {}", text.plain()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/sleep_level_tests.rs"]
+mod sleep_level_tests;
+#[cfg(test)]
+mod sleep_status_tests {
+    use crate::game::Game;
+
+    fn in_bed(game: &mut Game<'_>, conn: u32) {
+        game.lan
+            .as_mut()
+            .unwrap()
+            .hub
+            .update_guest(conn, |g| {
+                g.bed = Some([5, 64, 5]);
+                g.sleeping = true;
+            })
+            .unwrap();
+    }
+
+    /// `ServerLevel.announceSleepStatus` stays quiet on single player's server
+    /// thread until the world is opened to the LAN (#20804).
+    #[test]
+    #[ignore = "daily"]
+    fn single_player_announces_sleep_only_once_published() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let _closed = crate::game::integrated::tests::install_serving(game, false);
+            in_bed(game, 12);
+            game.titles.overlay = None;
+            game.announce_sleep_status();
+            assert_eq!(game.titles.overlay, None);
+
+            let _open = crate::game::integrated::tests::install_serving(game, true);
+            game.sleep_seen = (0, 0);
+            game.announce_sleep_status();
+            assert!(game.titles.overlay.is_some());
+        });
+    }
+
+    /// `PlayerList.broadcastSystemMessage` logs through
+    /// `MinecraftServer.sendSystemMessage` on a dedicated server: a
+    /// guest's advancement announcement reaches `latest.log` as a
+    /// `System chat:` line, not only the guests' chat.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guests_advancement_announcement_is_logged_on_a_dedicated_server() {
+        use horizon_client::text::Text;
+
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.adv.announced.push(Text::literal(
+                "guest12 has made the advancement [Stone Age]",
+            ));
+            let console =
+                crate::game::dedicated::capture_log(|| game.announce_guest_advancements());
+            assert_eq!(
+                console,
+                ["System chat: guest12 has made the advancement [Stone Age]"]
+            );
+            assert!(game.adv.announced.is_empty());
+        });
     }
 }

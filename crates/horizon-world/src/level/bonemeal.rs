@@ -127,16 +127,43 @@ fn next_int_between<R: RandomSource>(random: &mut R, min: i32, max: i32) -> i32 
 
 impl Behaviours {
     /// `/place feature`: `ConfiguredFeature.place` at `pos` with the level
-    /// random. `None` when the feature is unknown or cannot run.
+    /// random. Whether it placed, and the entities it added
+    /// (`level.addFreshEntity`: an End spike's crystals) as NBT for the caller
+    /// to spawn. `None` when the feature is unknown or cannot run.
     pub fn place_feature<L: LevelAccess + ?Sized>(
         &self,
         level: &mut L,
         ticks: &mut Ticks,
         name: &str,
         pos: BlockPos,
-    ) -> Option<bool> {
+    ) -> Option<(bool, Vec<horizon_core::nbt::Compound>)> {
         self.live_features()?.configured(name)?;
-        Some(self.sim(level, ticks).place_configured_feature(name, pos))
+        Some(
+            self.sim(level, ticks)
+                .place_configured_feature_with_entities(name, pos),
+        )
+    }
+    /// Direct `PlacedFeature.place` at `pos` with the level random (no top
+    /// feature). Returns the outcome (`Placed`, `UnknownFeature`, or
+    /// `BiomeFilter`) and any entities it added (`level.addFreshEntity`) as NBT.
+    pub fn place_placed_feature<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        name: &str,
+        pos: BlockPos,
+    ) -> (
+        crate::worldgen::live::PlacedFeatureOutcome,
+        Vec<horizon_core::nbt::Compound>,
+    ) {
+        if self.live_features().and_then(|f| f.placed(name)).is_none() {
+            return (
+                crate::worldgen::live::PlacedFeatureOutcome::UnknownFeature,
+                Vec::new(),
+            );
+        }
+        self.sim(level, ticks)
+            .place_placed_feature_outcome(name, pos)
     }
     /// `/place feature` with an inline feature value (`json`): decoded by the
     /// feature codec, then placed as `place_feature` places a named one.
@@ -147,7 +174,7 @@ impl Behaviours {
         ticks: &mut Ticks,
         json: &str,
         pos: BlockPos,
-    ) -> Option<bool> {
+    ) -> Option<(bool, Vec<horizon_core::nbt::Compound>)> {
         let feature = self.live_features()?.configured_inline(json)?;
         Some(self.sim(level, ticks).place_inline_feature(&feature, pos))
     }
@@ -189,6 +216,7 @@ impl Behaviours {
             sim: &mut sim,
             features: &features,
             entities: Vec::new(),
+            placed: Vec::new(),
         };
         let at = [pos.x, pos.y, pos.z];
         let placed = place_in_world(

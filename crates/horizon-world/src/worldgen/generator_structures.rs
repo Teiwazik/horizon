@@ -10,7 +10,7 @@ use super::{
         start::{
             Piece, Rings, StartContext, StructureDef, StructureKind, StructureRegistry,
             StructureStart, beardifier, create_starts, create_starts_with_saved, may_start,
-            try_generate,
+            trim_starts, try_generate,
         },
         stronghold::RingSearch,
     },
@@ -56,6 +56,9 @@ pub(super) struct StructureState {
     zone_reach: i32,
     /// The biome registry by name, for a `structure_terrain` provider's terrain.
     biome_names: super::structure_terrain::BiomeNames,
+    /// The level's chunk shaper, whose `keeps_piece` trims every new start
+    /// (`chunk_shaper::chunk_shaper_for`).
+    piece_filter: OnceLock<Arc<dyn horizon_core::chunk_shape::ChunkShaper>>,
 }
 
 /// generateRingPositions' biome searches, shared out. Vanilla runs each as
@@ -142,6 +145,12 @@ impl RingWork {
 /// outposts' and trial chambers' jigsaws on the server thread, where natural
 /// spawning asks about them. Most entries are chunks with no start.
 const START_CACHE_LIMIT: usize = 262_144;
+/// Chunks holding a start kept per generation. About one chunk in ninety has
+/// one, and a start (a village's pieces and their jigsaws) takes some 70 KB:
+/// bounded by [`START_CACHE_LIMIT`] alone, a server whose players had spread
+/// over the map kept some 6,000 of them, 400 MB, a day after it started. A
+/// player's surroundings hold some 20.
+const START_HELD_LIMIT: usize = 2_048;
 const START_SHARDS: usize = 64;
 
 /// The built starts by chunk, in shards: a lookup locks one shard for
@@ -162,13 +171,30 @@ struct StartCache {
 struct StartShard {
     new: HashMap<(i32, i32), Starts>,
     old: HashMap<(i32, i32), Starts>,
+    /// The chunks in `new` that hold a start.
+    new_held: usize,
 }
 impl StartShard {
-    /// Room for one more in the new generation.
-    fn make_room(&mut self) {
-        if self.new.len() >= START_CACHE_LIMIT / START_SHARDS {
-            self.old = std::mem::take(&mut self.new);
+    /// Takes `key`'s starts out of either generation.
+    fn take(&mut self, key: (i32, i32)) -> Option<Starts> {
+        if let Some(found) = self.new.remove(&key) {
+            self.new_held -= usize::from(!found.is_empty());
+            return Some(found);
         }
+        self.old.remove(&key)
+    }
+    /// Puts `key`, in neither generation, in the new one, which becomes the old
+    /// one first when it is full ([`START_CACHE_LIMIT`], [`START_HELD_LIMIT`]).
+    fn put(&mut self, key: (i32, i32), starts: Starts) {
+        let held = !starts.is_empty();
+        if self.new.len() >= START_CACHE_LIMIT / START_SHARDS
+            || held && self.new_held >= START_HELD_LIMIT / START_SHARDS
+        {
+            self.old = std::mem::take(&mut self.new);
+            self.new_held = 0;
+        }
+        self.new_held += usize::from(held);
+        self.new.insert(key, starts);
     }
 }
 impl StartCache {
@@ -196,21 +222,16 @@ impl StartCache {
             return Some(found.clone());
         }
         let found = write.old.remove(&key)?;
-        write.make_room();
-        write.new.insert(key, found.clone());
+        write.put(key, found.clone());
         Some(found)
     }
     /// Keeps `starts` unless another thread built the same chunk's first:
     /// everyone keeps the first, so placement state on its pieces is shared.
     fn insert_first(&self, key: (i32, i32), starts: Starts) -> Starts {
         let mut shard = self.shard(key).write().unwrap();
-        let first = shard.new.remove(&key).or_else(|| shard.old.remove(&key));
-        shard.make_room();
-        shard
-            .new
-            .entry(key)
-            .or_insert(first.unwrap_or(starts))
-            .clone()
+        let kept = shard.take(key).unwrap_or(starts);
+        shard.put(key, kept.clone());
+        kept
     }
     /// Chunks cached, and how many of them hold a start.
     fn census(&self) -> (usize, usize) {
@@ -229,11 +250,8 @@ impl StartCache {
     }
     fn replace(&self, key: (i32, i32), starts: Starts) {
         let mut shard = self.shard(key).write().unwrap();
-        shard.old.remove(&key);
-        if !shard.new.contains_key(&key) {
-            shard.make_room();
-        }
-        shard.new.insert(key, starts);
+        shard.take(key);
+        shard.put(key, starts);
     }
     fn clear(&self) {
         for shard in &self.shards {
@@ -357,6 +375,7 @@ impl StructureState {
             ring_work: OnceLock::new(),
             ring_seed: None,
             fixed_biome: false,
+            piece_filter: OnceLock::new(),
         }))
     }
     /// `FlatLevelGeneratorSettings.structureOverrides`: only the structure sets named
@@ -560,7 +579,7 @@ impl StructureState {
                 if let Some(bounds) = start.bounds {
                     let made = generated.get_or_insert_with(|| {
                         let rings = self.rings_for(context, chunk);
-                        create_starts(
+                        self.trimmed(create_starts(
                             &self.registry,
                             &self.resources,
                             &self.bindings,
@@ -568,7 +587,7 @@ impl StructureState {
                             &self.possible_sets,
                             rings,
                             chunk,
-                        )
+                        ))
                         .into_iter()
                         .map(Arc::new)
                         .collect()
@@ -654,6 +673,19 @@ impl StructureState {
     }
     pub(super) fn set_saved_starts(&self, source: Arc<super::generator::SavedStructureStarts>) {
         let _ = self.saved.set(source);
+    }
+    /// Trims every start built from now on to the pieces `shaper` keeps.
+    pub(super) fn set_piece_filter(&self, shaper: Arc<dyn horizon_core::chunk_shape::ChunkShaper>) {
+        let _ = self.piece_filter.set(shaper);
+    }
+    /// `starts` trimmed by the level's chunk shaper, when it has one.
+    fn trimmed(&self, starts: Vec<StructureStart>) -> Vec<StructureStart> {
+        match self.piece_filter.get() {
+            Some(shaper) => trim_starts(&self.registry, starts, &|b| {
+                shaper.keeps_piece(b.min, b.max)
+            }),
+            None => starts,
+        }
     }
     /// `starts_at`, or `None` when another worker is building them and
     /// `wait` is false.
@@ -760,22 +792,22 @@ impl StructureState {
                     &self.bindings,
                 )
             })
-            .collect();
-        let starts: Starts = Arc::new(
-            create_starts_with_saved(
-                &self.registry,
-                &self.resources,
-                &self.bindings,
-                context,
-                possible,
-                rings,
-                chunk,
-                saved,
-            )
-            .into_iter()
-            .map(Arc::new)
-            .collect(),
+            .collect::<Vec<_>>();
+        // Saved starts stay whole: their blocks are in the saved chunks already, and neighbours
+        // still need every piece of them. Only new starts are trimmed to the shaper, each as it
+        // is made, so the saved ones are told apart by origin rather than by place in the list.
+        let starts = create_starts_with_saved(
+            &self.registry,
+            &self.resources,
+            &self.bindings,
+            context,
+            possible,
+            rings,
+            chunk,
+            saved,
+            |start| self.trimmed(vec![start]).pop(),
         );
+        let starts: Starts = Arc::new(starts.into_iter().map(Arc::new).collect());
         Some(self.starts.insert_first((chunk.x, chunk.z), starts))
     }
     /// `Structure.generate` for `/place structure`: the start `structure`
@@ -1409,6 +1441,7 @@ mod tests {
             ring_work: OnceLock::new(),
             ring_seed: None,
             fixed_biome: false,
+            piece_filter: OnceLock::new(),
             zone_reach: 0,
             biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
         };
@@ -1642,6 +1675,7 @@ mod tests {
             ring_work: OnceLock::new(),
             ring_seed: None,
             fixed_biome: false,
+            piece_filter: OnceLock::new(),
             zone_reach: 0,
             biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
         };
@@ -2158,6 +2192,40 @@ mod tests {
         assert!(cache.get(cold_key).is_none());
     }
 
+    /// A shard keeps at most two generations' worth of chunks holding a start, however few
+    /// chunks without one it holds.
+    #[test]
+    fn start_cache_bounds_the_chunks_holding_a_start() {
+        let cache = StartCache::new();
+        let held = |x: i32| -> Starts {
+            Arc::new(vec![Arc::new(StructureStart {
+                structure: 0,
+                name: "minecraft:village_plains".into(),
+                chunk: ChunkPos::new(x, 0),
+                references: 0,
+                pieces: Vec::new(),
+                bounding_box: horizon_core::bounding_box::BoundingBox::new([0; 3], [0; 3]),
+                has_piece_beardifier: false,
+            })])
+        };
+        let shard = shard_of((0, 0), START_SHARDS);
+        let keys: Vec<_> = (1..)
+            .map(|x| (x, 0))
+            .filter(|&k| shard_of(k, START_SHARDS) == shard)
+            .take(3 * START_HELD_LIMIT / START_SHARDS)
+            .collect();
+        for &key in &keys {
+            cache.insert_first(key, held(key.0));
+        }
+        let (chunks, lists) = cache.census();
+        assert_eq!(
+            (chunks, lists),
+            (lists, 2 * START_HELD_LIMIT / START_SHARDS)
+        );
+        assert!(cache.get(keys[0]).is_none());
+        assert!(cache.get(*keys.last().unwrap()).is_some());
+    }
+
     #[test]
     fn start_cache_counts_both_generations_and_replaces_old_starts() {
         let cache = StartCache::new();
@@ -2407,6 +2475,7 @@ mod tests {
                 ring_work: OnceLock::new(),
                 ring_seed: None,
                 fixed_biome: false,
+                piece_filter: OnceLock::new(),
                 zone_reach: 0,
                 biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
             }

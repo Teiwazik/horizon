@@ -76,10 +76,12 @@ mod tests {
             attachment_lifetime: Default::default(),
             rotation: [0.0; 2],
             join: Default::default(),
+            section_order: 0,
             health: 5,
             fire_ticks: 0,
             id: 8,
             stack: horizon_client::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:stone".into(),
                 count: 1,
                 damage: 0,
@@ -102,7 +104,9 @@ mod tests {
             no_gravity: false,
             vertical_collision: false,
             horizontal_collision: false,
-            random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+            random: horizon_core::random::EntityRandom::own(
+                horizon_core::random::LegacyRandom::new(0),
+            ),
         };
         let step = item.tick_move(
             &game.world,

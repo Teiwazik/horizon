@@ -21,6 +21,9 @@ pub trait ConfigFiles {
     /// Replaces the file's bytes, at most the root's file-size cap, making its
     /// folders when missing. The new bytes replace the old ones at once: a
     /// reader never sees half a write.
+    /// A write must also fit the calling mod's aggregate byte and entry
+    /// limits for the selected scope, including any folders it would create.
+    /// If either limit is exceeded, the old file and folders are unchanged.
     fn write(&self, file: &ConfigPath, bytes: &[u8]) -> Result<(), ConfigFileError>;
     /// An ordered page of entries strictly after `after` (a name, not a path).
     /// Pass `None` for the first page, then the last returned name. An empty
@@ -34,6 +37,8 @@ pub trait ConfigFiles {
     ) -> Result<Vec<ConfigEntry>, ConfigFileError>;
     /// What is at `path`; None where nothing is.
     fn stat(&self, path: &ConfigPath) -> Result<Option<ConfigStat>, ConfigFileError>;
+    /// Deletes the file at `file` inside the calling mod's owned root.
+    fn delete(&self, file: &ConfigPath) -> Result<(), ConfigFileError>;
 }
 
 /// A relative, `/`-separated path, checked once. Each component must satisfy
@@ -171,7 +176,8 @@ pub enum ConfigFileError {
     NoWorld,
     /// Page size is zero or exceeds `CONFIG_LIST_MAX`, or the cursor is not a name.
     InvalidPage,
-    /// More bytes than the selected root's per-file size cap.
+    /// The per-file size cap or the selected scope's aggregate byte or entry
+    /// limit would be exceeded.
     TooLarge,
     /// Nothing is at that path.
     NotFound,
@@ -260,6 +266,78 @@ mod tests {
         assert!(!owned("fdx/a.json"));
         assert!(!owned("fd.json/a"));
         assert!(!owned("other/fd.json"));
+    }
+
+    #[test]
+    fn a_mod_registers_only_its_own_configs_and_leaves_earlier_ones_alone() {
+        use crate::testing::FakeHost;
+        use crate::{Config, ConfigKind, Hooks, HostSide, ModEntry, RegisterConfigsEvent};
+        struct Victim;
+        #[mod_api::__subscriptions]
+        impl Hooks for Victim {
+            fn register_configs(&self, _: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+                event
+                    .configs
+                    .push(Config::new("victim", ConfigKind::Common, "a = 1\n"));
+            }
+        }
+        struct Evil;
+        #[mod_api::__subscriptions]
+        impl Hooks for Evil {
+            fn register_configs(&self, _: HostSide<'_>, event: &mut RegisterConfigsEvent<'_>) {
+                event.configs[0].default = "tampered".into();
+                event.configs.push(
+                    Config::new("victim", ConfigKind::Common, "planted").file("victim/token.json"),
+                );
+                event
+                    .configs
+                    .push(Config::new("evil", ConfigKind::Common, "own"));
+            }
+        }
+        let mut configs = Vec::new();
+        crate::testing::with_dispatch(
+            vec![
+                ModEntry::new("victim", Box::new(Victim)),
+                ModEntry::new("evil", Box::new(Evil)),
+            ]
+            .into(),
+            || {
+                crate::dispatch_register_configs(
+                    HostSide::Client(&mut FakeHost::new()),
+                    &mut configs,
+                )
+            },
+        );
+        assert_eq!(
+            configs,
+            [
+                Config::new("victim", ConfigKind::Common, "a = 1\n"),
+                Config::new("evil", ConfigKind::Common, "own"),
+            ]
+        );
+    }
+}
+
+/// `register_configs`' check of each mod's answer: the configs earlier mods
+/// pushed stay as they were, and of the rest only those naming the answering
+/// mod are kept. The game reads and writes a config's file as its `mod_id`'s,
+/// so a config claiming another mod's id would reach that mod's files.
+pub(crate) fn own_configs(
+    owner: &str,
+    previous: &[crate::Config],
+    configs: &mut Vec<crate::Config>,
+) {
+    let proposed = std::mem::replace(configs, previous.to_vec());
+    for config in proposed {
+        if config.mod_id == owner {
+            configs.push(config);
+        } else if !previous.contains(&config) {
+            log::warn!(
+                "Horizon: mod {owner} registered config {:?} as mod {}'s; skipped",
+                config.file,
+                config.mod_id
+            );
+        }
     }
 }
 

@@ -34,6 +34,36 @@ impl Game<'_> {
     pub(super) fn remote_motion_body(&mut self, id: i32, velocity: [f64; 3]) {
         self.remote_dragon_motion(id, velocity);
         let v = Vec3::new(velocity[0], velocity[1], velocity[2]);
+        // An item, falling block, primed TNT or experience orb goes straight
+        // to its own indexed list (#13007); a miss falls through to the
+        // searches below, as before.
+        match self.tracked_entity_kind(id) {
+            TrackedKind::Item => {
+                if let Some(i) = self.dropped_index.find(&self.dropped, |d| d.id, id as u32) {
+                    self.dropped.update(i, |d| d.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::FallingBlock => {
+                if let Some(i) = self.falling_index.find(&self.falling, |f| f.id, id as u32) {
+                    self.falling.update(i, |f| f.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Tnt => {
+                if let Some(i) = self.tnt_index.find(&self.tnts, |t| t.id, id as u32) {
+                    self.tnts.update(i, |t| t.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::ExperienceOrb => {
+                if let Some(i) = self.orb_index.find(&self.orbs, |o| o.id, id as u32) {
+                    self.orbs.update(i, |o| o.velocity = v);
+                    return;
+                }
+            }
+            TrackedKind::Other => {}
+        }
         // `falling` and `tnts` are searched from the back: AddEntity calls this right after
         // appending the block or TNT, so a spawn doesn't walk the whole list.
         if let Some(m) = self.mob_index.get_mut(&mut self.mobs, id as u32) {
@@ -49,6 +79,8 @@ impl Game<'_> {
             o.velocity = v;
         } else if let Some(i) = self.carts.iter().position(|c| c.id == id as u32) {
             self.carts.update(i, |c| c.velocity = v);
+        } else if let Some(i) = self.boats.iter().position(|b| b.id == id as u32) {
+            self.boats.update(i, |b| b.velocity = v);
         } else if let Some(i) = self
             .creatures
             .projectiles
@@ -244,8 +276,20 @@ impl Game<'_> {
             }
         }
         entity_section_steps::player_teleport(self, had_player, current, position);
+        // setValuesFromPositionPacket: setOldPosAndRot puts the old position
+        // through the same relative rules, so a relative axis keeps the
+        // movement this tick made and an absolute one snaps to the target.
         if !self.replay.playing() {
-            self.previous_position = position;
+            self.previous_position = if had_player {
+                let old = self.previous_position;
+                Vec3::new(
+                    pick(rel::X, old.x, p.position[0]),
+                    pick(rel::Y, old.y, p.position[1]),
+                    pick(rel::Z, old.z, p.position[2]),
+                )
+            } else {
+                position
+            };
         }
         self.yaw = yaw;
         self.pitch = pitch;

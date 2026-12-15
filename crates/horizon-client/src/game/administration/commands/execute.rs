@@ -5,6 +5,7 @@ use super::{Arg, Context, Dim, Game, R, Target, data::DataRef, err, wrap_degrees
 use horizon_client::{command::CommandError, nbt_path::NbtPath, text::Text};
 use horizon_core::geometry::trig;
 use horizon_core::nbt::Tag;
+use horizon_world::{heightmap::HeightmapType, worldgen::terrain::TerrainBlockStates};
 
 /// `CommandSourceStack` fields Horizon models: the executing entity (None for
 /// the server), position, rotation, anchor, whether feedback is suppressed
@@ -35,6 +36,17 @@ pub(in crate::game) struct Source {
     pub block: Option<(i32, i32, i32)>,
     /// The command block minecart whose output this source is.
     pub cart: Option<u32>,
+}
+
+/// Whether what a `store` writes is the server's, not a level's: the scoreboard, bossbars and storage (the global
+/// tick's, global_scores.rs). Every region has a copy of them; an entity's or a block's data is in one game alone.
+fn server_keeps(t: &StoreTarget) -> bool {
+    matches!(
+        t,
+        StoreTarget::Score(..)
+            | StoreTarget::Bossbar(..)
+            | StoreTarget::Data(DataRef::Storage(_), ..)
+    )
 }
 
 /// Where `execute store` writes.
@@ -71,6 +83,21 @@ pub(in crate::game) struct ExecState {
     /// The leaf text of the mod command whose `run_mod_command` listeners run
     /// (`ServerHost::mod_command_raw`).
     pub native_command_raw: Option<String>,
+    /// The command running was also sent to other regions (`region_scatter.rs`): the lines inside it are the
+    /// command's own and are not sent on.
+    pub in_scatter: bool,
+    /// The players a selector that picks a few (`@p`, `@r`, `limit=`, `sort=`) picked among every region's
+    /// (region_scatter.rs, `pin_picks`): each game the command runs in finds those it holds, not its own pick.
+    pub pins: Vec<(super::Selector, Vec<u128>)>,
+    /// The score holders the selectors of a command given to the server thread's game found where it was typed
+    /// (region_scatter.rs, `holder_pins`): `@s` is the player who typed it, though that game does not hold them.
+    pub holder_pins: Vec<(super::Selector, Vec<horizon_client::scoreboard_cmd::Holder>)>,
+    /// The `store` results of a command sent to other regions as well, held until they answer: each delivery's
+    /// callbacks, success and value. The total is stored once all have (`store_across`).
+    pub held_stores: Option<Vec<(Vec<StoreEntry>, bool, i32)>>,
+    /// This game runs another game's command for the targets it holds, and that game adds up the results: its
+    /// `store` callbacks are that game's to call.
+    pub stores_elsewhere: bool,
 }
 
 /// A modifier that brings the sources to `max_command_forks` ends the chain
@@ -132,15 +159,13 @@ impl Game<'_> {
                 .command_guest(conn)
                 .map_or([0.0; 2], |g| [g.yaw, g.pitch]),
             Target::Mob(id) => self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
+                .mob_by_id(id)
                 .map_or([0.0; 2], |m| [m.yaw, m.head_pitch]),
             Target::Stand(id) => self
                 .armor_stands
                 .iter()
                 .find(|a| a.id == id)
-                .map_or([0.0; 2], |a| [a.yaw, 0.0]),
+                .map_or([0.0; 2], |a| [a.yaw, a.pitch]),
             Target::Boat(id) => self
                 .boats
                 .iter()
@@ -157,6 +182,13 @@ impl Game<'_> {
                 .iter()
                 .find(|f| f.id == id)
                 .map_or([0.0; 2], |f| [f.yaw, 0.0]),
+            Target::General(id) => self
+                .resident_entities
+                .general
+                .rows
+                .iter()
+                .find(|row| row.id == id)
+                .map_or([0.0; 2], |row| row.rotation),
             Target::Other(id) => self
                 .others
                 .iter()
@@ -179,9 +211,7 @@ impl Game<'_> {
                 .map_or(1.62, |p| f64::from(p.dimensions.eye_height)),
             Target::Guest(conn) => self.command_guest(conn).map_or(1.62, |g| g.eye_height()),
             Target::Mob(id) => self
-                .mobs
-                .iter()
-                .find(|m| m.id == id)
+                .mob_by_id(id)
                 .map_or(0.0, |m| m.eye_y() - m.position.y),
             // ArmorStand.getDefaultDimensions: a marker's are empty, a small
             // stand's are BABY_DIMENSIONS, whose eye height is 0.9875F.
@@ -286,6 +316,60 @@ impl Game<'_> {
     /// Run a parsed command (`root` is the first context; `ctx` the one with
     /// the executable node): `execute` and `return` walk their own chains.
     pub(in crate::game) fn run_chain(&mut self, root: &Context, ctx: &Context) -> R<i32> {
+        // What a command changes is the command's (`block_changed_by`): `/setblock`, `/fill`...
+        // A copy routed to the region that owns its target runs there under its own scope.
+        if horizon_world::level::change_cause::active() {
+            return horizon_world::level::change_cause::scope(
+                || horizon_world::level::change_cause::ChangeCause::Command,
+                || self.run_chain_regioned(root, ctx),
+            );
+        }
+        self.run_chain_regioned(root, ctx)
+    }
+
+    fn run_chain_regioned(&mut self, root: &Context, ctx: &Context) -> R<i32> {
+        // A command on blocks another region owns, or on what only the server thread's game keeps, runs there
+        // alone (region_scatter.rs).
+        if let Some(home) = self.command_home(root, ctx)? {
+            self.route_out(home, root, ctx);
+            return Ok(0);
+        }
+        // A selector that picks a few among every game's entities, or a test that counts them, waits for every
+        // game's candidates; the command runs once they are in (region_scatter.rs).
+        if self.ask_picks(root, ctx) {
+            return Ok(0);
+        }
+        // A command that works on targets other regions hold is sent to them as well, and runs here for
+        // what this game holds (region_scatter.rs).
+        let pinned = self.exec.pins.len();
+        self.pin_picks(root, ctx);
+        let holders = self.pin_holders(root);
+        let result = match self.scatter_plan(root, ctx) {
+            None => self.run_chain_caused(root, ctx),
+            Some(plan) => {
+                let sums = self.scatter_sums(root);
+                let sent = self.regions.scatter_rx.len();
+                self.scatter_out(plan, root, ctx);
+                self.exec.in_scatter = true;
+                let outer = sums.then(|| self.exec.held_stores.replace(Vec::new()));
+                let result = self.run_chain_caused(root, ctx);
+                if let Some(outer) = outer {
+                    let held =
+                        std::mem::replace(&mut self.exec.held_stores, outer).unwrap_or_default();
+                    self.store_across(held, sent);
+                }
+                self.exec.in_scatter = false;
+                result
+            }
+        };
+        self.exec.pins.truncate(pinned);
+        if let Some(outer) = holders {
+            self.exec.holder_pins = outer;
+        }
+        result
+    }
+
+    fn run_chain_caused(&mut self, root: &Context, ctx: &Context) -> R<i32> {
         self.exec.commands += 1;
         let limit = self
             .ui
@@ -340,14 +424,94 @@ impl Game<'_> {
             chain.push(e.clone());
             at = e.parent;
         }
-        for e in chain.into_iter().rev() {
+        if chain.is_empty() || self.exec.stores_elsewhere {
+            return;
+        }
+        chain.reverse();
+        if let Some(held) = self.exec.held_stores.as_mut() {
+            held.push((chain, success, value));
+            return;
+        }
+        self.store_chain(&chain, success, value);
+    }
+    /// Calls the `store` callbacks `chain`, oldest first. A region writes scores, bossbars and storage into its
+    /// copy of them, which the global tick takes in (global_scores.rs).
+    pub(in crate::game) fn store_chain(&mut self, chain: &[StoreEntry], success: bool, value: i32) {
+        for e in chain {
             let v = if e.result { value } else { i32::from(success) };
             self.store_value(&e.target, v);
         }
     }
+    /// The `store` results `held` of a command this game also sent to other regions (the answers it is owed are
+    /// `scatter_rx` from `sent` on), stored with every region's results added: what is kept on the server
+    /// thread's game once all have answered, there; anything else (an entity's or a block's data, which another
+    /// game cannot reach) at once, with this game's own result.
+    fn store_across(&mut self, held: Vec<(Vec<StoreEntry>, bool, i32)>, sent: usize) {
+        if held.is_empty() {
+            return;
+        }
+        let parts: Vec<_> = self.regions.scatter_rx.drain(sent..).collect();
+        let origin = self.queue_id();
+        let mut later = Vec::new();
+        for (chain, success, value) in held {
+            let (server, here): (Vec<_>, Vec<_>) = chain.into_iter().partition(|e| {
+                origin == crate::game::region_tasks::SERVER || server_keeps(&e.target)
+            });
+            self.store_chain(&here, success, value);
+            if !server.is_empty() {
+                later.push((server, success, value));
+            }
+        }
+        // The answers are passed on to whoever waits for the command's lines, once the stores have them.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owed: usize = parts.iter().map(|(_, n)| n).sum();
+        if owed > 0 {
+            self.regions.scatter_rx.push((rx, owed));
+        }
+        let local = crate::game::region_tasks::Outcome::default();
+        self.regions.tasks.gather(
+            parts,
+            local,
+            Box::new(move |server, _, got| {
+                let more: i32 = got.iter().filter(|o| o.ok).map(|o| o.result).sum();
+                let any = got.iter().any(|o| o.ok);
+                for (chain, success, value) in later {
+                    server.store_chain(&chain, success || any, value.saturating_add(more));
+                }
+                for o in got {
+                    let _ = tx.send(o);
+                }
+            }),
+        );
+    }
+    /// Whether the command `root` sent to other regions adds up their results for its `store` callbacks: one
+    /// with no fork on entities before its command (`execute store ... run kill @e`, or a command alone). One that
+    /// forks (`execute as @a store ...`) stores each executor's result in the region that runs it.
+    pub(in crate::game) fn scatter_sums(&self, root: &Context) -> bool {
+        if root.literals.first().map(String::as_str) != Some("execute") {
+            return true;
+        }
+        let mut c = Some(root);
+        while let Some(n) = c {
+            let word = n
+                .literals
+                .iter()
+                .map(String::as_str)
+                .find(|w| *w != "execute")
+                .unwrap_or("");
+            if matches!(word, "as" | "at") {
+                return false;
+            }
+            c = n.child.as_deref();
+        }
+        true
+    }
     fn store_value(&mut self, target: &StoreTarget, value: i32) {
         match target {
             StoreTarget::Score(holders, objective) => {
+                if self.score.board.objective(objective).is_none() {
+                    return;
+                }
                 for h in holders {
                     self.score.board.set(h, objective, value);
                 }
@@ -456,6 +620,15 @@ impl Game<'_> {
                 "if" | "unless" => {
                     function_batch_path = false;
                     let want = word == "if";
+                    // A test on what another game holds (another region's blocks, the server's scores): the
+                    // rest of the chain runs there, from this test, with the one source it has now
+                    // (region_scatter.rs).
+                    if let [s] = sources[..]
+                        && let Some(home) = self.with_source(s, |g| g.test_home(c))?
+                    {
+                        self.with_source(s, |g| g.route_test_out(home, c));
+                        return Ok(0);
+                    }
                     if c.child.is_none() {
                         return self.run_conditional_terminal(c, sources, want, forked);
                     }
@@ -983,6 +1156,11 @@ impl Game<'_> {
             }
             return Some(Target::Player);
         }
+        if let Some(index) = self.save_index()
+            && let Some(id) = index.only_with_uuid(self, uuid)
+        {
+            return self.level_entity(i32::try_from(id).ok()?);
+        }
         self.persist.uuids.iter().find_map(|(&id, found)| {
             if *found != uuid {
                 return None;
@@ -990,32 +1168,36 @@ impl Game<'_> {
             self.level_entity(i32::try_from(id).ok()?)
         })
     }
-    /// The highest block of a heightmap type at a column (`Level.getHeight`).
+    /// `Level.getHeight` for `execute positioned over <heightmap>`: one above
+    /// the highest block of the column that `Heightmap.Types`' predicate
+    /// counts, or the sea level + 1 outside -30000000 <= x, z < 30000000.
+    /// WORLD_SURFACE is `!state.isAir()`; OCEAN_FLOOR is
+    /// `#blocks_motion_in_heightmap`, MOTION_BLOCKING that or a fluid, and
+    /// MOTION_BLOCKING_NO_LEAVES `#blocks_motion_in_heightmap_no_leaves` or a
+    /// fluid. The tags, not `BlockState.isSolid()`: a cobweb or a bamboo
+    /// sapling is solid but in neither tag, so the scan passes through it.
     fn heightmap_at(&self, kind: &str, x: i32, z: i32) -> i32 {
-        let top = self.world.top_y();
+        if !(x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000) {
+            return self.dim.sea_level().wrapping_add(1);
+        }
+        let kind = match kind {
+            "ocean_floor" => HeightmapType::OceanFloor,
+            "motion_blocking" => HeightmapType::MotionBlocking,
+            "motion_blocking_no_leaves" => HeightmapType::MotionBlockingNoLeaves,
+            _ => HeightmapType::WorldSurface,
+        };
         let facts = self.res.facts();
-        for y in (self.world.bottom_y()..top).rev() {
+        let properties = &self.pack.assets.properties;
+        for y in (self.world.bottom_y()..self.world.top_y()).rev() {
             let state = self.world.block(x, y, z);
             // `Heightmap.NOT_AIR` is `!state.isAir()`, so cave air and void
             // air are skipped as well as air.
             if facts.is_air(state) {
                 continue;
             }
-            let facts = facts.get(state);
-            let blocks = facts.legacy_solid || facts.fluid != horizon_client::blocks::Fluid::None;
-            let leaves = self
-                .pack
-                .assets
-                .registry
-                .state(state)
-                .is_some_and(|s| s.name.ends_with("_leaves"));
-            let found = match kind {
-                "ocean_floor" => facts.legacy_solid,
-                "motion_blocking" => blocks,
-                "motion_blocking_no_leaves" => blocks && !leaves,
-                _ => true,
-            };
-            if found {
+            if kind == HeightmapType::WorldSurface
+                || kind.is_opaque(properties.heightmap_state(state))
+            {
                 return y + 1;
             }
         }
@@ -1029,6 +1211,8 @@ impl Game<'_> {
             let Some(Arg::Str(objective)) = c.get("objective") else {
                 return Err(err("command.failed", &[]));
             };
+            // A region's copy of the scoreboard may not have an objective made since it split: the server
+            // thread's game, which keeps the scoreboard, checks it when it writes the score (`store_chain`).
             if self.score.board.objective(objective).is_none() {
                 return Err(err("arguments.objective.notFound", &[objective]));
             }
@@ -1110,10 +1294,14 @@ impl Game<'_> {
         let Some(Arg::Resource(name)) = c.get("name").cloned() else {
             return Ok((false, 0));
         };
+        // The tag stops at its first `return`, the last result; the callback
+        // tests only that one (`check.test(result)`).
         let results = self.call_function_ref(&name, None)?;
-        let keep = results.iter().any(|r| r.is_some_and(|v| (v != 0) == want));
-        let fallthrough = !results.is_empty() && results.iter().all(Option::is_none);
-        Ok((keep || (!want && fallthrough), 0))
+        Ok(match results.last() {
+            None => (false, 0),
+            Some(Some(v)) => ((*v != 0) == want, 0),
+            Some(None) => (!want, 0),
+        })
     }
     /// `ExecuteCommand.isChunkLoaded`: an entity-ticking loading status and
     /// completed entity loading, rather than merely a retained lit column.
@@ -1145,7 +1333,12 @@ impl Game<'_> {
             let Some(Arg::Entity(sel)) = c.get("entities").cloned() else {
                 return Ok((false, 0));
             };
-            let n = self.select(&sel).len() as i32;
+            // Picked among every game's entities (region_scatter.rs, `ask_picks`): all of them count, wherever
+            // they are.
+            let n = match self.pinned(&sel) {
+                Some(found) if self.other_games() => found.len(),
+                _ => self.select(&sel).len(),
+            } as i32;
             return Ok((n > 0, n));
         }
         if c.has("loaded") {
@@ -1753,6 +1946,60 @@ mod terminal_fork_tests {
 }
 
 #[cfg(test)]
+mod conditional_feedback_key_tests {
+    use super::*;
+    use crate::game::game_tests::tests::server_game;
+
+    fn key(game: &mut Game<'_>, command: &str) -> (bool, Vec<Option<String>>) {
+        game.chat_capture = Some(Vec::new());
+        let ok = game.run_command(command);
+        let said = game.chat_capture.take().unwrap_or_default();
+        (
+            ok,
+            said.iter()
+                .map(|t| t.translation_key().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    /// `ExecuteCommand`: `if entity|data|items|slots|blocks` answer
+    /// `pass_count` (`createNumericConditionalHandler`, `checkIfRegions`);
+    /// `unless` and every other test (`if block`, `if score`, ...) answer `pass`.
+    #[test]
+    #[ignore = "daily"]
+    fn terminal_conditions_answer_with_the_vanilla_key() {
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        assert!(game.run_command("fill 0 99 0 3 99 3 stone"));
+        assert!(game.run_command("summon minecraft:pig 1 100 1"));
+        for (command, want) in [
+            (
+                "execute if block 1 99 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute unless block 1 98 1 stone",
+                "commands.execute.conditional.pass",
+            ),
+            (
+                "execute if entity @e[type=pig]",
+                "commands.execute.conditional.pass_count",
+            ),
+            (
+                "execute unless entity @e[type=cow]",
+                "commands.execute.conditional.pass",
+            ),
+        ] {
+            let (ok, said) = key(&mut game, command);
+            assert!(ok, "{command}: {said:?}");
+            assert_eq!(said, vec![Some(want.to_owned())], "{command}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod score_condition_tests {
     use super::*;
     use crate::game::game_tests::tests::server_game;
@@ -1821,8 +2068,8 @@ mod stopwatch_condition_tests {
     use super::*;
     use crate::game::native_machines::tests::server_game;
 
-    fn game() -> Game<'static> {
-        let mut game = server_game();
+    fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
+        let mut game = server_game(resources);
         game.build_registries();
         game.set_allow_commands(true);
         game
@@ -1845,7 +2092,8 @@ mod stopwatch_condition_tests {
     #[test]
     #[ignore = "daily"]
     fn an_existing_stopwatch_matches_its_range_and_a_missing_one_errors() {
-        let mut game = game();
+        let mut resources = None;
+        let mut game = game(&mut resources);
         assert!(game.run_command("stopwatch create foo"));
         let (ok, said) = say(&mut game, "execute if stopwatch foo 0.. run say in-range");
         assert!(

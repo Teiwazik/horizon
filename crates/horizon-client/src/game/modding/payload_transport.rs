@@ -56,12 +56,30 @@ impl Game<'_> {
         id: &PayloadId,
         bytes: PayloadBytes,
     ) -> Result<PayloadAccepted, PayloadSendError> {
-        let sender = self
-            .online_player_record(player)
-            .ok_or(PayloadSendError::StaleEpoch)?
-            .sender
-            .clone();
+        if self.native_lifecycle.epoch() != Some(player.entity().epoch()) {
+            return Err(PayloadSendError::StaleEpoch);
+        }
+        let sender = match self.online_player_record(player) {
+            Some(guest) => guest.sender.clone(),
+            // A player another region holds: their connection is reached from any thread.
+            None => {
+                self.far_of(player)
+                    .ok_or(PayloadSendError::StaleEpoch)?
+                    .sender
+            }
+        };
         self.queue_current_payload(Endpoint::server(sender), id, bytes)
+    }
+    pub(super) fn send_payload_to_players(
+        &mut self,
+        players: &[PlayerRef],
+        id: &PayloadId,
+        bytes: PayloadBytes,
+    ) -> Vec<Result<PayloadAccepted, PayloadSendError>> {
+        players
+            .iter()
+            .map(|&player| self.player_send_payload(player, id, bytes.clone()))
+            .collect()
     }
     pub(super) fn send_payload_to_server(
         &mut self,
@@ -98,8 +116,8 @@ impl Game<'_> {
         let deferred = Deferred::new(endpoint.side(), id, epoch, prepared);
         // Inside a transaction the send goes with it: a handler that fails and rolls back
         // sends nothing. With none open it waits for the next tick's flush.
-        if let Some(super::transactions::After::Payload(deferred)) = self
-            .stage_after_commit(super::transactions::After::Payload(deferred))
+        if let Some(super::transactions::After::Payload(deferred)) =
+            self.stage_after_commit(super::transactions::After::Payload(deferred))
         {
             self.native_net.shared_payloads.push(deferred);
         }
@@ -362,6 +380,9 @@ mod sender_tests;
 #[cfg(test)]
 #[path = "payload_transport/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "payload_transport/turn_tests.rs"]
+mod turn_tests;
 #[cfg(test)]
 #[path = "payload_transport/typed_tests.rs"]
 mod typed_tests;

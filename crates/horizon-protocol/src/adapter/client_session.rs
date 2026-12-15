@@ -13,13 +13,14 @@
 //! `finish_configuration` to play, and `configuration_acknowledged` / `start_configuration` back.
 use std::{
     cell::Cell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicI32, AtomicU8, Ordering},
     },
 };
 
+mod env_attributes;
 mod step_1_20_6;
 mod step_1_21_1;
 mod step_1_21_10;
@@ -32,7 +33,8 @@ mod step_1_21_8;
 mod step_26_1;
 mod sync_registries;
 mod synced;
-mod text_down;
+pub(super) use synced::{CAT_VARIANTS_1_20_5, FROG_VARIANTS_1_20_5};
+pub(crate) mod text_down;
 mod world;
 
 use super::{
@@ -84,6 +86,9 @@ pub struct ClientSession {
     /// The entities the client was sent, by network id: their pinned type and UUID, for the older
     /// releases' entity data and 26.1's spectating by UUID.
     entities: Mutex<HashMap<i32, (i32, u128)>>,
+    /// Up to 1.21.4, per horse-like entity: its flags byte without the saddle bit, and whether it is saddled (26.3
+    /// sends the saddle as an equipment slot, those clients read a bit of the flags).
+    horse_saddles: Mutex<HashMap<i32, (i8, bool)>>,
     /// The hotbar slot the client holds (0..=8), for the swap a 1.21.3 client's `pick_item` becomes.
     held: AtomicU8,
     /// Pinned ids -> the client's of the synchronised registries that lost entries its release lacks
@@ -98,9 +103,26 @@ pub struct ClientSession {
     /// orb's add waits here for the entity data that carries the value (the one state a packet leaves for the
     /// next).
     orb: Mutex<Option<play::AddEntity>>,
+    /// Other entities' data packets passed while the orb waits ([`ORB_LOOKAHEAD`]).
+    orb_passed: AtomicU8,
     /// A packet to pass on after the one just translated ([`Self::next_serverbound`]).
     pending: Mutex<Option<(i32, Vec<u8>)>>,
+    /// The item tags that hold no item the client has, as of the last `update_tags`.
+    empty_item_tags: Mutex<HashSet<String>>,
+    /// The container id of the open brewing stand menu, or -1: 26.3's menu has four data slots (brew time,
+    /// fuel, total brew time, total fuel), every older release's two; the client fails on the other two.
+    brewing: AtomicI32,
+    /// The container id of the open enchanting table menu, or -1: its data slots 4 to 6 hold enchantment ids.
+    enchanting: AtomicI32,
 }
+
+/// The other entities' data packets an orb waits past for its own; the next shows it with the value 0.
+const ORB_LOOKAHEAD: u8 = 8;
+
+/// `minecraft:brewing_stand` in the pinned `minecraft:menu` registry.
+const BREWING_STAND_MENU: i32 = 11;
+/// `minecraft:enchantment` in the pinned `minecraft:menu` registry.
+const ENCHANTMENT_MENU: i32 = 13;
 
 /// A position, yaw and pitch.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -109,6 +131,9 @@ struct Place {
     yaw: f32,
     pitch: f32,
 }
+
+/// Teleports kept waiting for an accept; older ones are folded into the place.
+const MAX_PENDING_TELEPORTS: usize = 64;
 
 /// A `player_position` the server sent.
 #[derive(Clone, Copy, Debug)]
@@ -191,12 +216,127 @@ impl ClientSession {
             place: Mutex::new(Place::default()),
             teleports: Mutex::new(VecDeque::new()),
             entities: Mutex::new(HashMap::new()),
+            horse_saddles: Mutex::new(HashMap::new()),
             held: AtomicU8::new(0),
             synced: Mutex::new(Arc::default()),
             accepted: Mutex::new(None),
             orb: Mutex::new(None),
+            orb_passed: AtomicU8::new(0),
             pending: Mutex::new(None),
+            empty_item_tags: Mutex::new(HashSet::new()),
+            brewing: AtomicI32::new(-1),
+            enchanting: AtomicI32::new(-1),
         }
+    }
+
+    /// Notes the item tags the client's release leaves empty (`update_tags`, pinned ids).
+    fn note_item_tags(&self, state: State, id: i32, payload: &[u8]) -> Result<()> {
+        use packet_ids::{configuration::clientbound as cfg, play::clientbound as cb};
+        let Some(ids) = self.version.ids() else {
+            return Ok(());
+        };
+        let registries = match (state, id) {
+            (State::Configuration, cfg::UPDATE_TAGS) => {
+                match configuration::Clientbound::decode(id, payload)? {
+                    configuration::Clientbound::UpdateTags(t) => t.registries,
+                    _ => return Ok(()),
+                }
+            }
+            (State::Play, cb::UPDATE_TAGS) => match play::Clientbound::decode(id, payload)? {
+                play::Clientbound::UpdateTags(t) => t.registries,
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let remap = ids.by_registry("minecraft:item");
+        *self
+            .empty_item_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = registries
+            .iter()
+            .filter(|r| r.registry == "minecraft:item")
+            .flat_map(|r| &r.tags)
+            .filter(|t| !t.ids.iter().any(|&i| remap.down(i).is_some()))
+            .map(|t| t.name.clone())
+            .collect();
+        Ok(())
+    }
+
+    /// A recipe book packet without the entries whose craftable-filter ingredient is a tag the client has
+    /// nothing in (1.21.2 and 1.21.3 crash on an empty ingredient): `Some(None)` when nothing is left to send,
+    /// `None` when the packet goes as it is.
+    fn book_without_empty_tags(
+        &self,
+        state: State,
+        id: i32,
+        payload: &[u8],
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        use crate::packets::recipes::HolderSet;
+        if state != State::Play || id != packet_ids::play::clientbound::RECIPE_BOOK_ADD {
+            return Ok(None);
+        }
+        let empty = self
+            .empty_item_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if empty.is_empty() {
+            return Ok(None);
+        }
+        let mut p = play::Clientbound::decode(id, payload)?;
+        let play::Clientbound::RecipeBookAdd(a) = &mut p else {
+            return Ok(None);
+        };
+        let before = a.entries.len();
+        a.entries.retain(|e| {
+            !e.requirements
+                .iter()
+                .flatten()
+                .any(|s| matches!(s, HolderSet::Tag(name) if empty.contains(name)))
+        });
+        if a.entries.len() == before {
+            return Ok(None);
+        }
+        Ok(Some(
+            (a.replace || !a.entries.is_empty()).then(|| strip_id(p.encode())),
+        ))
+    }
+
+    /// Follows the open menu and leaves out the brewing stand's data slots 2 and 3 (its totals, new in 26.3):
+    /// an older client's `BrewingStandMenu` has two (`SimpleContainerData(2)`) and drops the connection on a
+    /// third. `false` when the packet is not sent.
+    fn menu_data_fits(&self, id: i32, payload: &[u8]) -> Result<bool> {
+        use packet_ids::play::clientbound as cb;
+        match id {
+            cb::OPEN_SCREEN => {
+                let mut r = Reader::new(payload);
+                let container = r.varint()?;
+                let menu = r.varint()?;
+                let open = if menu == BREWING_STAND_MENU {
+                    container
+                } else {
+                    -1
+                };
+                self.brewing.store(open, Ordering::Release);
+                self.enchanting.store(
+                    if menu == ENCHANTMENT_MENU {
+                        container
+                    } else {
+                        -1
+                    },
+                    Ordering::Release,
+                );
+            }
+            cb::CONTAINER_SET_DATA => {
+                let mut r = Reader::new(payload);
+                let container = r.varint()?;
+                let slot = r.i16()?;
+                if container == self.brewing.load(Ordering::Acquire) && slot >= 2 {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
     }
 
     /// A client before 1.21.2 has no `client_tick_end`; it sends at most one movement per tick, so the end of
@@ -461,6 +601,13 @@ impl ClientSession {
                         return Ok((Some(orb(&add, value.unwrap_or(0))), after));
                     }
                 }
+                // The data of another entity does not decide it: the orb keeps waiting for its own, for a while.
+                if id == cb::SET_ENTITY_DATA
+                    && self.orb_passed.fetch_add(1, Ordering::AcqRel) < ORB_LOOKAHEAD
+                {
+                    *self.orb.lock().unwrap_or_else(|e| e.into_inner()) = Some(add);
+                    return Ok((self.clientbound_in(state, body)?, Vec::new()));
+                }
                 // Anything else shows the orb with no value first.
                 let first = orb(&add, 0);
                 let (next, rest) = self.clientbound_with_extras(state, body)?;
@@ -469,6 +616,7 @@ impl ClientSession {
             if id == cb::ADD_ENTITY {
                 let e = play::AddEntity::read(&mut Reader::new(payload))?;
                 if e.kind == EXPERIENCE_ORB {
+                    self.orb_passed.store(0, Ordering::Release);
                     *self.orb.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                     return Ok((None, Vec::new()));
                 }
@@ -500,7 +648,80 @@ impl ClientSession {
                 return Ok((sent, extra));
             }
         }
+        // Up to 1.21.4 a saddle is not a slot. A pig's or strider's is a boolean of its entity data (step_1_21_4::saddle_data);
+        // a horse's, donkey's, mule's and camel's is a bit of its flags byte. Either follows the set_equipment, whose
+        // saddle slot those clients never read.
+        if id == cb::SET_EQUIPMENT
+            && self.version.at_most(ServerVersion::V1_21_4)
+            && let Some(ids) = self.version.ids()
+            && let Ok(entity) = Reader::new(payload).varint()
+            && let Some(mapped) = self.version.clientbound_id_down(state, cb::SET_ENTITY_DATA)
+        {
+            let kind = self
+                .entities
+                .lock()
+                .unwrap()
+                .get(&entity)
+                .map(|&(kind, _)| kind);
+            if let Some(data) = step_1_21_4::saddle_data(ids, kind, payload) {
+                let mut w = Writer::new();
+                w.varint(mapped);
+                w.bytes(&data);
+                return Ok((self.clientbound_in(state, body)?, vec![w.data]));
+            }
+            if step_1_21_4::is_saddled_by_flags(kind)
+                && let Some((horse, saddled)) = step_1_21_4::saddle_slot(payload)
+            {
+                let flags = {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    let entry = horses.entry(horse).or_insert((0, false));
+                    entry.1 = saddled;
+                    entry.0
+                        | if saddled {
+                            step_1_21_4::HORSE_SADDLED_BIT
+                        } else {
+                            0
+                        }
+                };
+                let mut w = Writer::new();
+                w.varint(mapped);
+                w.bytes(&step_1_21_4::horse_flags_data(ids, horse, flags));
+                return Ok((self.clientbound_in(state, body)?, vec![w.data]));
+            }
+        }
         Ok((self.clientbound_in(state, body)?, Vec::new()))
+    }
+
+    /// The enchanting table's data slots 4 to 6 (`EnchantmentMenu.enchantClue`, the registry id of the enchantment
+    /// each offer shows, -1 for none) in the client's numbering: `Some` when it changed.
+    fn enchant_clue(&self, state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+        if state != State::Play || id != packet_ids::play::clientbound::CONTAINER_SET_DATA {
+            return Ok(None);
+        }
+        let maps = self
+            .synced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(map) = maps.get(synced::ENCHANTMENT) else {
+            return Ok(None);
+        };
+        let mut r = Reader::new(payload);
+        let container = r.varint()?;
+        let slot = r.i16()?;
+        let value = r.i16()?;
+        if container != self.enchanting.load(Ordering::Acquire)
+            || !(4..=6).contains(&slot)
+            || value < 0
+        {
+            return Ok(None);
+        }
+        let own = map.down(i32::from(value)).map_or(-1, |own| own as i16);
+        let mut w = Writer::new();
+        w.varint(container);
+        w.i16(slot);
+        w.i16(own);
+        Ok(Some(w.data))
     }
 
     fn clientbound_in(&self, state: State, body: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -517,6 +738,12 @@ impl ClientSession {
             _ => state,
         };
         self.writing.store(to_u8(next), Ordering::Release);
+        if state == State::Play
+            && self.version != ServerVersion::Current
+            && !self.menu_data_fits(id, payload)?
+        {
+            return Ok(None);
+        }
         let rebiomed;
         // Items and entity data written below take the client's synchronised registry ids.
         let maps: Arc<synced::IdMaps> = self
@@ -534,14 +761,28 @@ impl ClientSession {
             }
             None => payload,
         };
+        let clued;
+        let payload = match self.enchant_clue(state, id, payload)? {
+            Some(p) => {
+                clued = p;
+                &clued[..]
+            }
+            None => payload,
+        };
         // 1.21.1 has no entity_position_sync: the teleport it stands in for is sent under teleport_entity's id.
+        // It has no set_cursor_item or set_player_inventory either: its container_set_slot (window -1 and -2) did
+        // that.
         let synced = if self.version.at_most(ServerVersion::V1_21_1) {
-            step_1_21_1::entity_position_sync(state, id, payload)?
+            match step_1_21_1::entity_position_sync(state, id, payload)? {
+                Some(p) => Some((packet_ids::play::clientbound::TELEPORT_ENTITY, p)),
+                None => step_1_21_1::slot_sync(state, id, payload)?
+                    .map(|p| (packet_ids::play::clientbound::CONTAINER_SET_SLOT, p)),
+            }
         } else {
             None
         };
         let (id, payload) = match &synced {
-            Some(p) => (packet_ids::play::clientbound::TELEPORT_ENTITY, &p[..]),
+            Some((id, p)) => (*id, &p[..]),
             None => (id, payload),
         };
         // 26.2 has no swing_animation: its hands swing through animate (world.rs).
@@ -570,6 +811,17 @@ impl ClientSession {
                 tracked = p;
                 &tracked[..]
             }
+            None => payload,
+        };
+        // Only a note for the recipe book below: a packet it can't read is no reason to drop the connection.
+        let _ = self.note_item_tags(state, id, payload);
+        let booked;
+        let payload = match self.book_without_empty_tags(state, id, payload)? {
+            Some(Some(p)) => {
+                booked = p;
+                &booked[..]
+            }
+            Some(None) => return Ok(None),
             None => payload,
         };
         let Some(mapped) = self.version.clientbound_id_down(state, id) else {
@@ -620,10 +872,20 @@ impl ClientSession {
         match &mut p {
             play::Clientbound::AddEntity(e) => {
                 entities.insert(e.id, (e.kind, e.uuid));
+                // A new entity lifetime (a level change sends the entities again with no remove): no saddle yet.
+                if self.version.at_most(ServerVersion::V1_21_4) {
+                    self.horse_saddles.lock().unwrap().remove(&e.id);
+                }
             }
             play::Clientbound::RemoveEntities(r) => {
                 for id in &r.ids {
                     entities.remove(id);
+                }
+                if self.version.at_most(ServerVersion::V1_21_4) {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    for id in &r.ids {
+                        horses.remove(id);
+                    }
                 }
             }
             // The local player is never sent an add_entity: its entity data still needs the player's step.
@@ -651,8 +913,27 @@ impl ClientSession {
                 if self.version.at_most(ServerVersion::V1_21_4) {
                     step_1_21_4::entity_data(kind, d);
                 }
+                // A horse's saddle is a bit of its flags: keep the other bits and set that one while it is saddled.
+                if self.version.at_most(ServerVersion::V1_21_4)
+                    && step_1_21_4::is_saddled_by_flags(kind)
+                {
+                    let mut horses = self.horse_saddles.lock().unwrap();
+                    let entry = horses.entry(d.id).or_insert((0, false));
+                    for (index, _, value) in &mut d.values {
+                        if let (17, Value::Byte(flags)) = (*index, &mut *value) {
+                            entry.0 = *flags & !step_1_21_4::HORSE_SADDLED_BIT;
+                            if entry.1 {
+                                *flags |= step_1_21_4::HORSE_SADDLED_BIT;
+                            }
+                        }
+                    }
+                }
+                if self.version.at_most(ServerVersion::V1_21_3) {
+                    step_1_21_3::entity_data(kind, d);
+                }
                 if self.version.at_most(ServerVersion::V1_21_1) {
                     step_1_21_1::boat_data(kind, d);
+                    step_1_21_1::entity_data(kind, d);
                 }
                 return Ok(Some(strip_id(p.encode())));
             }
@@ -683,6 +964,15 @@ impl ClientSession {
             )
         {
             return Ok(None);
+        }
+        // 1.21.1 reads a cooldown's item as a registry id, where 1.21.2 sends the group's identifier.
+        if v.at_most(ServerVersion::V1_21_1)
+            && (state, id) == (State::Play, packet_ids::play::clientbound::COOLDOWN)
+        {
+            match step_1_21_1::cooldown(v, &payload)? {
+                Some(next) => payload = next,
+                None => return Ok(None),
+            }
         }
         // 1.21.11 has world clocks in no registry (26.1 synced them): its client is not sent that one.
         if v.at_most(ServerVersion::V1_21_11)
@@ -783,6 +1073,25 @@ impl ClientSession {
         {
             return Ok(None);
         }
+        // A <=1.20.3 client's container_button_click carries its container and button ids as
+        // signed bytes (the mirror of `translate::v1_20_3::container_button`): widen both.
+        if v.at_most(ServerVersion::V1_20_3)
+            && state == State::Play
+            && pinned == sb::CONTAINER_BUTTON_CLICK
+        {
+            let mut r = Reader::new(&payload);
+            let container = r.i8()?;
+            let button = r.i8()?;
+            if r.remaining() != 0 {
+                return Err(crate::Error::new(
+                    "trailing legacy container_button_click bytes",
+                ));
+            }
+            let mut w = Writer::new();
+            w.varint(i32::from(container));
+            w.varint(i32::from(button));
+            payload = w.data;
+        }
         // 1.20.6 is the oldest release: its use_item is read first, with the client's last rotation.
         if v.at_most(ServerVersion::V1_20_6) {
             let (yaw, pitch) = {
@@ -822,6 +1131,11 @@ impl ClientSession {
                 step_1_21_6::Out::Dropped => return Ok(None),
             }
         }
+        // 1.21.4 added move_vehicle's on_ground byte last; through 1.21.3 the client sends the position and the two
+        // angles only. The pinned layout wants the byte, set as the boats' own moves are sent (on the ground).
+        if v.at_most(ServerVersion::V1_21_3) && (state, pinned) == (State::Play, sb::MOVE_VEHICLE) {
+            payload.push(1);
+        }
         if v.at_most(ServerVersion::V1_21_11) && (state, pinned) == (State::Play, sb::INTERACT) {
             let mut r = Reader::new(&payload);
             let _entity = r.varint()?;
@@ -836,9 +1150,11 @@ impl ClientSession {
             });
         }
         if v.at_most(ServerVersion::V26_1) {
-            let entities = self.entities.lock().unwrap();
+            // Locked only when a packet names an entity (spectate), not for every packet.
             let entity_of = |uuid: u128| {
-                entities
+                self.entities
+                    .lock()
+                    .unwrap()
                     .iter()
                     .find(|(_, (_, u))| *u == uuid)
                     .map(|(&id, _)| id)
@@ -874,8 +1190,8 @@ fn sign_update_up(payload: &[u8]) -> Result<Vec<u8>> {
     Ok(w.data)
 }
 
-/// A 26.2 client's packets whose layout changed are written in its layout ([`layout_26_2`], when enabled),
-/// the others renumbered by [`down`].
+/// A pinned packet for a client through 26.2: the packets whose layout changed in 26.3 written in 26.2's
+/// ([`layout_26_2`], when enabled), the others renumbered by [`down`].
 fn layout_then_ids(
     version: ServerVersion,
     ids: &'static Ids,
@@ -892,6 +1208,21 @@ fn layout_then_ids(
             ids, absent, payload,
         )?));
     }
+    // update_recipes carries 26.3 item ids in its property sets and stonecutter recipes (1.21.2 and later).
+    if state == State::Play
+        && id == packet_ids::play::clientbound::UPDATE_RECIPES
+        && version.at_most(ServerVersion::V26_2)
+        && !version.at_most(ServerVersion::V1_21_1)
+    {
+        return Ok(Sent::Rewritten(update_recipes(ids, payload)?));
+    }
+    // An advancement's icon is an item id in the client's numbering, whatever `enabled` says.
+    if state == State::Play
+        && id == packet_ids::play::clientbound::UPDATE_ADVANCEMENTS
+        && version.at_most(ServerVersion::V26_2)
+    {
+        return Ok(Sent::Rewritten(layout_26_2::advancements(ids, payload)?));
+    }
     if version.at_most(ServerVersion::V26_2) && layout_26_2::enabled() {
         match layout_26_2::clientbound(ids, state, id, payload)? {
             layout_26_2::Out::Untouched => {}
@@ -904,13 +1235,11 @@ fn layout_then_ids(
 
 impl ClientSession {
     /// The client's own core pack offered, the registries its release lacks left out, its registries without
-    /// the entries it lacks, and the ids into those renumbered (synced.rs, #15138). `None`: the pinned payload
-    /// goes on as it is; empty: nothing is sent.
+    /// the entries it lacks, and the ids into those renumbered (synced.rs, #15138). Environment attributes
+    /// are translated even for releases without a core pack. `None`: the pinned payload goes on as it is;
+    /// empty: nothing is sent.
     fn synced_down(&self, state: State, id: i32, payload: &[u8]) -> Result<Option<Vec<u8>>> {
         use packet_ids::{configuration::clientbound as cfg, play::clientbound as cb};
-        if !synced::own_core_pack(self.version) {
-            return Ok(None);
-        }
         let maps = || {
             self.synced
                 .lock()
@@ -928,10 +1257,15 @@ impl ClientSession {
                 }
                 return Ok(Some(Vec::new()));
             }
-            (State::Configuration, cfg::SELECT_KNOWN_PACKS) => {
+            (State::Configuration, cfg::SELECT_KNOWN_PACKS)
+                if synced::own_core_pack(self.version) =>
+            {
                 Some(synced::core_pack_down(self.version, payload)?)
             }
             (State::Configuration, cfg::REGISTRY_DATA) => {
+                // A data pack's environment attributes in what the client's release reads (26.3's `append`).
+                let attributed = env_attributes::registry_data(self.version, payload)?;
+                let payload = attributed.as_deref().unwrap_or(payload);
                 let renumbered = synced::registry_data(self.version, payload)?;
                 let mut guard = self.synced.lock().unwrap_or_else(|e| e.into_inner());
                 match renumbered {
@@ -948,7 +1282,7 @@ impl ClientSession {
                                 Arc::make_mut(&mut guard).remove(&registry);
                             }
                         }
-                        None
+                        attributed
                     }
                 }
             }
@@ -997,7 +1331,17 @@ impl ClientSession {
             pitch: r.f32()?,
         };
         let relatives = r.i32()?;
-        self.teleports.lock().unwrap().push_back(Teleport {
+        let mut place = self.place.lock().unwrap_or_else(|e| e.into_inner());
+        let mut teleports = self.teleports.lock().unwrap_or_else(|e| e.into_inner());
+        // A client that never accepts would grow the queue with every resend: past the cap, the oldest is
+        // taken as applied (an accept of any later one applies it first anyway), so a later relative
+        // teleport still starts from the place it left.
+        while teleports.len() >= MAX_PENDING_TELEPORTS {
+            if let Some(t) = teleports.pop_front() {
+                *place = t.applied(*place);
+            }
+        }
+        teleports.push_back(Teleport {
             id,
             to,
             relatives,
@@ -1112,6 +1456,60 @@ fn encode_down(ids: &'static Ids, p: &play::Clientbound) -> Vec<u8> {
     strip_id(p.encode())
 }
 
+/// 26.3's update_recipes in the item ids of an older client (1.21.2 to 26.2 lay it out as 26.3 does): the items
+/// of each recipe property set (an item the client lacks is left out, a stand-in would be a wrong answer to
+/// "may this go in the slot"), and each stonecutter recipe's input and result display. A recipe whose input
+/// has no item left is not sent; one whose result the client has nothing to show for stays, in place, with an
+/// empty result.
+fn update_recipes(ids: &'static Ids, payload: &[u8]) -> Result<Vec<u8>> {
+    use crate::packets::recipes::{HolderSet, SlotDisplay};
+    let mut r = Reader::new(payload);
+    let mut w = Writer::new();
+    let sets = r.count(r.remaining())?;
+    w.varint(sets as i32);
+    for _ in 0..sets {
+        w.string(&r.string(32767)?);
+        let n = r.count(r.remaining())?;
+        let mut items = Vec::with_capacity(n.min(4096));
+        for _ in 0..n {
+            items.extend(ids.item.down(r.varint()?));
+        }
+        w.varint(items.len() as i32);
+        items.iter().for_each(|&id| w.varint(id));
+    }
+    let n = r.count(r.remaining())?;
+    let mut kept = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        let mut input = HolderSet::read(&mut r)?;
+        let result = SlotDisplay::read(&mut r)?;
+        let mut input_gone = false;
+        if let HolderSet::Items(items) = &mut input {
+            items.retain(|&id| ids.item.down(id).is_some());
+            input_gone = items.is_empty();
+        }
+        // The entry keeps its place (the server picks by position); a recipe whose input
+        // the client has nothing to show for stays, with an empty result.
+        let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
+        let mut result = result;
+        if input_gone || result.lacks_item(&has) {
+            result = SlotDisplay::Empty;
+        } else {
+            result.retain_available(&has);
+        }
+        kept.push((input, result));
+    }
+    w.varint(kept.len() as i32);
+    {
+        // The input's items are already the ones the client has; the display takes stand-ins.
+        let _down = ids::renumbering(ids, Way::Down);
+        for (input, result) in &kept {
+            input.write(&mut w);
+            result.write(&mut w);
+        }
+    }
+    Ok(w.data)
+}
+
 /// The registry ids in a pinned clientbound packet, renumbered for the older client.
 fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent> {
     use packet_ids::play::clientbound as cb;
@@ -1155,6 +1553,7 @@ fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent
         | cb::REMOVE_MOB_EFFECT
         | cb::SOUND
         | cb::SOUND_ENTITY
+        | cb::STOP_SOUND
         | cb::SET_ENTITY_DATA
         | cb::CONTAINER_SET_CONTENT
         | cb::CONTAINER_SET_SLOT
@@ -1163,7 +1562,8 @@ fn down(ids: &'static Ids, state: State, id: i32, payload: &[u8]) -> Result<Sent
         | cb::SET_EQUIPMENT
         | cb::MERCHANT_OFFERS
         | cb::RECIPE_BOOK_ADD
-        | cb::PLACE_GHOST_RECIPE => {}
+        | cb::PLACE_GHOST_RECIPE
+        | cb::OPEN_SCREEN => {}
         _ => return Ok(Sent::AsIs),
     }
     let mut p = play::Clientbound::decode(id, payload)?;
@@ -1216,6 +1616,11 @@ fn renumber(ids: &Ids, p: &mut play::Clientbound) -> Option<()> {
             e.data = state_down(ids, e.data);
             Some(())
         }
+        // LevelEvent.SOUND_PLAY_JUKEBOX_SONG: the song's registry id (1.20.6: its record item's).
+        play::Clientbound::LevelEvent(e) if e.kind == JUKEBOX_SONG_EVENT => {
+            e.data = ids::synced_down_or_first(synced::JUKEBOX_SONG, e.data);
+            Some(())
+        }
         play::Clientbound::BlockEvent(e) => {
             e.block = down_or_substitute(ids.block, ids.substitutes.block, e.block)?;
             Some(())
@@ -1238,17 +1643,96 @@ fn renumber(ids: &Ids, p: &mut play::Clientbound) -> Option<()> {
             });
             Some(())
         }
-        play::Clientbound::Sound(s) => sound(&mut s.sound),
-        play::Clientbound::SoundEntity(s) => sound(&mut s.sound),
+        play::Clientbound::Sound(s) => {
+            s.source = sound_source_down(ids, s.source);
+            sound(&mut s.sound)
+        }
+        play::Clientbound::SoundEntity(s) => {
+            s.source = sound_source_down(ids, s.source);
+            sound(&mut s.sound)
+        }
+        play::Clientbound::OpenScreen(o) => {
+            o.menu = ids.menu.down(o.menu)?;
+            Some(())
+        }
+        play::Clientbound::StopSound(s) => {
+            s.source = s.source.map(|source| sound_source_down(ids, source));
+            Some(())
+        }
         play::Clientbound::SetEntityData(d) => {
             d.values
                 .retain_mut(|(_, kind, value)| entity_value(ids, *kind, value));
             Some(())
         }
+        // A recipe showing an item the client lacks (and has no stand-in for) is left out: written, it would
+        // be an empty stack or an id -1, which the client refuses.
+        play::Clientbound::RecipeBookAdd(a) => {
+            let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
+            // The "craftable" filter's ingredients are written without the items the client lacks: one left with
+            // no item is an empty ingredient, which 1.21.2 and 1.21.3 refuse (they crash drawing the book).
+            use crate::packets::recipes::HolderSet;
+            let empty = |set: &HolderSet| match set {
+                HolderSet::Items(items) => {
+                    !items.is_empty() && !items.iter().any(|&id| ids.item.down(id).is_some())
+                }
+                HolderSet::Tag(_) => false,
+            };
+            a.entries.retain(|e| {
+                !e.display.lacks_item(&has) && !e.requirements.iter().flatten().any(empty)
+            });
+            // An ingredient names the items the client has as they are: a stand-in (written by the shared
+            // `HolderSet::write`) would count an item the server's recipe does not take.
+            for set in a
+                .entries
+                .iter_mut()
+                .flat_map(|e| e.requirements.iter_mut().flatten())
+            {
+                if let HolderSet::Items(items) = set {
+                    items.retain(|&id| ids.item.down(id).is_some());
+                }
+            }
+            a.entries
+                .iter_mut()
+                .for_each(|e| e.display.retain_available(&has));
+            (a.replace || !a.entries.is_empty()).then_some(())
+        }
+        play::Clientbound::PlaceGhostRecipe(g) => {
+            let has = |id| down_or_substitute(ids.item, ids.substitutes.item, id).is_some();
+            (!g.display.lacks_item(&has)).then(|| g.display.retain_available(&has))
+        }
         // Item stacks and recipe displays: their writers renumber items and components (encode_down).
         _ => Some(()),
     }
 }
+
+/// An explode packet's particle and sound in the older client's ids: the
+/// particle through `world::particle_down` (its stand-ins included), the
+/// sound through its substitutes. `None` when the client has nothing to
+/// show for one of them. `world::explode` handles EXPLODE in `down()`
+/// before `renumber()` is reached; the step rewrites use this directly.
+pub(super) fn explode_renumber(
+    ids: &Ids,
+    particle: &mut crate::entity_data::Particle,
+    sound: &mut (i32, Option<(String, Option<f32>)>),
+) -> Option<()> {
+    *particle = world::particle_down(ids, particle)?;
+    if sound.1.is_none() {
+        sound.0 = down_or_substitute(ids.sound_event, ids.substitutes.sound_event, sound.0)?;
+    }
+    Some(())
+}
+
+/// The `SoundSource` the client has: `ui` (10) came with 1.21.6, so `FriendlyByteBuf.readEnum(SoundSource.class)`
+/// of an older client indexes past its last constant (`voice`, 9) and drops the connection. It hears `master`.
+fn sound_source_down(ids: &Ids, source: i32) -> i32 {
+    if ids.quirks.components_before_1_21_6 && source == SOUND_SOURCE_UI {
+        0
+    } else {
+        source
+    }
+}
+const SOUND_SOURCE_UI: i32 = 10;
+const JUKEBOX_SONG_EVENT: i32 = 1010;
 
 /// One entity data value renumbered for the older client: false drops it (a particle it lacks).
 fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
@@ -1268,6 +1752,9 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
         }
     };
     match value {
+        // DYE_COLOR (43) came with 26.3 and only the cushion (also new in 26.3, never spawned for an older
+        // client) uses it: no older client can read it ("Unknown serializer type 43" drops the connection).
+        _ if kind == serializer::DYE_COLOR => false,
         Value::Id(id)
             if matches!(
                 kind,
@@ -1293,6 +1780,16 @@ fn entity_value(ids: &Ids, kind: i32, value: &mut Value) -> bool {
             *id += 1;
             true
         }
+        // A cat or frog variant is numbered by the client's built-in registry until 1.21.4 (the session holds
+        // the map only for a registry it was not sent).
+        Value::Id(id) if kind == serializer::CAT_VARIANT => {
+            *id = ids::synced_down_or_first(synced::CAT_VARIANT, *id);
+            true
+        }
+        Value::Id(id) if kind == serializer::FROG_VARIANT => {
+            *id = ids::synced_down_or_first(synced::FROG_VARIANT, *id);
+            true
+        }
         Value::Particle(p) => particle(p),
         Value::Particles(list) => {
             list.retain_mut(particle);
@@ -1307,6 +1804,25 @@ mod tests {
     use super::*;
     use crate::buf::Codec;
 
+    #[test]
+    fn a_1_20_3_container_button_click_ids_widen_to_varints() {
+        use packet_ids::play::serverbound as sb;
+        let s = ClientSession::new(ServerVersion::V1_20_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = (0..512)
+            .find(|&id| {
+                ServerVersion::V1_20_3.serverbound_id_up(State::Play, id)
+                    == Some(sb::CONTAINER_BUTTON_CLICK)
+            })
+            .unwrap();
+        // Container byte 0xC8 is i8 -56, button 100: as VarInts the first id would
+        // swallow the second byte as a continuation.
+        let (id, body) = s.serverbound(old_id, vec![0xc8, 100]).unwrap().unwrap();
+        assert_eq!(id, sb::CONTAINER_BUTTON_CLICK);
+        let p = play::ContainerButtonClick::read(&mut Reader::new(&body)).unwrap();
+        assert_eq!((p.container, p.button), (-56, 100));
+        assert!(s.serverbound(old_id, vec![1, 2, 3]).is_err());
+    }
     #[test]
     fn an_older_clients_sign_update_reaches_26_3_with_the_side_after_the_lines() {
         let mut w = Writer::new();
@@ -1369,6 +1885,332 @@ mod tests {
 
     // Expected ids are read off the 26.2 and 26.3 packets and registries reports by hand, not from the
     // generated tables.
+
+    /// 1.21.4 has no item 26.3's ids reach (pinned 72 is one with a stand-in): update_recipes names only items
+    /// it has. Expected bytes by hand from 1.21.4's ClientboundUpdateRecipesPacket (a map of item lists, then
+    /// stonecutter entries of a HolderSet and a SlotDisplay).
+    #[test]
+    fn update_recipes_names_the_items_of_a_1_21_4_client() {
+        use crate::packets::recipes::{HolderSet, SlotDisplay};
+        let mut w = Writer::new();
+        w.varint(1);
+        w.string("minecraft:furnace_input");
+        w.varint(2);
+        w.varint(1012); // diamond; 836 in 1.21.4
+        w.varint(72); // 1.21.4 lacks it
+        w.varint(4);
+        HolderSet::Items(vec![1012, 72]).write(&mut w);
+        SlotDisplay::ItemStack(crate::item::Stack::new(1012, 2)).write(&mut w);
+        HolderSet::Tag("minecraft:planks".into()).write(&mut w);
+        SlotDisplay::Item(72).write(&mut w);
+        HolderSet::Items(vec![72]).write(&mut w); // nothing left to input
+        SlotDisplay::Item(1012).write(&mut w);
+        // a result the client has no item for: kept, shown empty, so the positions stay aligned
+        HolderSet::Items(vec![1012]).write(&mut w);
+        SlotDisplay::Item(5000).write(&mut w);
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let id = packet_ids::play::clientbound::UPDATE_RECIPES;
+        let sent = s.clientbound(&body(id, &w.data)).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        let mut expected = vec![1, 23];
+        expected.extend(b"minecraft:furnace_input");
+        expected.extend([1, 0xc4, 0x06]);
+        expected.push(4); // stonecutter recipes (the input-less one kept in place)
+        expected.extend([2, 0xc4, 0x06]); // input: the diamond
+        expected.extend([3, 2, 0xc4, 0x06, 0, 0]); // item_stack display (1.21.4's type 3): two diamonds
+        expected.push(0);
+        expected.push(16);
+        expected.extend(b"minecraft:planks");
+        expected.extend([2, 38]); // item display (1.21.4's type 2): pinned 72's stand-in
+        expected.extend([1, 0]); // input: nothing left, kept in place with an empty result
+        expected.extend([2, 0xc4, 0x06]); // input: the diamond again
+        expected.push(0); // empty display: its result has no item here
+        assert_eq!(r.rest(), &expected[..]);
+    }
+
+    /// A recipe book entry written for a client: the stonecutter recipe `input` -> `result` (pinned item ids),
+    /// no group, no requirements, and the flags `0`.
+    fn book_add(entries: &[(i32, i32, i32)]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(entries.len() as i32);
+        for &(id, input, result) in entries {
+            w.varint(id);
+            w.varint(3);
+            w.varint(4);
+            w.varint(input);
+            w.varint(4);
+            w.varint(result);
+            w.varint(0);
+            w.varint(0);
+            w.varint(0);
+            w.bool(false);
+            w.i8(0);
+        }
+        w.bool(false);
+        w.data
+    }
+
+    /// `book_add`'s one stonecutter entry (id 1, planks to planks) with the requirements `requirements` writes
+    /// (the list's length first).
+    fn book_add_with(requirements: impl FnOnce(&mut Writer)) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.varint(1);
+        w.varint(1);
+        w.varint(3);
+        w.varint(4);
+        w.varint(63);
+        w.varint(4);
+        w.varint(63);
+        w.varint(0);
+        w.varint(0);
+        w.varint(0);
+        w.bool(true);
+        requirements(&mut w);
+        w.i8(0);
+        w.bool(false);
+        w.data
+    }
+
+    /// The same entry with requirements that are lists of items.
+    fn book_add_requirements(requirements: &[&[i32]]) -> Vec<u8> {
+        book_add_with(|w| {
+            w.varint(requirements.len() as i32);
+            for items in requirements {
+                w.varint(items.len() as i32 + 1);
+                items.iter().for_each(|&i| w.varint(i));
+            }
+        })
+    }
+
+    fn book_down(version: ServerVersion, payload: &[u8]) -> Option<Vec<u8>> {
+        match down(
+            version.ids().unwrap(),
+            State::Play,
+            packet_ids::play::clientbound::RECIPE_BOOK_ADD,
+            payload,
+        )
+        .unwrap()
+        {
+            Sent::Rewritten(b) => Some(b),
+            Sent::Dropped => None,
+            Sent::AsIs => panic!("untouched"),
+        }
+    }
+
+    /// 1.21.8 (item display type 2): the recipe showing cinnabar (pinned 40, no counterpart and no stand-in) is
+    /// left out and the count follows; the planks recipe keeps its own number (pinned 63, 36 there).
+    #[test]
+    fn a_recipe_with_an_item_1_21_8_lacks_is_left_out_of_the_book() {
+        let sent = book_down(ServerVersion::V1_21_8, &book_add(&[(1, 1, 40), (2, 1, 63)])).unwrap();
+        // one entry: id 2, stonecutter, item 1, item 36, no group, category 0, no requirements, flags 0, no replace
+        assert_eq!(sent, [1, 2, 3, 2, 1, 2, 36, 0, 0, 0, 0, 0, 0]);
+        // Only entries with a missing item and no replacement: nothing to send.
+        assert_eq!(
+            book_down(ServerVersion::V1_21_8, &book_add(&[(1, 40, 1)])),
+            None
+        );
+    }
+
+    /// An ingredient of the "craftable" filter whose items the client all lacks (pinned 40, cinnabar) would be
+    /// written as an empty list, and 1.21.2 / 1.21.3 crash on it (tested on 1.21.8's ids): the entry is left out. One with an item left
+    /// keeps only that item.
+    #[test]
+    fn an_entry_with_an_ingredient_no_item_of_which_the_client_has_is_left_out() {
+        let version = ServerVersion::V1_21_8;
+        assert_eq!(
+            book_down(version, &book_add_requirements(&[&[63], &[40]])),
+            None
+        );
+        let sent = book_down(version, &book_add_requirements(&[&[40, 63]])).unwrap();
+        // ... has requirements (1), one ingredient (1) of one item (2), its id, flags 0, no replace (0)
+        let tail = &sent[sent.len() - 6..];
+        assert_eq!(tail, [1, 1, 2, 36, 0, 0], "{sent:?}");
+    }
+
+    /// An explicit "craftable" ingredient names only the items the client has as they are. A stand-in (pinned
+    /// poplar planks, 72, shown as birch planks) would let the client count birch planks the server's recipe does
+    /// not take, and show the recipe as craftable.
+    #[test]
+    fn a_recipe_book_ingredient_names_no_stand_in() {
+        let sent = book_down(ServerVersion::V1_21_8, &book_add_requirements(&[&[63, 72]])).unwrap();
+        // ... has requirements (1), one ingredient (1) of one item (2), planks (36), flags 0, no replace (0)
+        let tail = &sent[sent.len() - 6..];
+        assert_eq!(tail, [1, 1, 2, 36, 0, 0], "{sent:?}");
+    }
+
+    /// 1.21.8 is shown pinned oak planks (63) as themselves and poplar planks (72) as a stand-in; the pinned
+    /// version is shown every item as itself.
+    #[test]
+    fn an_older_client_is_shown_an_item_as_itself_or_not() {
+        assert!(ServerVersion::V1_21_8.shows_item(63));
+        assert!(!ServerVersion::V1_21_8.shows_item(72));
+        assert!(ServerVersion::Current.shows_item(72));
+    }
+
+    /// A tag ingredient of the "craftable" filter that holds no item the client has (the session saw the item tags
+    /// of `update_tags`) is the same empty ingredient: the entry is left out; a tag with an item stays.
+    #[test]
+    fn an_entry_with_a_tag_ingredient_the_client_has_nothing_in_is_left_out() {
+        let s = ClientSession::new(ServerVersion::V1_21_8);
+        s.writing
+            .store(to_u8(State::Configuration), Ordering::Release);
+        let tags = configuration::Clientbound::UpdateTags(configuration::UpdateTags {
+            registries: vec![configuration::RegistryTags {
+                registry: "minecraft:item".into(),
+                tags: vec![
+                    configuration::TagEntry {
+                        name: "minecraft:poplar_logs".into(),
+                        ids: vec![40],
+                    },
+                    configuration::TagEntry {
+                        name: "minecraft:planks".into(),
+                        ids: vec![63],
+                    },
+                ],
+            }],
+        })
+        .encode();
+        s.clientbound(&tags).unwrap().unwrap();
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let book = |name: &str| {
+            let payload = book_add_with(|w| {
+                w.varint(1);
+                w.varint(0);
+                w.string(name);
+            });
+            s.clientbound(&body(
+                packet_ids::play::clientbound::RECIPE_BOOK_ADD,
+                &payload,
+            ))
+            .unwrap()
+        };
+        assert_eq!(book("minecraft:poplar_logs"), None);
+        assert!(book("minecraft:planks").is_some());
+    }
+
+    /// A tag-less list of items in a display reaches 1.21.2 to 26.1 as a composite of item displays; the
+    /// item it lacks (pinned 40, cinnabar) went out as the id -1, which the client refuses ("No value with id -1").
+    #[test]
+    fn an_item_list_display_leaves_out_the_items_an_older_client_lacks() {
+        let list = |items: &[i32]| {
+            let mut w = Writer::new();
+            w.varint(1);
+            w.varint(7);
+            // stonecutter: the input is a list of items (type 6), the result planks, no station
+            w.varint(3);
+            w.varint(6);
+            w.varint(items.len() as i32 + 1);
+            items.iter().for_each(|&i| w.varint(i));
+            w.varint(4);
+            w.varint(63);
+            w.varint(0);
+            w.varint(0);
+            w.varint(0);
+            w.bool(false);
+            w.i8(0);
+            w.bool(false);
+            w.data
+        };
+        // 1.21.8: composite 7 of one item display (2): planks 36 stays, the missing item is not listed
+        let sent = book_down(ServerVersion::V1_21_8, &list(&[63, 40])).unwrap();
+        assert_eq!(sent, [1, 7, 3, 7, 1, 2, 36, 2, 36, 0, 0, 0, 0, 0, 0]);
+        // 26.1.2 (composite 9, item 4)
+        let sent = book_down(ServerVersion::V26_1, &list(&[40, 63])).unwrap();
+        assert_eq!(sent, [1, 7, 3, 10, 1, 4, 36, 4, 36, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// 26.1.2 (item display type 4) numbers items as in the registry report of 26.1.2: planks 36, cinnabar absent.
+    /// The ghost recipe of a missing item is not sent.
+    #[test]
+    fn a_recipe_with_an_item_26_1_lacks_is_left_out_of_book_and_ghost() {
+        let sent = book_down(ServerVersion::V26_1, &book_add(&[(1, 40, 63), (2, 1, 63)])).unwrap();
+        assert_eq!(sent, [1, 2, 3, 4, 1, 4, 36, 0, 0, 0, 0, 0, 0]);
+        let ghost = |result: i32| {
+            let mut w = Writer::new();
+            w.varint(7);
+            w.varint(3);
+            w.varint(0);
+            w.varint(4);
+            w.varint(result);
+            w.varint(0);
+            down(
+                ServerVersion::V26_1.ids().unwrap(),
+                State::Play,
+                packet_ids::play::clientbound::PLACE_GHOST_RECIPE,
+                &w.data,
+            )
+            .unwrap()
+        };
+        assert!(matches!(ghost(40), Sent::Dropped));
+        assert!(matches!(ghost(63), Sent::Rewritten(_)));
+    }
+
+    /// 1.21.2 to 1.21.11 know eight slot display types, numbered otherwise than the pinned eleven: the types
+    /// are renumbered, the three they lack show what they wrap, and the trim pattern is a display through 1.21.4.
+    /// Expected ids are read off the `slot_display` registry reports of 1.21.4 and 1.21.8.
+    #[test]
+    fn slot_displays_of_1_21_2_to_1_21_11_use_their_own_type_ids() {
+        use crate::packets::recipes::{SlotDisplay as D, TrimPattern};
+        let write = |version: ServerVersion, d: &D| {
+            let mut w = Writer::new();
+            let _down = ids::renumbering(version.ids().unwrap(), Way::Down);
+            d.write(&mut w);
+            w.data
+        };
+        let b = |d: D| Box::new(d);
+        let v8 = |d: &D| write(ServerVersion::V1_21_8, d);
+        assert_eq!(v8(&D::Empty), [0]);
+        assert_eq!(v8(&D::AnyFuel), [1]);
+        assert_eq!(v8(&D::Composite(vec![D::Empty, D::AnyFuel])), [7, 2, 0, 1]);
+        let mut tag = vec![4, 16];
+        tag.extend(b"minecraft:planks");
+        assert_eq!(
+            v8(&D::Tag(crate::packets::recipes::HolderSet::Tag(
+                "minecraft:planks".into()
+            ))),
+            tag
+        );
+        // Without with_any_potion, only_with_component and dyed: what they wrap (the target of a dye).
+        assert_eq!(v8(&D::WithAnyPotion(b(D::AnyFuel))), [1]);
+        assert_eq!(v8(&D::OnlyWithComponent(b(D::Empty), 5)), [0]);
+        assert_eq!(
+            v8(&D::Dyed {
+                dye: b(D::Empty),
+                target: b(D::AnyFuel)
+            }),
+            [1]
+        );
+        assert_eq!(
+            v8(&D::WithRemainder {
+                input: b(D::Empty),
+                remainder: b(D::AnyFuel)
+            }),
+            [6, 0, 1]
+        );
+        let trim = D::SmithingTrim {
+            base: b(D::Empty),
+            material: b(D::AnyFuel),
+            pattern: TrimPattern::Direct {
+                asset: "a:b".into(),
+                description: horizon_core::nbt::Tag::String("T".into()),
+                decal: true,
+            },
+        };
+        // 1.21.5 and later: type 5, base, material, then a holder (0, then the direct pattern).
+        let mut expected = vec![5, 0, 1, 0, 3];
+        expected.extend(b"a:b");
+        expected.extend([8, 0, 1, b'T', 1]);
+        assert_eq!(v8(&trim), expected);
+        // Through 1.21.4 a trim display names its template, not its pattern: the client is shown the base.
+        assert_eq!(write(ServerVersion::V1_21_4, &trim), [0]);
+        // 26.1 and 26.2 number them as the pinned version does.
+        assert_eq!(
+            write(ServerVersion::V26_2, &D::WithAnyPotion(b(D::AnyFuel))),
+            [2, 1]
+        );
+    }
 
     /// #15138: a 26.2 client is offered `minecraft:core` 26.2 (so it loads its own registry data), its
     /// answer reaches the server as the pinned pack, and its biome registry loses `dappled_forest`.
@@ -1452,6 +2294,223 @@ mod tests {
     }
 
     #[test]
+    fn clients_without_a_core_pack_get_legacy_dimension_fields() {
+        use packet_ids::configuration::clientbound as cfg_cb;
+
+        let mut w = Writer::new();
+        configuration::RegistryData::write(
+            &configuration::RegistryData {
+                registry: "minecraft:dimension_type".into(),
+                entries: vec![configuration::RegistryEntry {
+                    id: "minecraft:custom_nether".into(),
+                    data: Some(horizon_core::nbt::Tag::compound([
+                        (
+                            "attributes",
+                            horizon_core::nbt::Tag::compound([(
+                                "minecraft:gameplay/water_evaporates",
+                                horizon_core::nbt::Tag::Byte(1),
+                            )]),
+                        ),
+                        ("skybox", horizon_core::nbt::Tag::String("none".into())),
+                    ])),
+                }],
+            },
+            &mut w,
+        );
+        for version in [ServerVersion::V1_20_2, ServerVersion::V1_20_3] {
+            let s = ClientSession::new(version);
+            s.writing
+                .store(to_u8(State::Configuration), Ordering::Release);
+            let sent = s
+                .clientbound(&body(cfg_cb::REGISTRY_DATA, &w.data))
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&sent);
+            assert_eq!(
+                r.varint().unwrap(),
+                version
+                    .clientbound_id_down(State::Configuration, cfg_cb::REGISTRY_DATA)
+                    .unwrap()
+            );
+            let registry = configuration::RegistryData::read(&mut r).unwrap();
+            let data = registry.entries[0].data.as_ref().unwrap();
+            assert_eq!(
+                data.get("ultrawarm"),
+                Some(&horizon_core::nbt::Tag::Byte(1))
+            );
+            assert_eq!(data.get("natural"), Some(&horizon_core::nbt::Tag::Byte(0)));
+            assert_eq!(
+                data.get("piglin_safe"),
+                Some(&horizon_core::nbt::Tag::Byte(0))
+            );
+            assert_eq!(
+                data.get("has_raids"),
+                Some(&horizon_core::nbt::Tag::Byte(1))
+            );
+            assert_eq!(
+                data.get("bed_works"),
+                Some(&horizon_core::nbt::Tag::Byte(1))
+            );
+            assert_eq!(
+                data.get("respawn_anchor_works"),
+                Some(&horizon_core::nbt::Tag::Byte(0))
+            );
+            assert_eq!(
+                data.get("effects"),
+                Some(&horizon_core::nbt::Tag::String(
+                    "minecraft:the_nether".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn the_current_client_keeps_its_core_pack() {
+        use packet_ids::configuration::clientbound as cfg_cb;
+
+        let mut w = Writer::new();
+        configuration::SelectKnownPacks::write(
+            &configuration::SelectKnownPacks {
+                packs: vec![configuration::KnownPack {
+                    namespace: "minecraft".into(),
+                    id: "core".into(),
+                    version: crate::GAME_VERSION.into(),
+                }],
+            },
+            &mut w,
+        );
+        let s = ClientSession::new(ServerVersion::Current);
+        s.writing
+            .store(to_u8(State::Configuration), Ordering::Release);
+        let sent = s
+            .clientbound(&body(cfg_cb::SELECT_KNOWN_PACKS, &w.data))
+            .unwrap()
+            .unwrap();
+        let mut r = Reader::new(&sent);
+        assert_eq!(r.varint().unwrap(), cfg_cb::SELECT_KNOWN_PACKS);
+        assert_eq!(
+            configuration::SelectKnownPacks::read(&mut r).unwrap(),
+            configuration::SelectKnownPacks {
+                packs: vec![configuration::KnownPack {
+                    namespace: "minecraft".into(),
+                    id: "core".into(),
+                    version: crate::GAME_VERSION.into(),
+                }],
+            }
+        );
+    }
+
+    /// An old client's advancements reach the icon renumbering through the session, with the layout switch off.
+    #[test]
+    fn an_old_clients_advancement_icon_is_renumbered_through_the_session() {
+        let s = ClientSession::new(ServerVersion::V1_21_1);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let mut w = Writer::new();
+        w.bool(true);
+        w.varint(1);
+        w.string("minecraft:a");
+        w.bool(false);
+        w.bool(true);
+        w.nbt(&horizon_core::nbt::Tag::String("T".into()));
+        w.nbt(&horizon_core::nbt::Tag::String("D".into()));
+        // Cinnabar (pinned 40) has no 1.21.1 counterpart: a barrier.
+        crate::item::Template::write(&crate::item::Stack::new(40, 1), &mut w);
+        w.varint(0);
+        w.i32(0);
+        w.varint(0);
+        w.bool(false);
+        w.f32(0.0);
+        w.f32(0.0);
+        w.varint(0);
+        w.varint(0);
+        w.bool(true);
+        let out = s
+            .clientbound(&body(
+                packet_ids::play::clientbound::UPDATE_ADVANCEMENTS,
+                &w.data,
+            ))
+            .unwrap()
+            .unwrap();
+        let mut r = Reader::new(&out);
+        r.varint().unwrap();
+        r.bool().unwrap();
+        r.varint().unwrap();
+        r.string(64).unwrap();
+        r.bool().unwrap();
+        r.bool().unwrap();
+        r.nbt().unwrap();
+        r.nbt().unwrap();
+        let icon = [(); 2].map(|_| r.varint().unwrap());
+        assert_eq!(icon, [1, 443]);
+    }
+
+    #[test]
+    fn a_1_21_4_advancement_title_takes_the_old_spelling_through_the_session() {
+        use horizon_core::nbt::Tag;
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let styled = Tag::compound([
+            ("text", Tag::String("goal".into())),
+            (
+                "click_event",
+                Tag::compound([
+                    ("action", Tag::String("open_url".into())),
+                    ("url", Tag::String("https://example.com".into())),
+                ]),
+            ),
+        ]);
+        let mut w = Writer::new();
+        w.bool(true);
+        w.varint(1);
+        w.string("minecraft:a");
+        w.bool(false);
+        w.bool(true);
+        w.nbt(&styled);
+        w.nbt(&Tag::String("D".into()));
+        crate::item::Template::write(&crate::item::Stack::new(1, 1), &mut w);
+        w.varint(0);
+        w.i32(0);
+        w.varint(0);
+        w.bool(false);
+        w.f32(0.0);
+        w.f32(0.0);
+        w.varint(0);
+        w.varint(0);
+        w.bool(true);
+        let out = s
+            .clientbound(&body(
+                packet_ids::play::clientbound::UPDATE_ADVANCEMENTS,
+                &w.data,
+            ))
+            .unwrap()
+            .unwrap();
+        let mut r = Reader::new(&out);
+        r.varint().unwrap();
+        r.bool().unwrap();
+        r.varint().unwrap();
+        r.string(64).unwrap();
+        r.bool().unwrap();
+        r.bool().unwrap();
+        let title = r.nbt().unwrap();
+        assert!(title.get("clickEvent").is_some(), "{title:?}");
+        assert!(title.get("click_event").is_none(), "{title:?}");
+        r.nbt().unwrap();
+        // The icon template: count, item, added and removed component counts.
+        for _ in 0..4 {
+            r.varint().unwrap();
+        }
+        r.varint().unwrap();
+        r.i32().unwrap();
+        r.f32().unwrap();
+        r.f32().unwrap();
+        r.varint().unwrap();
+        r.bool().unwrap();
+        r.varint().unwrap();
+        r.varint().unwrap();
+        assert_eq!(r.remaining(), 0, "the show flag is stripped");
+    }
+
+    #[test]
     fn an_effect_an_older_client_lacks_is_not_sent() {
         let s = ClientSession::new(ServerVersion::V1_21_1);
         s.writing.store(to_u8(State::Play), Ordering::Release);
@@ -1472,6 +2531,32 @@ mod tests {
             play::Clientbound::RemoveMobEffect(play::RemoveMobEffect { id: 1, effect: 39 })
                 .encode();
         assert_eq!(s.clientbound(&removed).unwrap(), None);
+    }
+
+    /// A 1.21.3 client's move_vehicle is three doubles and two floats (vanilla's ServerboundMoveVehiclePacket,
+    /// read by hand): no on_ground byte, which 26.3's layout ends with.
+    #[test]
+    fn a_1_21_3_clients_move_vehicle_gets_the_on_ground_byte() {
+        let s = ClientSession::new(ServerVersion::V1_21_3);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        let old_id = ServerVersion::V1_21_3
+            .serverbound_id(State::Play, packet_ids::play::serverbound::MOVE_VEHICLE)
+            .unwrap();
+        let mut w = Writer::new();
+        for x in [1.5, -3.0, 4.5] {
+            w.f64(x);
+        }
+        w.f32(90.0);
+        w.f32(-10.0);
+        let (id, payload) = s.serverbound(old_id, w.data).unwrap().unwrap();
+        assert_eq!(id, packet_ids::play::serverbound::MOVE_VEHICLE);
+        match play::Serverbound::decode(id, &payload).unwrap() {
+            play::Serverbound::MoveVehicle(p) => {
+                assert_eq!(p.position, [1.5, -3.0, 4.5]);
+                assert_eq!((p.yaw, p.pitch, p.on_ground), (90.0, -10.0, true));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -1560,6 +2645,87 @@ mod tests {
     }
 
     #[test]
+    fn a_cooldown_for_a_1_21_1_client_takes_its_item_id_or_is_omitted() {
+        let s = ClientSession::new(ServerVersion::V1_21_1);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let send = |group: &str| {
+            let packet = play::Clientbound::Cooldown(play::Cooldown {
+                group: group.into(),
+                duration: 20,
+            });
+            s.clientbound(&packet.encode()).unwrap()
+        };
+        let sent = send("minecraft:ender_pearl").unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap(); // the packet id, in 1.21.1's numbering
+        assert_eq!(r.varint().unwrap(), 993);
+        assert_eq!(r.varint().unwrap(), 20);
+        assert_eq!(r.remaining(), 0);
+        // A group the client has no item for is omitted, not sent in the wrong layout.
+        assert!(send("minecraft:no_such_item").is_none());
+    }
+
+    #[test]
+    fn a_1_20_2_client_gets_its_own_menu_ids_in_open_screen() {
+        let s = ClientSession::new(ServerVersion::V1_20_2);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        for (pinned, older) in [(11, 10), (5, 5)] {
+            let packet = play::Clientbound::OpenScreen(play::OpenScreen {
+                container: 1,
+                menu: pinned,
+                title: horizon_core::nbt::Tag::String("Brewing Stand".into()),
+            });
+            let sent = s.clientbound(&packet.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap(); // the packet id, in 1.20.2's numbering
+            let open = play::OpenScreen::read(&mut r).unwrap();
+            assert_eq!(open.menu, older, "pinned menu {pinned}");
+            assert_eq!(open.container, 1);
+        }
+    }
+
+    #[test]
+    fn an_older_client_gets_only_the_brewing_stands_first_two_data_slots() {
+        use packet_ids::play::clientbound as cb;
+        let open = |s: &ClientSession, container: i32, menu: i32| {
+            let screen = play::Clientbound::OpenScreen(play::OpenScreen {
+                container,
+                menu,
+                title: horizon_core::nbt::Tag::String("Brewing Stand".into()),
+            });
+            s.clientbound(&screen.encode()).unwrap()
+        };
+        let data = |s: &ClientSession, container: i32, slot: i16| {
+            let mut w = Writer::new();
+            w.varint(container);
+            w.i16(slot);
+            w.i16(400);
+            s.clientbound(&body(cb::CONTAINER_SET_DATA, &w.data))
+                .unwrap()
+        };
+        let s = in_play();
+        assert!(open(&s, 3, BREWING_STAND_MENU).is_some());
+        // Brew time and fuel go; 26.3's total brew time and total fuel are left out.
+        assert!(data(&s, 3, 0).is_some());
+        assert!(data(&s, 3, 1).is_some());
+        assert_eq!(data(&s, 3, 2), None);
+        assert_eq!(data(&s, 3, 3), None);
+        // A furnace (14) has four slots in every release: all of them go.
+        assert!(open(&s, 4, 14).is_some());
+        assert!(data(&s, 4, 3).is_some());
+        // So do those of a container that is no longer the brewing stand.
+        assert!(data(&s, 3, 2).is_some());
+        // A 1.21.1 client (a byte window id) is cut the same way.
+        let old = ClientSession::new(ServerVersion::V1_21_1);
+        old.writing.store(to_u8(State::Play), Ordering::Release);
+        assert!(open(&old, 5, BREWING_STAND_MENU).is_some());
+        assert!(data(&old, 5, 1).is_some());
+        assert_eq!(data(&old, 5, 3), None);
+    }
+
+    #[test]
     fn packets_are_renumbered_both_ways_and_unknown_ones_dropped() {
         let s = in_play();
         // keep_alive: 26.3's clientbound 45 is 26.2's 44; serverbound 28 in both.
@@ -1591,6 +2757,92 @@ mod tests {
             Some((packet_ids::play::serverbound::PUNCH, Vec::new()))
         );
         assert_eq!(s.serverbound(63, vec![1]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_26_2_clients_respawn_has_its_game_types_as_bytes() {
+        let s = in_play();
+        let mut w = Writer::new();
+        w.varint(0);
+        w.string("minecraft:overworld");
+        w.i64(42);
+        // 26.3: the game type a VarInt, the previous one as id + 1 (0 for none).
+        w.varint(1);
+        w.varint(0);
+        w.bool(false);
+        w.bool(true);
+        w.bool(false);
+        w.varint(0);
+        w.varint(63);
+        w.i8(3);
+        let sent = s
+            .clientbound(&body(packet_ids::play::clientbound::RESPAWN, &w.data))
+            .unwrap()
+            .unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        let mut e = Writer::new();
+        e.varint(0);
+        e.string("minecraft:overworld");
+        e.i64(42);
+        e.u8(1);
+        e.u8(0xff);
+        e.bool(false);
+        e.bool(true);
+        e.bool(false);
+        e.varint(0);
+        e.varint(63);
+        e.i8(3);
+        assert_eq!(r.rest(), &e.data[..]);
+    }
+
+    #[test]
+    fn a_26_2_clients_stats_and_map_decorations_take_its_registry_ids() {
+        let s = in_play();
+        // custom stat bell_ring: 71 pinned, 70 in 26.2.
+        let sent = s
+            .clientbound(&body(
+                packet_ids::play::clientbound::AWARD_STATS,
+                &[1, 8, 71, 5],
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&sent[1..], &[1, 8, 70, 5]);
+        // A decoration 26.2 lacks (abandoned_camp, 35 pinned) is not drawn; banner_black (25) keeps its id.
+        let map = |kind: i32| {
+            play::Clientbound::MapItemData(play::MapItemData {
+                map_id: 1,
+                scale: 0,
+                locked: false,
+                decorations: Some(vec![play::MapDecoration {
+                    kind,
+                    x: 1,
+                    y: 2,
+                    rot: 3,
+                    name: None,
+                }]),
+                patch: None,
+            })
+            .encode()
+        };
+        let sent = s.clientbound(&map(25)).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        match play::MapItemData::read(&mut r) {
+            Ok(m) => assert_eq!(m.decorations.unwrap().len(), 1),
+            Err(e) => panic!("{e}"),
+        }
+        let sent = s.clientbound(&map(35)).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        assert_eq!(
+            play::MapItemData::read(&mut r)
+                .unwrap()
+                .decorations
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -1815,6 +3067,109 @@ mod tests {
         );
     }
 
+    /// A pig's saddle reaches a client through 1.21.4 as the boolean that release reads (17), after the set_equipment
+    /// whose only slot, the saddle, it has no slot for (so nothing else is sent). A 1.21.5 client gets the slot itself.
+    #[test]
+    fn a_saddle_reaches_a_client_through_1_21_4_as_the_boolean_it_reads() {
+        use crate::adapter::pinned_ids::entity_type as entity;
+        use crate::item::Stack;
+        let add = play::Clientbound::AddEntity(play::AddEntity {
+            id: 42,
+            uuid: 7,
+            kind: entity::PIG,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        });
+        let saddle = play::Clientbound::SetEquipment(play::SetEquipment {
+            id: 42,
+            slots: vec![(7, Some(Stack::new(1, 1)))],
+        });
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        s.clientbound(&add.encode()).unwrap().unwrap();
+        // Entity 42 as a VarInt, boolean 17 (serializer 8) set to true, the end of the list.
+        let mapped = ServerVersion::V1_21_4
+            .clientbound_id_down(State::Play, packet_ids::play::clientbound::SET_ENTITY_DATA)
+            .unwrap();
+        assert_eq!(
+            s.clientbound_all(&saddle.encode()).unwrap(),
+            [body(mapped, &[0x2a, 0x11, 0x08, 0x01, 0xff])]
+        );
+        let s = ClientSession::new(ServerVersion::V1_21_5);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        s.clientbound(&add.encode()).unwrap().unwrap();
+        assert_eq!(s.clientbound_all(&saddle.encode()).unwrap().len(), 1);
+    }
+
+    /// A horse's saddle reaches a client through 1.21.4 as bit 4 of its flags byte (index 17), after the set_equipment
+    /// (which has no saddle slot for it), and stays through a later flags update; a new add_entity of the same id
+    /// (a level change) starts without it.
+    #[test]
+    fn a_horses_saddle_stays_a_flags_bit_for_a_client_through_1_21_4() {
+        use crate::adapter::pinned_ids::entity_type as entity;
+        use crate::item::Stack;
+        let add = play::Clientbound::AddEntity(play::AddEntity {
+            id: 42,
+            uuid: 7,
+            kind: entity::HORSE,
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        })
+        .encode();
+        let flags = |value: i8| {
+            play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 42,
+                // 26.3's index of the horse flags: 26.1 inserted a second AgeableMob boolean before it (17 in 1.21.4).
+                values: vec![(18, serializer::BYTE, Value::Byte(value))],
+            })
+            .encode()
+        };
+        let saddle = |item: Option<Stack>| {
+            play::Clientbound::SetEquipment(play::SetEquipment {
+                id: 42,
+                slots: vec![(7, item)],
+            })
+            .encode()
+        };
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        s.clientbound(&add).unwrap().unwrap();
+        // The byte before the list's end marker (0xff) is the flags.
+        let flags_of = |sent: &[u8]| sent[sent.len() - 2];
+        // Entity 42 as a VarInt, index 17 (0x11), the byte serializer (0), the saddle bit, the end.
+        let mapped = ServerVersion::V1_21_4
+            .clientbound_id_down(State::Play, packet_ids::play::clientbound::SET_ENTITY_DATA)
+            .unwrap();
+        assert_eq!(
+            s.clientbound_all(&saddle(Some(Stack::new(1, 1)))).unwrap(),
+            [body(mapped, &[0x2a, 0x11, 0x00, 0x04, 0xff])]
+        );
+        // A later update of the flags (tamed, 2) keeps the saddle bit.
+        let sent = s.clientbound(&flags(2)).unwrap().unwrap();
+        assert_eq!(flags_of(&sent), 2 | 4);
+        // Taking the saddle off clears the bit and keeps the tamed one.
+        assert_eq!(
+            s.clientbound_all(&saddle(None)).unwrap(),
+            [body(mapped, &[0x2a, 0x11, 0x00, 0x02, 0xff])]
+        );
+        // Saddled again, then the entity is added again (a level change): no saddle until the next equipment.
+        s.clientbound_all(&saddle(Some(Stack::new(1, 1)))).unwrap();
+        s.clientbound(&add).unwrap().unwrap();
+        let sent = s.clientbound(&flags(2)).unwrap().unwrap();
+        assert_eq!(flags_of(&sent), 2);
+    }
+
     /// set_equipment with a saddle is read back and written again in the client's ids for clients through
     /// 1.21.6 (they have no saddle slot): its enchantments are renumbered once, not twice.
     #[test]
@@ -1871,6 +3226,275 @@ mod tests {
         // registry_data: 7 in 1.21.1, sent as it is.
         assert_eq!(sent, body(7, &again));
         assert_eq!(down(2), Some(2));
+    }
+
+    /// A session of `version` in play after the server sent each of `registries` (name, entries by pinned id).
+    fn with_registries(version: ServerVersion, registries: &[(&str, &[&str])]) -> ClientSession {
+        let s = ClientSession::new(version);
+        s.writing
+            .store(to_u8(State::Configuration), Ordering::Release);
+        for (name, entries) in registries {
+            let mut w = Writer::new();
+            configuration::RegistryData::write(
+                &configuration::RegistryData {
+                    registry: (*name).into(),
+                    entries: entries
+                        .iter()
+                        .map(|n| configuration::RegistryEntry {
+                            id: (*n).into(),
+                            data: None,
+                        })
+                        .collect(),
+                },
+                &mut w,
+            );
+            s.clientbound(&body(
+                packet_ids::configuration::clientbound::REGISTRY_DATA,
+                &w.data,
+            ))
+            .unwrap();
+        }
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        s
+    }
+
+    /// The cat and frog variants of 26.3's registries are numbered by file name. 1.20.5 to 1.21.4 have both
+    /// registries built in (no registry_data is sent, they are in the release's `ABSENT`) and number them in
+    /// `CatVariants` / `FrogVariants` order: the vanilla `registries.json` reports of 1.20.6, 1.21.1, 1.21.3 and 1.21.4
+    /// all list tabby, black, red, siamese, british_shorthair, calico, persian, ragdoll, white, jellie, all_black and
+    /// temperate, warm, cold. A warm frog (pinned 2) was read as cold and every cat as another coat.
+    #[test]
+    fn a_cat_or_frog_variant_takes_the_built_in_number_of_a_client_through_1_21_4() {
+        const CATS: [&str; 11] = [
+            "minecraft:all_black",
+            "minecraft:black",
+            "minecraft:british_shorthair",
+            "minecraft:calico",
+            "minecraft:jellie",
+            "minecraft:persian",
+            "minecraft:ragdoll",
+            "minecraft:red",
+            "minecraft:siamese",
+            "minecraft:tabby",
+            "minecraft:white",
+        ];
+        const FROGS: [&str; 3] = ["minecraft:cold", "minecraft:temperate", "minecraft:warm"];
+        let registries: [(&str, &[&str]); 2] = [
+            ("minecraft:cat_variant", &CATS),
+            ("minecraft:frog_variant", &FROGS),
+        ];
+        let tail = |s: &ClientSession, kind, id| {
+            let data = play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 9,
+                values: vec![(22, kind, Value::Id(id))],
+            })
+            .encode();
+            let sent = s.clientbound(&data).unwrap().unwrap();
+            sent[sent.len() - 2..].to_vec()
+        };
+        for version in [
+            ServerVersion::V1_20_6,
+            ServerVersion::V1_21_1,
+            ServerVersion::V1_21_3,
+            ServerVersion::V1_21_4,
+        ] {
+            let s = with_registries(version, &registries);
+            // cold, temperate, warm -> 2, 0, 1
+            for (pinned, own) in [(0, 2), (1, 0), (2, 1)] {
+                assert_eq!(
+                    tail(&s, serializer::FROG_VARIANT, pinned),
+                    [own, 0xff],
+                    "frog {pinned} {version:?}"
+                );
+            }
+            // all_black, red, tabby, white -> 10, 2, 0, 8
+            for (pinned, own) in [(0, 10), (7, 2), (9, 0), (10, 8)] {
+                assert_eq!(
+                    tail(&s, serializer::CAT_VARIANT, pinned),
+                    [own, 0xff],
+                    "cat {pinned} {version:?}"
+                );
+            }
+        }
+        // 1.21.5 synchronises both registries: the server's numbering stands.
+        let s = with_registries(ServerVersion::V1_21_5, &registries);
+        assert_eq!(tail(&s, serializer::FROG_VARIANT, 2), [2, 0xff]);
+        assert_eq!(tail(&s, serializer::CAT_VARIANT, 9), [9, 0xff]);
+    }
+
+    /// `LevelEvent` 1010 (`JUKEBOX_SONG`'s start) carries the song's id: the registry id of a 1.21 to 26.1 client's
+    /// `jukebox_song` registry, which lacks `bounce` (and for 1.21.1 to 1.21.6 `lava_chicken` and `tears`) and so
+    /// numbers the entries after it one lower; the record item's id for 1.20.5/1.20.6, whose `LevelEventHandler`
+    /// still reads `Item.byId(data)` (the registry came with 1.21). Item ids from the 1.20.6 `registries.json`.
+    #[test]
+    fn a_jukebox_song_event_names_the_song_or_record_the_client_numbers() {
+        let songs: &[&str] = &[
+            "minecraft:11",
+            "minecraft:bounce",
+            "minecraft:cat",
+            "minecraft:creator",
+            "minecraft:relic",
+        ];
+        let event = |s: &ClientSession, kind, data| {
+            let packet = play::Clientbound::LevelEvent(play::LevelEvent {
+                kind,
+                pos: [1, 2, 3],
+                data,
+                global: false,
+            })
+            .encode();
+            let sent = s.clientbound(&packet).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap();
+            let _kind = r.i32().unwrap();
+            let _pos = crate::buf::Pos::read(&mut r).unwrap();
+            r.i32().unwrap()
+        };
+        for version in [ServerVersion::V1_21_1, ServerVersion::V1_21_8] {
+            let s = with_registries(version, &[("minecraft:jukebox_song", songs)]);
+            assert_eq!(event(&s, 1010, 0), 0, "{version:?}");
+            assert_eq!(event(&s, 1010, 2), 1, "cat {version:?}");
+            assert_eq!(event(&s, 1010, 4), 3, "relic {version:?}");
+            // Other events keep their data.
+            assert_eq!(event(&s, 1011, 4), 4, "{version:?}");
+        }
+        // 26.2 lacks nothing.
+        let s = with_registries(ServerVersion::V26_2, &[("minecraft:jukebox_song", songs)]);
+        assert_eq!(event(&s, 1010, 4), 4);
+        let s = with_registries(ServerVersion::V1_20_6, &[("minecraft:jukebox_song", songs)]);
+        assert_eq!(event(&s, 1010, 0), 1178, "music_disc_11");
+        assert_eq!(event(&s, 1010, 2), 1169, "music_disc_cat");
+        assert_eq!(event(&s, 1010, 4), 1181, "music_disc_relic");
+        // creator is no disc of 1.20.6: it plays nothing (the first item, air).
+        assert_eq!(event(&s, 1010, 3), 0);
+        assert_eq!(event(&s, 1011, 4), 4);
+    }
+
+    /// 26.3 numbers `instrument` by file name (admire, call, dream, feel, ponder, seek, sing, yearn). 1.20.5 to 1.21.1
+    /// have the registry built in, in the order of their `registries.json` reports (ponder, sing, seek, feel, admire,
+    /// call, yearn, dream), and no registry_data is sent: a goat horn's `instrument` component named the wrong horn.
+    #[test]
+    fn a_goat_horn_names_the_instrument_a_client_through_1_21_1_numbers() {
+        use crate::item::{Component, Stack, component};
+        const INSTRUMENTS: [&str; 8] = [
+            "minecraft:admire_goat_horn",
+            "minecraft:call_goat_horn",
+            "minecraft:dream_goat_horn",
+            "minecraft:feel_goat_horn",
+            "minecraft:ponder_goat_horn",
+            "minecraft:seek_goat_horn",
+            "minecraft:sing_goat_horn",
+            "minecraft:yearn_goat_horn",
+        ];
+        for version in [ServerVersion::V1_20_6, ServerVersion::V1_21_1] {
+            let s = with_registries(version, &[("minecraft:instrument", &INSTRUMENTS)]);
+            let mut horn = Stack::new(1050, 1);
+            horn.added
+                .push((component::INSTRUMENT, Component::Instrument(0)));
+            let mut yearn = Stack::new(1050, 1);
+            yearn
+                .added
+                .push((component::INSTRUMENT, Component::Instrument(7)));
+            let p = play::Clientbound::SetEquipment(play::SetEquipment {
+                id: 4,
+                slots: vec![(1, Some(horn)), (0, Some(yearn))],
+            });
+            let sent = s.clientbound(&p.encode()).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap();
+            assert_eq!(r.varint().unwrap(), 4);
+            let _up = ids::renumbering(version.ids().unwrap(), Way::Up);
+            assert_eq!(r.u8().unwrap(), 1 | 0x80);
+            let admire = crate::item::Slot::read(&mut r).unwrap().unwrap();
+            assert_eq!(r.u8().unwrap(), 0);
+            let yearn = crate::item::Slot::read(&mut r).unwrap().unwrap();
+            // admire is 4 and yearn 6 in the client's order (the component is the id plus one on the wire).
+            assert_eq!(
+                admire.component(component::INSTRUMENT),
+                Some(&Component::Instrument(4)),
+                "{version:?}"
+            );
+            assert_eq!(
+                yearn.component(component::INSTRUMENT),
+                Some(&Component::Instrument(6)),
+                "{version:?}"
+            );
+        }
+        // A client of 1.21.3 synchronises the registry: the server's numbering stands.
+        let s = with_registries(
+            ServerVersion::V1_21_3,
+            &[("minecraft:instrument", &INSTRUMENTS)],
+        );
+        let mut horn = Stack::new(1050, 1);
+        horn.added
+            .push((component::INSTRUMENT, Component::Instrument(4)));
+        let p = play::Clientbound::SetEquipment(play::SetEquipment {
+            id: 4,
+            slots: vec![(0, Some(horn))],
+        });
+        let sent = s.clientbound(&p.encode()).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap();
+        r.varint().unwrap();
+        r.u8().unwrap();
+        let _up = ids::renumbering(ServerVersion::V1_21_3.ids().unwrap(), Way::Up);
+        let horn = crate::item::Slot::read(&mut r).unwrap().unwrap();
+        assert_eq!(
+            horn.component(component::INSTRUMENT),
+            Some(&Component::Instrument(4))
+        );
+    }
+
+    /// The enchanting table's data slots 4 to 6 hold the registry id of the enchantment each offer's clue shows
+    /// (`EnchantmentMenu.enchantClue`, -1 for none), 7 to 9 the levels: the ids are the client's own numbering.
+    #[test]
+    fn an_enchanting_table_clue_names_the_enchantment_the_client_numbers() {
+        use packet_ids::play::clientbound as cb;
+        let enchantments: &[&str] = &[
+            "minecraft:aqua_affinity",
+            "minecraft:lunge",
+            "minecraft:mending",
+        ];
+        let data = |s: &ClientSession, container: i32, slot: i16, value: i16| {
+            let mut w = Writer::new();
+            w.varint(container);
+            w.i16(slot);
+            w.i16(value);
+            let sent = s
+                .clientbound(&body(cb::CONTAINER_SET_DATA, &w.data))
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&sent[sent.len() - 4..]);
+            (r.i16().unwrap(), r.i16().unwrap())
+        };
+        let open = |s: &ClientSession, container: i32, menu: i32| {
+            let screen = play::Clientbound::OpenScreen(play::OpenScreen {
+                container,
+                menu,
+                title: horizon_core::nbt::Tag::String("Enchant".into()),
+            });
+            s.clientbound(&screen.encode()).unwrap().unwrap();
+        };
+        for (version, mending, aqua) in [
+            (ServerVersion::V1_21_1, 1, 0),
+            (ServerVersion::V1_20_6, 40, 6),
+        ] {
+            let s = with_registries(version, &[("minecraft:enchantment", enchantments)]);
+            open(&s, 3, ENCHANTMENT_MENU);
+            assert_eq!(data(&s, 3, 4, 2), (4, mending), "{version:?}");
+            assert_eq!(data(&s, 3, 6, 0), (6, aqua), "{version:?}");
+            // lunge is no enchantment of these releases: no clue.
+            assert_eq!(data(&s, 3, 5, 1), (5, -1), "{version:?}");
+            // No offer, the cost and the level are not ids.
+            assert_eq!(data(&s, 3, 4, -1), (4, -1), "{version:?}");
+            assert_eq!(data(&s, 3, 0, 2), (0, 2), "{version:?}");
+            assert_eq!(data(&s, 3, 7, 2), (7, 2), "{version:?}");
+            // Another menu's data is its own.
+            open(&s, 4, 14);
+            assert_eq!(data(&s, 4, 4, 2), (4, 2), "{version:?}");
+            assert_eq!(data(&s, 3, 4, 2), (4, 2), "{version:?} closed");
+        }
     }
 
     /// A 1.21.3 session in play that was sent teleport 1 to (100.5, 46, 100.5), yaw 180, pitch 0.
@@ -2003,6 +3627,72 @@ mod tests {
         assert_eq!(accept(2), ([11.0, -58.0, 13.0], 100.0, 30.0));
         // An unknown id: where the client last was.
         assert_eq!(accept(7), ([11.0, -58.0, 13.0], 100.0, 30.0));
+    }
+
+    /// A client that never accepts gets only its last 64 teleports remembered, but accepting the last
+    /// one still lands where all of them, applied in order, put it (an old client applies each).
+    #[test]
+    fn a_teleport_let_go_of_still_counts_for_the_relative_ones_after_it() {
+        use play::relative as rel;
+        let s = in_play();
+        let teleport = |id: i32, position: [f64; 3], yaw: f32, relatives: i32| {
+            let p = play::Clientbound::PlayerPosition(play::PlayerPosition {
+                teleport: id,
+                position,
+                delta: [0.0; 3],
+                yaw,
+                pitch: 0.0,
+                relatives,
+            });
+            s.clientbound(&p.encode()).unwrap().unwrap();
+        };
+        teleport(1, [100.0, 64.0, 200.0], 10.0, 0);
+        // 64 more, each one block east and turned by 2: with the first, 65 are sent.
+        for id in 2..=65 {
+            teleport(
+                id,
+                [1.0, 0.0, 0.0],
+                2.0,
+                rel::X | rel::Y | rel::Z | rel::Y_ROT,
+            );
+        }
+        let mut w = Writer::new();
+        w.varint(65);
+        let (pinned, payload) = s.serverbound(0, w.data).unwrap().unwrap();
+        match play::Serverbound::decode(pinned, &payload).unwrap() {
+            play::Serverbound::AcceptTeleportation(p) => {
+                assert_eq!(p.id, 65);
+                assert_eq!([p.x, p.y, p.z], [164.0, 64.0, 200.0]);
+                assert_eq!(p.yaw, 10.0 + 64.0 * 2.0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn teleports_never_accepted_stay_capped_and_still_count_toward_the_place() {
+        use play::relative as rel;
+        let s = in_play();
+        for id in 1..=200 {
+            let p = play::Clientbound::PlayerPosition(play::PlayerPosition {
+                teleport: id,
+                position: [1.0, 0.0, 0.0],
+                delta: [0.0; 3],
+                yaw: 0.0,
+                pitch: 0.0,
+                relatives: rel::X | rel::Y | rel::Z | rel::Y_ROT | rel::X_ROT,
+            });
+            s.clientbound(&p.encode()).unwrap().unwrap();
+        }
+        assert_eq!(s.teleports.lock().unwrap().len(), MAX_PENDING_TELEPORTS);
+        // Accepting the last one applies all 200 moves of one block, the dropped ones included.
+        let mut w = Writer::new();
+        w.varint(200);
+        let (pinned, payload) = s.serverbound(0, w.data).unwrap().unwrap();
+        match play::Serverbound::decode(pinned, &payload).unwrap() {
+            play::Serverbound::AcceptTeleportation(p) => assert_eq!(p.x, 200.0),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
@@ -2263,10 +3953,11 @@ mod tests {
             s.writing.store(to_u8(State::Play), Ordering::Release);
             s.clientbound(&login.encode()).unwrap();
             s.clientbound(&add.encode()).unwrap();
-            // main hand 18 (byte), skin parts 17 (byte), absorption 15 (float 4.0), score 16 (VarInt); the
-            // shoulders (19, 20) are dropped.
+            // main hand 18 (byte), skin parts 17 (byte), absorption 15 (float 4.0), score 16 (VarInt); then the
+            // shoulders (19, 20), which carry no parrot: serializer 16 and an empty compound (0x0a, its end 0).
             let tail = [
-                18, 0, 1, 17, 0, 0x7f, 15, 3, 0x40, 0x80, 0, 0, 16, 1, 5, 0xff,
+                18, 0, 1, 17, 0, 0x7f, 15, 3, 0x40, 0x80, 0, 0, 16, 1, 5, 19, 16, 0x0a, 0, 20, 16,
+                0x0a, 0, 0xff,
             ];
             for id in [7u8, 9] {
                 let sent = s
@@ -2278,6 +3969,131 @@ mod tests {
                     "{version:?} {id}: {sent:?}"
                 );
             }
+        }
+    }
+
+    /// 1.21.10, 1.21.11 and 26.1 clients lack what 26.3 added: a new item or entity shows as its nearest older
+    /// equivalent (the way 26.2's and 1.21.8's tables do), not as nothing.
+    #[test]
+    fn a_1_21_10_to_26_1_client_is_shown_stand_ins_for_what_26_3_added() {
+        use crate::item::Stack;
+        for (version, planks, map) in [
+            (ServerVersion::V1_21_10, 38, 1104),
+            (ServerVersion::V1_21_11, 38, 1104),
+            (ServerVersion::V26_1, 38, 1105),
+        ] {
+            let s = ClientSession::new(version);
+            s.reading.store(to_u8(State::Play), Ordering::Release);
+            s.writing.store(to_u8(State::Play), Ordering::Release);
+            let slot = |item: i32| {
+                let p = play::Clientbound::SetCursorItem(play::SetCursorItem {
+                    item: Some(Stack::new(item, 1)),
+                });
+                let sent = s.clientbound(&p.encode()).unwrap().unwrap();
+                let mut r = Reader::new(&sent);
+                r.varint().unwrap();
+                let mut payload = Reader::new(r.rest());
+                crate::item::Slot::read(&mut payload).unwrap().unwrap().item
+            };
+            // poplar_planks (72) is birch_planks, ocean_monument_map (1239) a filled_map
+            assert_eq!(slot(72), planks, "{version:?}");
+            assert_eq!(slot(1239), map, "{version:?}");
+            let add = |kind: i32| {
+                play::Clientbound::AddEntity(play::AddEntity {
+                    id: 5,
+                    uuid: 1,
+                    kind,
+                    position: [0.0; 3],
+                    velocity: [0.0; 3],
+                    pitch: 0,
+                    yaw: 0,
+                    head_yaw: 0,
+                    data: 0,
+                })
+                .encode()
+            };
+            // poplar_boat (106) sails as birch_boat (12); cushion (33) has no stand-in.
+            let sent = s.clientbound(&add(106)).unwrap().unwrap();
+            let mut r = Reader::new(&sent);
+            r.varint().unwrap();
+            assert_eq!(play::AddEntity::read(&mut r).unwrap().kind, 12);
+            assert_eq!(s.clientbound(&add(33)).unwrap(), None);
+        }
+    }
+
+    /// `SoundSource.UI` (ordinal 10) first exists in 1.21.6: `FriendlyByteBuf.readEnum(SoundSource.class)` of
+    /// `ClientboundSoundPacket`, `ClientboundSoundEntityPacket` and `ClientboundStopSoundPacket` indexes
+    /// `getEnumConstants()` and throws for it on 1.21.5 and older, so those clients get `master` (0) instead.
+    #[test]
+    fn the_ui_sound_source_is_master_for_a_client_before_1_21_6() {
+        let sound = |source| {
+            play::Clientbound::Sound(play::Sound {
+                sound: (-1, Some(("minecraft:ui.button.click".into(), None))),
+                source,
+                x: 1,
+                y: 2,
+                z: 3,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 7,
+            })
+            .encode()
+        };
+        let entity = |source| {
+            play::Clientbound::SoundEntity(play::SoundEntity {
+                sound: (-1, Some(("minecraft:ui.button.click".into(), None))),
+                source,
+                id: 4,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: 7,
+            })
+            .encode()
+        };
+        let stop = |source| {
+            play::Clientbound::StopSound(play::StopSound {
+                source: Some(source),
+                sound: None,
+            })
+            .encode()
+        };
+        for (version, expected) in [
+            (ServerVersion::V1_20_2, 0),
+            (ServerVersion::V1_20_3, 0),
+            (ServerVersion::V1_20_6, 0),
+            (ServerVersion::V1_21_1, 0),
+            (ServerVersion::V1_21_3, 0),
+            (ServerVersion::V1_21_4, 0),
+            (ServerVersion::V1_21_5, 0),
+            (ServerVersion::V1_21_6, 10),
+            (ServerVersion::V1_21_11, 10),
+        ] {
+            let s = ClientSession::new(version);
+            s.reading.store(to_u8(State::Play), Ordering::Release);
+            s.writing.store(to_u8(State::Play), Ordering::Release);
+            let read = |packet: Vec<u8>| {
+                let sent = s.clientbound(&packet).unwrap().unwrap();
+                let mut r = Reader::new(&sent);
+                r.varint().unwrap();
+                Reader::new(r.rest()).rest().to_vec()
+            };
+            let body = read(sound(10));
+            let mut r = Reader::new(&body);
+            let _holder = r.varint().unwrap();
+            let _location = r.string(32767).unwrap();
+            let _range = r.bool().unwrap();
+            assert_eq!(r.varint().unwrap(), expected, "sound {version:?}");
+            let body = read(entity(10));
+            let mut r = Reader::new(&body);
+            let _holder = r.varint().unwrap();
+            let _location = r.string(32767).unwrap();
+            let _range = r.bool().unwrap();
+            assert_eq!(r.varint().unwrap(), expected, "sound_entity {version:?}");
+            let body = read(stop(10));
+            assert_eq!(body, [1, expected as u8], "stop_sound {version:?}");
+            // A source the client has stays as it is.
+            let body = read(stop(7));
+            assert_eq!(body, [1, 7], "stop_sound {version:?}");
         }
     }
 
@@ -2367,6 +4183,79 @@ mod tests {
     /// count, dust colours are three floats, `entity_effect` is one ARGB int, and `effect`, `instant_effect`,
     /// `dragon_breath` and `flash` carry nothing. A particle they lack (`block_crumble`, `tinted_leaves`, `trail`)
     /// is not sent. Each tail is the count (1), the particle's id and its options.
+    #[test]
+    fn an_explode_for_a_1_21_11_client_takes_its_particle_and_sound_ids() {
+        use crate::adapter::ids::{self, Way};
+        use crate::entity_data::{Particle, ParticleData as D};
+        let packet = play::Clientbound::Explode(play::Explode {
+            center: [1.0, 2.0, 3.0],
+            radius: 3.0,
+            block_count: 0,
+            knockback: None,
+            particle: Particle {
+                id: 36,
+                data: Some(D::State(1000)),
+            },
+            sound: (703, None),
+            block_particles: Vec::new(),
+            play_sound: true,
+        })
+        .encode();
+        let s = ClientSession::new(ServerVersion::V1_21_11);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let sent = s.clientbound(&packet).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap(); // the packet id
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f32().unwrap(); // the radius
+        r.i32().unwrap(); // the block count
+        assert!(!r.bool().unwrap()); // no knockback
+        // Back up through 1.21.11's numbering: the ids written must be its own.
+        let _up = ids::renumbering(ServerVersion::V1_21_11.ids().unwrap(), Way::Up);
+        let particle = Particle::read(&mut r).unwrap();
+        assert_eq!(particle.id, 36);
+        assert_eq!(particle.data, Some(D::State(1000)));
+        let sound = play::SoundHolder::read(&mut r).unwrap();
+        assert_eq!(sound, (703, None));
+    }
+
+    #[test]
+    fn an_explode_for_a_1_21_1_client_takes_its_particle_and_sound_ids() {
+        use crate::entity_data::Particle;
+        let packet = play::Clientbound::Explode(play::Explode {
+            center: [1.0, 2.0, 3.0],
+            radius: 2.0,
+            block_count: 0,
+            knockback: None,
+            particle: Particle { id: 30, data: None },
+            sound: (703, None),
+            block_particles: Vec::new(),
+            play_sound: true,
+        })
+        .encode();
+        let s = ClientSession::new(ServerVersion::V1_21_1);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        let sent = s.clientbound(&packet).unwrap().unwrap();
+        let mut r = Reader::new(&sent);
+        r.varint().unwrap(); // the packet id, in 1.21.1's numbering
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f64().unwrap();
+        r.f32().unwrap(); // strength
+        assert_eq!(r.varint().unwrap(), 0); // no block records
+        r.f32().unwrap();
+        r.f32().unwrap();
+        r.f32().unwrap(); // no motion
+        assert_eq!(r.varint().unwrap(), 0); // block interaction
+        // 1.21.1 numbers: explosion 22 (30 pinned), generic.explode 576 (703 pinned).
+        assert_eq!((r.varint().unwrap(), r.varint().unwrap()), (22, 22));
+        assert_eq!(r.varint().unwrap(), 577); // the sound, by id + 1
+    }
+
     #[test]
     fn particles_with_options_are_written_as_1_20_6_and_1_21_1_read_them() {
         use crate::entity_data::{Particle, ParticleData as D};
@@ -2547,55 +4436,6 @@ mod tests {
         assert_eq!(s.clientbound(&update).unwrap().unwrap(), update);
     }
 
-    /// 1.21.10, 1.21.11 and 26.1 clients lack what 26.3 added: a new item or entity shows as its nearest older
-    /// equivalent (the way 26.2's and 1.21.8's tables do), not as nothing.
-    #[test]
-    fn a_1_21_10_to_26_1_client_is_shown_stand_ins_for_what_26_3_added() {
-        use crate::item::Stack;
-        for (version, planks, map) in [
-            (ServerVersion::V1_21_10, 38, 1104),
-            (ServerVersion::V1_21_11, 38, 1104),
-            (ServerVersion::V26_1, 38, 1105),
-        ] {
-            let s = ClientSession::new(version);
-            s.reading.store(to_u8(State::Play), Ordering::Release);
-            s.writing.store(to_u8(State::Play), Ordering::Release);
-            let slot = |item: i32| {
-                let p = play::Clientbound::SetCursorItem(play::SetCursorItem {
-                    item: Some(Stack::new(item, 1)),
-                });
-                let sent = s.clientbound(&p.encode()).unwrap().unwrap();
-                let mut r = Reader::new(&sent);
-                r.varint().unwrap();
-                let mut payload = Reader::new(r.rest());
-                crate::item::Slot::read(&mut payload).unwrap().unwrap().item
-            };
-            // poplar_planks (72) is birch_planks, ocean_monument_map (1239) a filled_map
-            assert_eq!(slot(72), planks, "{version:?}");
-            assert_eq!(slot(1239), map, "{version:?}");
-            let add = |kind: i32| {
-                play::Clientbound::AddEntity(play::AddEntity {
-                    id: 5,
-                    uuid: 1,
-                    kind,
-                    position: [0.0; 3],
-                    velocity: [0.0; 3],
-                    pitch: 0,
-                    yaw: 0,
-                    head_yaw: 0,
-                    data: 0,
-                })
-                .encode()
-            };
-            // poplar_boat (106) sails as birch_boat (12); cushion (33) has no stand-in.
-            let sent = s.clientbound(&add(106)).unwrap().unwrap();
-            let mut r = Reader::new(&sent);
-            r.varint().unwrap();
-            assert_eq!(play::AddEntity::read(&mut r).unwrap().kind, 12);
-            assert_eq!(s.clientbound(&add(33)).unwrap(), None);
-        }
-    }
-
     /// 1.21.4 added the duration to the trail particle's options (TargetColorParticleOption, 1.21.2 and
     /// 1.21.3: a target and a colour only).
     #[test]
@@ -2624,6 +4464,34 @@ mod tests {
             s.writing.store(to_u8(State::Play), Ordering::Release);
             let sent = s.clientbound(&trail).unwrap().unwrap();
             assert!(sent.ends_with(tail), "{version:?}: {sent:?}");
+        }
+    }
+
+    /// A cushion (new in 26.3) is not spawned for an older client, but its entity data still arrives: its colour
+    /// uses serializer 43 (`DYE_COLOR`, added in 26.3), which no older client can read ("Unknown serializer type
+    /// 43" drops the connection). The value is left out; the rest of the packet goes through.
+    #[test]
+    fn a_dye_colour_value_never_reaches_an_older_client() {
+        let data = play::Clientbound::SetEntityData(play::SetEntityData {
+            id: 5,
+            values: vec![
+                (8, serializer::DYE_COLOR, Value::Id(14)),
+                (0, serializer::BYTE, Value::Byte(0)),
+            ],
+        })
+        .encode();
+        for version in [
+            ServerVersion::V26_2,
+            ServerVersion::V1_21_11,
+            ServerVersion::V1_21_5,
+            ServerVersion::V1_20_6,
+        ] {
+            let s = ClientSession::new(version);
+            s.reading.store(to_u8(State::Play), Ordering::Release);
+            s.writing.store(to_u8(State::Play), Ordering::Release);
+            let sent = s.clientbound(&data).unwrap().unwrap();
+            // Entity id 5, index 0 as a byte (serializer 0) set to 0, the end marker: no index 8.
+            assert!(sent.ends_with(&[5, 0, 0, 0, 0xff]), "{version:?}: {sent:?}");
         }
     }
 
@@ -2748,11 +4616,268 @@ mod tests {
             let sent = s.clientbound_all(&gone.encode()).unwrap();
             assert_eq!(sent.len(), 2, "{version:?}");
             assert_eq!(sent[0], orb(0));
+            // the data of another entity passes, and the orb still waits for its own
+            let other = play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 99,
+                values: vec![(8, serializer::INT, Value::Int(1))],
+            })
+            .encode();
+            assert!(s.clientbound_all(&add).unwrap().is_empty());
+            assert_eq!(s.clientbound_all(&other).unwrap().len(), 1, "{version:?}");
+            assert_eq!(s.clientbound_all(&data).unwrap(), [orb(7)], "{version:?}");
         }
         // 1.21.5 and later have it as entity data: nothing waits
         let s = ClientSession::new(ServerVersion::V1_21_5);
         s.reading.store(to_u8(State::Play), Ordering::Release);
         s.writing.store(to_u8(State::Play), Ordering::Release);
         assert!(s.clientbound(&add).unwrap().is_some());
+    }
+
+    /// Other entities' data does not keep an orb waiting for long: past eight of them, the next shows the orb
+    /// with the value 0 first, so a burst of entity data alone cannot hide it.
+    #[test]
+    fn an_orb_waits_past_a_bounded_number_of_other_entities_data() {
+        let add = play::Clientbound::AddEntity(play::AddEntity {
+            id: 41,
+            uuid: 7,
+            kind: EXPERIENCE_ORB,
+            position: [1.0, 2.0, -3.0],
+            velocity: [0.0; 3],
+            pitch: 0,
+            yaw: 0,
+            head_yaw: 0,
+            data: 0,
+        })
+        .encode();
+        let data = |id: i32, value: i32| {
+            play::Clientbound::SetEntityData(play::SetEntityData {
+                id,
+                values: vec![(8, serializer::INT, Value::Int(value))],
+            })
+            .encode()
+        };
+        let orb = |value: u8| {
+            let mut w = Writer::new();
+            w.varint(2);
+            w.varint(41);
+            for v in [1.0, 2.0, -3.0] {
+                w.f64(v);
+            }
+            w.bytes(&[0, value]);
+            w.data
+        };
+        let s = ClientSession::new(ServerVersion::V1_21_4);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        assert!(s.clientbound_all(&add).unwrap().is_empty());
+        for _ in 0..8 {
+            assert_eq!(s.clientbound_all(&data(99, 1)).unwrap().len(), 1);
+        }
+        let sent = s.clientbound_all(&data(99, 1)).unwrap();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0], orb(0));
+        // a new orb waits afresh
+        assert!(s.clientbound_all(&add).unwrap().is_empty());
+        assert_eq!(s.clientbound_all(&data(99, 1)).unwrap().len(), 1);
+        assert_eq!(s.clientbound_all(&data(41, 7)).unwrap(), [orb(7)]);
+    }
+
+    /// A 1.20.5 to 1.21.1 client in the play state.
+    fn old_in_play(version: ServerVersion) -> ClientSession {
+        let s = ClientSession::new(version);
+        s.reading.store(to_u8(State::Play), Ordering::Release);
+        s.writing.store(to_u8(State::Play), Ordering::Release);
+        s
+    }
+
+    /// `ClientboundCooldownPacket` is `ByteBufCodecs.registry(Registries.ITEM)` and a VarInt in 1.20.5 to
+    /// 1.21.1 (an `Item`), and a `ResourceLocation` only from 1.21.2: the pinned group (the item's name) reaches
+    /// the client as that release's own item id.
+    #[test]
+    fn a_cooldown_group_reaches_a_1_21_1_client_as_its_item_id() {
+        use crate::adapter::{v1_20_6_ids, v1_21_1_ids};
+        for (version, names) in [
+            (ServerVersion::V1_21_1, v1_21_1_ids::ITEM_NAMES),
+            (ServerVersion::V1_20_6, v1_20_6_ids::ITEM_NAMES),
+        ] {
+            let s = old_in_play(version);
+            let sent = s
+                .clientbound(
+                    &play::Clientbound::Cooldown(play::Cooldown {
+                        group: "minecraft:ender_pearl".into(),
+                        duration: 20,
+                    })
+                    .encode(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&sent);
+            let id = version
+                .clientbound_id_down(State::Play, packet_ids::play::clientbound::COOLDOWN)
+                .unwrap();
+            assert_eq!(r.varint().unwrap(), id, "{version:?}");
+            let item = names.iter().position(|n| *n == "minecraft:ender_pearl");
+            assert_eq!(Some(r.varint().unwrap() as usize), item, "{version:?}");
+            assert_eq!(r.varint().unwrap(), 20, "{version:?}");
+            assert_eq!(r.remaining(), 0, "{version:?}");
+        }
+    }
+
+    /// A cooldown group that names no item (a `use_cooldown` group of a data pack) has no id a 1.21.1 client
+    /// could read: it is not sent, rather than the client dropping the connection over a string.
+    #[test]
+    fn a_cooldown_group_that_is_no_item_is_not_sent_to_a_1_21_1_client() {
+        for version in [ServerVersion::V1_21_1, ServerVersion::V1_20_6] {
+            let s = old_in_play(version);
+            let sent = s
+                .clientbound(
+                    &play::Clientbound::Cooldown(play::Cooldown {
+                        group: "mypack:grapple".into(),
+                        duration: 20,
+                    })
+                    .encode(),
+                )
+                .unwrap();
+            assert_eq!(sent, None, "{version:?}");
+        }
+    }
+
+    /// 1.21.1's `ServerPlayer` synchroniser sent the carried stack as `ClientboundContainerSetSlotPacket(-1,
+    /// stateId, -1, stack)` (the client's `containerMenu.setCarried`); 1.21.2's set_cursor_item replaced it.
+    #[test]
+    fn the_cursor_reaches_a_1_21_1_client_as_container_set_slot_minus_one() {
+        for version in [ServerVersion::V1_21_1, ServerVersion::V1_20_6] {
+            let s = old_in_play(version);
+            let table = crate::adapter::pinned_ids::item::CRAFTING_TABLE;
+            let old_item = version.ids().unwrap().item.down(table).unwrap();
+            let sent = s
+                .clientbound(
+                    &play::Clientbound::SetCursorItem(play::SetCursorItem {
+                        item: Some(crate::item::Stack::new(table, 3)),
+                    })
+                    .encode(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&sent);
+            let id = version
+                .clientbound_id_down(
+                    State::Play,
+                    packet_ids::play::clientbound::CONTAINER_SET_SLOT,
+                )
+                .unwrap();
+            assert_eq!(r.varint().unwrap(), id, "{version:?}");
+            assert_eq!(r.i8().unwrap(), -1, "{version:?}");
+            let _state = r.varint().unwrap();
+            assert_eq!(r.i16().unwrap(), -1, "{version:?}");
+            assert_eq!(r.varint().unwrap(), 3, "{version:?}");
+            assert_eq!(r.varint().unwrap(), old_item, "{version:?}");
+            // An empty cursor is sent too: the client's cursor is cleared by it.
+            let empty = s
+                .clientbound(
+                    &play::Clientbound::SetCursorItem(play::SetCursorItem { item: None }).encode(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&empty);
+            assert_eq!(r.varint().unwrap(), id, "{version:?}");
+            assert_eq!(r.i8().unwrap(), -1, "{version:?}");
+            r.varint().unwrap();
+            assert_eq!(r.i16().unwrap(), -1, "{version:?}");
+            assert_eq!(r.varint().unwrap(), 0, "{version:?}");
+            assert_eq!(r.remaining(), 0, "{version:?}");
+        }
+    }
+
+    /// 1.21.1's `Inventory` sent a changed slot as `ClientboundContainerSetSlotPacket(-2, 0, slot, stack)`, which
+    /// the client puts into its own inventory by index (the same index as 1.21.2's set_player_inventory).
+    #[test]
+    fn an_inventory_slot_reaches_a_1_21_1_client_as_container_set_slot_minus_two() {
+        for version in [ServerVersion::V1_21_1, ServerVersion::V1_20_6] {
+            let s = old_in_play(version);
+            let table = crate::adapter::pinned_ids::item::CRAFTING_TABLE;
+            let old_item = version.ids().unwrap().item.down(table).unwrap();
+            let sent = s
+                .clientbound(
+                    &play::Clientbound::SetPlayerInventory(play::SetPlayerInventory {
+                        slot: 40,
+                        item: Some(crate::item::Stack::new(table, 2)),
+                    })
+                    .encode(),
+                )
+                .unwrap()
+                .unwrap();
+            let mut r = Reader::new(&sent);
+            let id = version
+                .clientbound_id_down(
+                    State::Play,
+                    packet_ids::play::clientbound::CONTAINER_SET_SLOT,
+                )
+                .unwrap();
+            assert_eq!(r.varint().unwrap(), id, "{version:?}");
+            assert_eq!(r.i8().unwrap(), -2, "{version:?}");
+            assert_eq!(r.varint().unwrap(), 0, "{version:?}");
+            assert_eq!(r.i16().unwrap(), 40, "{version:?}");
+            assert_eq!(r.varint().unwrap(), 2, "{version:?}");
+            assert_eq!(r.varint().unwrap(), old_item, "{version:?}");
+        }
+    }
+
+    /// An enchanted stack sent as the cursor or an inventory slot reaches a 1.21.1 client with its enchantments
+    /// renumbered once: `slot_sync` copies the stack bytes and `down` renumbers them, so mending (the client's 1,
+    /// 26.3's 2) is neither dropped as the pinned 1 nor sent as another enchantment.
+    #[test]
+    fn an_enchanted_cursor_and_inventory_slot_keep_their_enchantments() {
+        use crate::item::{Component, Stack, component};
+        let s = with_enchantments(ServerVersion::V1_21_1);
+        let sword = || {
+            let mut sword = Stack::new(1050, 1);
+            sword.added.push((
+                component::ENCHANTMENTS,
+                Component::Enchantments(vec![(2, 3)]),
+            ));
+            sword
+        };
+        let sent = [
+            s.clientbound(
+                &play::Clientbound::SetCursorItem(play::SetCursorItem {
+                    item: Some(sword()),
+                })
+                .encode(),
+            )
+            .unwrap()
+            .unwrap(),
+            s.clientbound(
+                &play::Clientbound::SetPlayerInventory(play::SetPlayerInventory {
+                    slot: 40,
+                    item: Some(sword()),
+                })
+                .encode(),
+            )
+            .unwrap()
+            .unwrap(),
+        ];
+        for (sent, container) in sent.iter().zip([-1, -2]) {
+            let mut r = Reader::new(sent);
+            let id = ServerVersion::V1_21_1
+                .clientbound_id_down(
+                    State::Play,
+                    packet_ids::play::clientbound::CONTAINER_SET_SLOT,
+                )
+                .unwrap();
+            assert_eq!(r.varint().unwrap(), id);
+            assert_eq!(r.i8().unwrap(), container);
+            r.varint().unwrap();
+            r.i16().unwrap();
+            let stack = {
+                let _up = ids::renumbering(ServerVersion::V1_21_1.ids().unwrap(), Way::Up);
+                crate::item::Slot::read(&mut r).unwrap().unwrap()
+            };
+            assert_eq!(
+                stack.component(component::ENCHANTMENTS),
+                Some(&Component::Enchantments(vec![(1, 3)])),
+                "window {container}"
+            );
+        }
     }
 }

@@ -8,12 +8,17 @@ use horizon_client::{
     text::Text,
 };
 use horizon_items::items::ItemStack as EngineStack;
-use mod_api::{TextFieldLayout, TextFieldView};
+use mod_api::{ButtonSprites, TextFieldLayout, TextFieldView};
 
 impl Game<'_> {
     /// Paint GUI extraction calls through this window's atlas, including player faces.
-    pub(super) fn native_gui_paint(&self, batch: &mut HudBatch, draws: &[GuiDraw]) {
-        horizon_client::hud_layout::paint(batch, &self.gui.atlas, draws);
+    pub(super) fn native_gui_paint(
+        &self,
+        batch: &mut HudBatch,
+        draws: &[GuiDraw],
+        translation: [f32; 2],
+    ) {
+        horizon_client::hud_layout::paint_translated(batch, &self.gui.atlas, draws, translation);
     }
     /// `GuiGraphics.fillGradient` for [`mod_api::DrawContext::fill_gradient`]: `rect` is
     /// `[x, y, w, h]` and `top` / `bottom` are ARGB at `y` / `y + h`. Zero area,
@@ -57,25 +62,30 @@ impl Game<'_> {
             rgba(r, g, b, a),
         );
     }
-    /// A mod's button, drawn as the game's screens draw theirs (`ui::button`).
+    /// A mod's button, drawn as the game's screens draw theirs (`ui::button_with_sprites`).
     pub(super) fn native_widget_button(
         &self,
         batch: &mut HudBatch,
-        [x, y, w, h]: [f32; 4],
+        rect: [f32; 4],
         label: &Text,
         active: bool,
         highlighted: bool,
+        sprites: Option<&ButtonSprites>,
     ) {
-        horizon_client::ui::button(
+        let custom = sprites.map(|s| horizon_client::ui::CustomButtonSprites {
+            normal: &s.normal,
+            highlighted: s.highlighted.as_deref(),
+            disabled: s.disabled.as_deref(),
+            label_offset: s.label_offset,
+        });
+        horizon_client::ui::button_with_sprites(
             batch,
             &self.gui.atlas,
-            x,
-            y,
-            w,
-            h,
+            rect,
             label,
             active,
             highlighted,
+            custom,
         );
     }
     /// A mod's text field, drawn as the game's screens draw theirs (`ui::EditBox`), from the
@@ -84,8 +94,9 @@ impl Game<'_> {
         &self,
         batch: &mut HudBatch,
         field: &TextFieldView,
+        [x, y, w, h]: [f32; 4],
+        inside_clip: bool,
     ) -> TextFieldLayout {
-        let [x, y, w, h] = field.rect;
         let mut edit = horizon_client::ui::EditBox::new(x, y, w, h);
         edit.max_length = field.max_length;
         edit.value = field.value.clone();
@@ -95,11 +106,16 @@ impl Game<'_> {
         edit.set_scroll(field.scroll);
         edit.bordered = field.bordered;
         edit.focused = field.focused;
+        if field.focused {
+            self.pad_mod_field_drawn();
+        }
         let [a, r, g, b] = field.text_color.to_be_bytes();
         edit.text_color = rgba(r, g, b, a);
         edit.suggestion = field.suggestion.clone();
         edit.message = field.message.clone();
-        edit.draw_with_caret(batch, &self.gui.atlas, None, field.caret_shown);
+        // Vanilla's hovered also requires the point in the active scissor.
+        let hovered = inside_clip && edit.hovered_at(self.cursor);
+        edit.draw_with_caret_hovered(batch, &self.gui.atlas, None, field.caret_shown, hovered);
         let (scroll, edges) = edit.shown_edges(&self.gui.atlas);
         TextFieldLayout::new(scroll, edges)
     }
@@ -118,6 +134,22 @@ impl Game<'_> {
     ) {
         self.draw_item_model(batch, stack, at[0], at[1]);
         self.draw_item_decorations(batch, stack, at[0], at[1], text.map(str::to_owned));
+    }
+
+    /// Vanilla's decoration pass without the icon or another item decoration callback.
+    pub(super) fn native_gui_draw_item_decorations_with(
+        &self,
+        batch: &mut HudBatch,
+        stack: &EngineStack,
+        at: [f32; 2],
+        text: Option<&str>,
+    ) {
+        if stack.count != 0
+            && &*stack.item != "minecraft:air"
+            && self.items().get(&stack.item).is_some()
+        {
+            self.paint_item_decorations(batch, stack, at[0], at[1], text.map(str::to_owned));
+        }
     }
     /// Whether a specific key is currently held down.
     /// `key` is the vanilla physical key name (`key.keyboard.left.shift`, for example).
@@ -168,7 +200,14 @@ mod tests {
         super::super::native_entity_refs::tests::with_client_game(|game| {
             let label = Text::literal("Done");
             let mut ours = HudBatch::scratch([320, 240]);
-            game.native_widget_button(&mut ours, [10.0, 10.0, 100.0, 20.0], &label, true, true);
+            game.native_widget_button(
+                &mut ours,
+                [10.0, 10.0, 100.0, 20.0],
+                &label,
+                true,
+                true,
+                None,
+            );
             let mut games = HudBatch::scratch([320, 240]);
             horizon_client::ui::button(
                 &mut games,
@@ -192,7 +231,8 @@ mod tests {
             impl mod_api::DrawContext for Draws<'_, '_> {
                 fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
                     self.2.push(field.clone());
-                    self.0.native_widget_text_field(&mut self.1, field)
+                    self.0
+                        .native_widget_text_field(&mut self.1, field, field.rect, true)
                 }
             }
             let mut widgets = Widgets::new();
@@ -204,7 +244,12 @@ mod tests {
             widgets.draw(&mut draws, &*game, [0.0, 0.0]).unwrap();
             let view = draws.2[0].clone();
             assert!(!draws.1.vertices.is_empty());
-            let layout = game.native_widget_text_field(&mut HudBatch::scratch([320, 240]), &view);
+            let layout = game.native_widget_text_field(
+                &mut HudBatch::scratch([320, 240]),
+                &view,
+                view.rect,
+                true,
+            );
             // The cursor is at the end, so the field scrolled on to show it.
             assert!(layout.scroll > 0);
             let shown = layout.edges.len() - 1;

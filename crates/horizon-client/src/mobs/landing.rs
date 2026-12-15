@@ -81,12 +81,16 @@ impl BlockLandingWorld for MobLanding<'_, '_, '_> {
     fn is_client_side(&mut self) -> Result<bool, String> {
         Ok(false)
     }
+    // `FarmlandBlock.fallOn` and `TurtleEggBlock.destroyEgg`/`decreaseEggs`
+    // roll from the level's random (`level.getRandom()`), not the landing
+    // entity's own: the `DamageLevel` threaded through `do_move` to
+    // `fall_on_block` carries it, as the player's adapter already draws it.
     fn random_float(&mut self) -> Result<f32, String> {
-        Ok(self.mob.random.next_float())
+        Ok(self.level.random().next_float())
     }
     fn random_int(&mut self, bound: i32) -> Result<i32, String> {
-        self.mob
-            .random
+        self.level
+            .random()
             .next_int_bound(bound)
             .map_err(|e| e.to_string())
     }
@@ -176,11 +180,14 @@ impl BlockLandingWorld for MobLanding<'_, '_, '_> {
         volume: f32,
         pitch: f32,
     ) -> Result<(), String> {
+        // `ClientLevel.playSeededSound` plays a mob's `playSound` nowhere: the
+        // server's broadcast is the one the rider hears, so the copy a client
+        // drives keeps quiet.
         if let Some(name) = sound
             && !self.mob.silent
+            && !self.mob.extra.client_side
         {
-            let at = self.at();
-            self.events.push(MobEvent::Sound(name, at, volume, pitch));
+            self.events.push(self.mob.played_sound(name, volume, pitch));
         }
         Ok(())
     }
@@ -191,7 +198,9 @@ impl BlockLandingWorld for MobLanding<'_, '_, '_> {
         volume: f32,
         pitch: f32,
     ) -> Result<(), String> {
-        if let Some(name) = sound {
+        if let Some(name) = sound
+            && !self.mob.extra.client_side
+        {
             let at = [
                 f64::from(position.x) + 0.5,
                 f64::from(position.y) + 0.5,

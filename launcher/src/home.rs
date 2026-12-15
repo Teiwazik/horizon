@@ -149,7 +149,7 @@ impl Launcher {
                             .flex()
                             .child(progress_bar(Some(self.bar), &t)),
                     )
-                    .child(format!("{:.0}%", p * 100.)),
+                    .child(crate::glass_ui::tabular(div()).child(format!("{:.0}%", p * 100.))),
                 // A Stable update never replaces another download: it waits, and says so.
                 None if stable && self.stable_update_waits() => {
                     line.child(tr("Waiting for another download"))
@@ -217,7 +217,31 @@ impl Launcher {
     /// `ready`: prepared, or a Java instance (its game comes with Play).
     pub(super) fn home_actions(&self, ready: bool, java: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let running = self.client.is_some() || self.starting_client.is_some();
+        let state = self.selected_game_state();
+        let any_game_active = !matches!(state, SelectedGameState::Idle);
+        let is_selected_starting = matches!(state, SelectedGameState::SelectedStarting);
+        let other_starting_without_home = matches!(
+            state,
+            SelectedGameState::OtherStarting { id }
+                if !other_game_info(&self.instances.list, id).1
+        );
+        let other_game = match state {
+            SelectedGameState::OtherRunning { id } => {
+                let (name, _) = other_game_info(&self.instances.list, id);
+                Some((
+                    frame::RowPhase::Running,
+                    other_game_label(frame::RowPhase::Running, name),
+                ))
+            }
+            SelectedGameState::OtherStarting { id } => {
+                let (name, _) = other_game_info(&self.instances.list, id);
+                Some((
+                    frame::RowPhase::Starting,
+                    other_game_label(frame::RowPhase::Starting, name),
+                ))
+            }
+            _ => None,
+        };
         if self.preparing {
             // Play waits for the steps below it; a download can stop (the next one goes on from
             // there).
@@ -238,7 +262,7 @@ impl Launcher {
                     action("play", Action::Main, &t)
                         .min_w(px(260.))
                         .cursor_default()
-                        .child(label(busy)),
+                        .child(crate::glass_ui::tabular(label(busy))),
                 )
                 .children(download.map(|_| {
                     action("download-cancel", Action::Quiet, &t)
@@ -248,18 +272,34 @@ impl Launcher {
                         })
                 }));
         }
-        let mut play = action("play", Action::Main, &t)
-            .min_w(px(180.))
-            .child(
-                div()
-                    .relative()
-                    .child(blocks::icon("play", 20., c(t.night.on_accent))),
-            )
-            .child(label(match self.play_step.now() {
-                // The step a start is on, once it said one.
-                Some(step) if self.starting_client.is_some() => step.to_owned(),
-                _ => tr(if running { "Running" } else { "Play" }).to_string(),
-            }));
+        let mut play = if let Some((phase, status)) = other_game {
+            let dot = match phase {
+                frame::RowPhase::Running => t.success,
+                frame::RowPhase::Starting => t.warn,
+            };
+            action("play", Action::Main, &t)
+                .min_w(px(180.))
+                .max_w(px(360.))
+                .overflow_hidden()
+                .child(div().flex_none().size(px(6.)).bg(dot))
+                .child(label(status).min_w_0().truncate())
+        } else {
+            action("play", Action::Main, &t)
+                .min_w(px(180.))
+                .child(
+                    div()
+                        .relative()
+                        .child(blocks::icon("play", 20., c(t.night.on_accent))),
+                )
+                .child(label(match state {
+                    // The step a start is on, once it said one.
+                    SelectedGameState::SelectedStarting => {
+                        self.play_step.now().unwrap_or(tr("Starting")).to_owned()
+                    }
+                    SelectedGameState::SelectedRunning { .. } => tr("Running").to_string(),
+                    _ => tr("Play").to_string(),
+                }))
+        };
         match play_press(
             ready,
             if horizon_launcher::developer_offline::selected() {
@@ -267,7 +307,7 @@ impl Launcher {
             } else {
                 self.owner
             },
-            self.preparing || running,
+            self.preparing || any_game_active || self.pending_build_import.is_some(),
         ) {
             PlayPress::Nothing => play = disabled(play),
             PlayPress::Play => {
@@ -280,11 +320,7 @@ impl Launcher {
             PlayPress::PrepareThenPlay => {
                 play = play.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.picker.open = false;
-                    this.play_when_prepared = this
-                        .selected()
-                        .cloned()
-                        .zip(this.selected_instance().map(|i| i.id.clone()));
-                    this.prepare(backend::MinecraftFrom::Install);
+                    this.prepare_and_play();
                     cx.notify();
                 }))
             }
@@ -296,14 +332,18 @@ impl Launcher {
             .items_center()
             .gap(px(10.))
             .child(play)
-            .children(self.pre_launch_stoppable().then(|| {
-                action("pre-launch-cancel", Action::Quiet, &t)
-                    .child(label(tr("Cancel").to_string()))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.stop_pre_launch();
-                        cx.notify();
-                    }))
-            }))
+            .children(
+                ((is_selected_starting || other_starting_without_home)
+                    && self.pre_launch_stoppable())
+                .then(|| {
+                    action("pre-launch-cancel", Action::Quiet, &t)
+                        .child(label(tr("Cancel").to_string()))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.stop_pre_launch();
+                            cx.notify();
+                        }))
+                }),
+            )
             // Horizon's versions don't apply to a Java instance.
             .children((!java).then(|| self.picker(cx)))
             .child(
@@ -390,6 +430,7 @@ impl Launcher {
         let field = div()
             .id("friend-code")
             .track_focus(&self.friend_focus)
+            .child(crate::pad_nav::field(&self.friend_focus))
             .flex()
             .flex_1()
             .min_w_0()
@@ -553,14 +594,16 @@ impl Launcher {
                     .justify_between()
                     .gap(px(16.))
                     .child(
-                        shell::text(night::CAPTION, c(n.ink_soft))
+                        crate::glass_ui::tabular(shell::text(night::CAPTION, c(n.ink_soft)))
                             .min_w_0()
                             .truncate()
                             .child(doing),
                     )
-                    .children(
-                        left.map(|l| shell::text(night::CAPTION, c(n.muted)).flex_none().child(l)),
-                    ),
+                    .children(left.map(|l| {
+                        crate::glass_ui::tabular(shell::text(night::CAPTION, c(n.muted)))
+                            .flex_none()
+                            .child(l)
+                    })),
             )
             .child(
                 div()
@@ -579,15 +622,38 @@ impl Launcher {
 
 /// `HORIZON_LAUNCHER_PAGE=getting-ready` opens Home as if Play had been pressed on a version that
 /// downloads from Mojang, a third of the way through: for screenshots, nothing runs.
+/// `HORIZON_LAUNCHER_PAGE=getting-ready-live` (debug builds only) animates the preview progress
+/// continuously for before/after motion captures.
 pub(super) fn getting_ready_preview() -> bool {
     static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PREVIEW
         .get_or_init(|| std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("getting-ready"))
+        || getting_ready_live()
+}
+
+/// `HORIZON_LAUNCHER_PAGE=getting-ready-live` (debug builds only) animates the preview progress.
+pub(super) fn getting_ready_live() -> bool {
+    static LIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(debug_assertions)
+        && *LIVE.get_or_init(|| {
+            std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("getting-ready-live")
+        })
 }
 
 /// The download under way, files done of how many.
-fn download_progress() -> Option<(usize, usize)> {
-    horizon_launcher::mojang::progress().or_else(|| getting_ready_preview().then_some((1754, 5160)))
+pub(super) fn download_progress() -> Option<(usize, usize)> {
+    horizon_launcher::mojang::progress().or_else(|| {
+        if getting_ready_live() && !crate::motion::still() {
+            const TOTAL: usize = 5160;
+            const CYCLE_SECS: f32 = 10.0;
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let t =
+                (START.get_or_init(Instant::now).elapsed().as_secs_f32() % CYCLE_SECS) / CYCLE_SECS;
+            Some((((t * TOTAL as f32).round() as usize).min(TOTAL), TOTAL))
+        } else {
+            getting_ready_preview().then_some((1754, 5160))
+        }
+    })
 }
 
 /// The time `total - done` files take at the pace of `done - from` in `spent`: none for the

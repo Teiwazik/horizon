@@ -70,16 +70,22 @@ pub struct PartRegistrar {
     pub(crate) spawn_placements: Vec<SpawnPlacementDeclaration>,
     /// The entity Part state declarations, for the game to check their entity types.
     pub(crate) entity_part_states: Vec<mod_vocab::__private::EntityPartStateDeclaration>,
+    pub(crate) entity_tick_each: Vec<Option<Box<str>>>,
     pub(crate) registry_keys: Rc<RefCell<horizon_mod_runtime::registry_keys::Requests>>,
     pub(crate) effects: OnceLock<horizon_mod_runtime::registry_keys::Effects>,
     pub(crate) controllers: Vec<ControllerInfo>,
     pub(crate) arm_poses: Vec<PoseInfo>,
     pub(crate) structure_types: Vec<StructureTypeInfo>,
     pub(crate) dimensions: Vec<DimensionInfo>,
+    pub(crate) preset_spawn_centers: Vec<(Box<str>, Arc<dyn crate::PresetSpawnCenter>)>,
     pub(crate) dimension_shape: fn(&crate::DimensionSettings) -> bool,
     pub(crate) chunk_generators: Vec<ChunkGeneratorInfo>,
+    /// `(level, generator, mod)` of each `replace_level_generator`.
+    pub(crate) level_generators: Vec<(Box<str>, Box<str>, &'static str)>,
     pub(crate) biome_sources: Vec<BiomeSourceInfo>,
+    pub(crate) biome_mapper_types: Vec<BiomeMapperTypeInfo>,
     pub(crate) density_function_types: Vec<DensityFunctionTypeInfo>,
+    pub(crate) feature_types: Vec<FeatureTypeInfo>,
     pub(crate) refused: Vec<String>,
     /// The Part state keys this mod declared, with their types' Wire layouts and names.
     pub(crate) part_states: HashMap<(&'static str, &'static str), (u64, &'static str)>,
@@ -116,16 +122,21 @@ impl PartRegistrar {
             general_entity_types: Vec::new(),
             spawn_placements: Vec::new(),
             entity_part_states: Vec::new(),
+            entity_tick_each: Vec::new(),
             registry_keys: Default::default(),
             effects: OnceLock::new(),
             controllers: Vec::new(),
             arm_poses: Vec::new(),
             structure_types: Vec::new(),
             dimensions: Vec::new(),
+            preset_spawn_centers: Vec::new(),
             dimension_shape: |_| false,
             chunk_generators: Vec::new(),
+            level_generators: Vec::new(),
             biome_sources: Vec::new(),
+            biome_mapper_types: Vec::new(),
             density_function_types: Vec::new(),
+            feature_types: Vec::new(),
             refused: Vec::new(),
             part_states: HashMap::new(),
         }
@@ -300,6 +311,7 @@ pub(crate) fn install_registrar(
         entity_attribute_modifications: registrar.entity_attribute_modifications,
         spawn_placements: registrar.spawn_placements,
         entity_part_states: registrar.entity_part_states,
+        entity_tick_each: registrar.entity_tick_each,
         resolved_block_entity_types: OnceLock::new(),
         registry_keys: Rc::try_unwrap(registrar.registry_keys)
             .unwrap_or_else(|_| unreachable!("registration scope has ended"))
@@ -308,6 +320,7 @@ pub(crate) fn install_registrar(
         fluids: OnceLock::new(),
         resolved_items: OnceLock::new(),
         resolved_entity_types: OnceLock::new(),
+        resolved_menus: std::sync::RwLock::new(None),
         resolved_game_events: OnceLock::new(),
         resolved_blocks: OnceLock::new(),
         particles: OnceLock::new(),
@@ -315,9 +328,17 @@ pub(crate) fn install_registrar(
         arm_poses: registrar.arm_poses,
         structure_types: registrar.structure_types,
         dimensions: registrar.dimensions,
+        preset_spawn_centers: registrar.preset_spawn_centers,
         chunk_generators: registrar.chunk_generators,
+        level_generators: registrar
+            .level_generators
+            .into_iter()
+            .map(|(level, generator, _)| (level, generator))
+            .collect(),
         biome_sources: registrar.biome_sources,
+        biome_mapper_types: registrar.biome_mapper_types,
         density_function_types: registrar.density_function_types,
+        feature_types: registrar.feature_types,
         warnings: registrar.warnings,
     };
     mod_vocab::__private::parts_installation::install(installed);

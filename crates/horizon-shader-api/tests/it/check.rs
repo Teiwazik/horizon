@@ -120,6 +120,153 @@ fn the_options_sizing_the_shadow_map_need_no_override() {
 }
 
 #[test]
+fn sky_orbit_and_tilt_options_need_no_override_and_day_count_compiles() {
+    let manifest = "\
+schema = 1
+id = \"sky_opts\"
+name = \"Sky opts\"
+version = \"1\"
+api = \"0.2\"
+[sky]
+file = \"sky.wgsl\"
+sun_path_rotation_option = \"tilt\"
+moon_period = 8.0
+moon_period_option = \"orbit\"
+[[options]]
+id = \"tilt\"
+name = \"Tilt\"
+type = \"int\"
+min = -90
+max = 90
+default = -20
+[[options]]
+id = \"orbit\"
+name = \"Orbit\"
+type = \"bool\"
+default = true
+";
+    let sky = "\
+fn sky(input: SkyInput) -> vec4<f32> {
+    let day = f32(frame.day_count % 8u) / 8.0;
+    return vec4<f32>(max(input.direction * 0.5 + 0.5, vec3<f32>(day)), 1.0);
+}
+";
+    let files = [(MANIFEST, manifest), ("sky.wgsl", sky)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
+    let stage = report.sky.unwrap();
+    assert_eq!(stage.sun_path_rotation_option.as_deref(), Some("tilt"));
+    assert_eq!(stage.moon_period, Some(8.0));
+    assert_eq!(stage.moon_period_option.as_deref(), Some("orbit"));
+}
+
+#[test]
+fn world_and_darkness_frame_fields_compile_when_named() {
+    let manifest = "\
+schema = 1
+id = \"world_fields\"
+name = \"World fields\"
+version = \"1\"
+api = \"0.2\"
+[[post]]
+file = \"post.wgsl\"
+";
+    let post = "\
+fn post(input: PostInput) -> vec4<f32> {
+    let pos = vec3<f32>(frame.camera_block % vec3<i32>(64)) + frame.camera_fraction;
+    let h = f32(frame.world_height + frame.logical_height - frame.min_y);
+    let flags = f32(frame.has_skylight + frame.has_ceiling);
+    return vec4<f32>(input.color.rgb * (1.0 - frame.darkness_factor) + pos * 0.0 + vec3<f32>((h + flags) * 0.0), 1.0);
+}
+";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    check(&Pack::from_files(files).unwrap()).unwrap();
+}
+
+#[test]
+fn naming_either_end_flash_field_exposes_the_pair() {
+    let manifest = r#"
+schema = 1
+id = "end_flash"
+name = "End flash"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    for expression in ["frame.end_flash", "frame.end_flash_direction.y"] {
+        let post = format!(
+            "fn post(input: PostInput) -> vec4<f32> {{ return input.color * {expression}; }}"
+        );
+        let files = [(MANIFEST, manifest), ("post.wgsl", post.as_str())]
+            .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+            .into();
+        let pack = Pack::from_files(files).unwrap();
+        check(&pack).unwrap();
+        let composed =
+            horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+        assert!(composed.contains("end_flash: f32"));
+        assert!(composed.contains("end_flash_direction: vec3<f32>"));
+    }
+}
+
+#[test]
+fn naming_boss_battle_exposes_the_field() {
+    let manifest = r#"
+schema = 1
+id = "boss_battle"
+name = "Boss battle"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    let post =
+        "fn post(input: PostInput) -> vec4<f32> { return input.color * f32(frame.boss_battle); }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("boss_battle: u32"));
+
+    let plain = "fn post(input: PostInput) -> vec4<f32> { return input.color; }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", plain)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::stages::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(!composed.contains("boss_battle: u32"));
+}
+
+#[test]
+fn a_pack_can_read_lightning_without_requesting_end_flash() {
+    let manifest = r#"
+schema = 1
+id = "lightning"
+name = "Lightning"
+version = "1"
+api = "0.2"
+[[post]]
+file = "post.wgsl"
+"#;
+    let post = "fn post(input: PostInput) -> vec4<f32> { return frame.lightning; }";
+    let files = [(MANIFEST, manifest), ("post.wgsl", post)]
+        .map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec()))
+        .into();
+    let pack = Pack::from_files(files).unwrap();
+    check(&pack).unwrap();
+    let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
+    assert!(composed.contains("lightning: vec4<f32>"));
+    assert!(!composed.contains("end_flash: f32"));
+}
+
+#[test]
 fn overrides_match_the_options() {
     let post = "fn post(input: PostInput) -> vec4<f32> { return input.color; }\n";
     one(
@@ -616,6 +763,17 @@ fn the_entity_stage_is_checked_like_the_material_s() {
     );
 }
 
+/// `EntityInput.entity_material` is there for a pack whose files name it, and only then.
+#[test]
+fn an_entity_stage_has_its_material_id_where_it_names_it() {
+    let reads = "fn entity(input: EntityInput) -> Surface {\n    \
+                 return Surface(input.albedo * f32(input.entity_material));\n}\n";
+    let report = entity_pack(reads).unwrap();
+    assert!(report.stages[0].entity_material());
+    let plain = "fn entity(input: EntityInput) -> Surface { return Surface(input.albedo); }\n";
+    assert!(!entity_pack(plain).unwrap().stages[0].entity_material());
+}
+
 /// A pack with `[ray_tracing]` whose post pass is `post`.
 fn traced(post: &str) -> Result<horizon_shader_api::Report, Vec<Problem>> {
     post_pack(post, TONEMAP, "[ray_tracing]\n")
@@ -979,34 +1137,30 @@ fn a_material_can_read_hdr_light_sources_and_ray_hit_looks_together() {
     assert!(!report.looks());
 }
 
-/// Ordinary `[[post]]` entries sharing a file are built from the first entry's, `files` and all,
-/// as before compute passes: only compute entries are built per entry.
+/// Ordinary `[[post]]` entries sharing a file are each built with their own `files` ("before
+/// this stage's file", docs/api/shaders.md), in a pack without compute passes too (#16234).
 #[test]
-fn ordinary_post_entries_sharing_a_file_build_as_the_first() {
+fn ordinary_post_entries_sharing_a_file_build_each_with_its_own_files() {
     let manifest = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
                     [[post]]\nfile = \"post.wgsl\"\nfiles = [\"first.wgsl\"]\n\
                     [[post]]\nfile = \"post.wgsl\"\nfiles = [\"second.wgsl\"]\n";
     let post = "fn post(input: PostInput) -> vec4<f32> { return input.color * tint(); }\n";
+    let first = "fn tint() -> vec4<f32> { return vec4<f32>(1.0); }\n";
+    let second = "fn tint() -> vec4<f32> { return vec4<f32>(0.5); }\n";
     let files = [
         (MANIFEST, manifest),
         ("post.wgsl", post),
-        (
-            "first.wgsl",
-            "fn tint() -> vec4<f32> { return vec4<f32>(1.0); }\n",
-        ),
-        ("second.wgsl", "fn shade() -> f32 { return 0.5; }\n"),
+        ("first.wgsl", first),
+        ("second.wgsl", second),
     ]
     .map(|(n, t)| (n.to_owned(), t.as_bytes().to_vec()))
     .into();
-    let pack = Pack::from_files(files).unwrap();
-    // The second entry's `files` would leave `tint` undefined.
-    let report = check(&pack).unwrap();
+    let report = check(&Pack::from_files(files).unwrap()).unwrap();
     let [a, b] = &report.stages[..] else {
         panic!("two stages")
     };
-    assert_eq!(format!("{:?}", a.module), format!("{:?}", b.module));
-    let composed = horizon_shader_api::compose(&pack, StageKind::Post, "post.wgsl").text;
-    assert!(composed.contains("fn tint") && !composed.contains("fn shade"));
+    assert!(a.source.contains(first) && !a.source.contains(second));
+    assert!(b.source.contains(second) && !b.source.contains(first));
 }
 
 #[test]
@@ -1377,8 +1531,8 @@ fn a_traced_pack_that_doesn_t_name_ray_entity_composes_as_before() {
     assert_eq!(
         hashes,
         [
-            "1af2ec758e6f343986c676a7df695a1bf820ac9f498840422bbb8ef72df65cc4",
-            "89fcc776fe9b408a89e71fcc10716a5d2744d79e6c1581889de27752c25e4e6a",
+            "799b33836c979da0988245348c9d7ed9bb42b16f499794e7dcfc711b9fadc7cd",
+            "6f2972cbf3fe4e356bfa0b2cb640b00c4ff4ecda46df564c525110b0f9e3e07b",
             "e646501b8bcd9097579a8bcb14e11710439d85617dfc61b044bde4e0490c8681",
             "6c25d87e7bd62b1d8ba9fccc35d6ef6426a845e344e3bf45c197afdf1bdb7db2",
         ]
@@ -1421,8 +1575,8 @@ fn a_traced_pack_that_reads_no_hit_look_composes_as_before() {
     assert_eq!(
         hashes,
         [
-            "63fdd95b1f17608e158dbd7106ec22583c6cf5337f542bf31d6028d436d6e833",
-            "867893c5981df7efb562ecb414a836bed778dbf8323f0e76c2b675f6188227e5",
+            "4f8521322a8e7da2f5eef9345eafa5e0a03329d460e7ccfdb5dc7c30de5e0342",
+            "7c79426cd25ad64e51b9a396d928326fecf08fe5596da36e95fc49a338887a6a",
             "dd8aade96c75cdd11a2866b8ab9164c7a7d36355d317dc527de0b1eba4f4880c",
             "1e944762ceee869009feb9a014806d08aa635aa706fb2683cdf1b28e4b325880",
         ]
@@ -1786,6 +1940,96 @@ fn a_hit_s_look_fields_bring_the_scene_s_looks() {
         assert!(!ray_looks(text, plain), "{text}");
     }
     assert!(!ray_looks(&none[0], looked), "uncalled look helper");
+}
+
+/// A stage may hold 24 000 naga expressions: a traced material stage with the `[ray_tracing]`
+/// prelude holds about 21 000, past the 20 000 there were. Exactly 24 000 passes, 24 001 is
+/// refused. (Daily: naga unoptimized takes half a minute over stages this size.)
+#[test]
+#[ignore = "daily"]
+fn a_stage_holds_twenty_four_thousand_expressions() {
+    // `post/grade.wgsl` with `steps` dependent steps, each adding the same few expressions, and
+    // `fill` lines `c = c;` of one expression each (a load), to land on a count exactly.
+    let grade = |steps: usize, fill: usize| {
+        let body: String = (0..steps)
+            .map(|i| {
+                format!(
+                    "    c = c * 0.999 + vec3<f32>(f32({i}u) * 1e-6) - c * c * 0.001 + c.zxy * 0.002 \
+                     - c.yzx * 0.003 + abs(c) * 0.004;\n"
+                )
+            })
+            .collect();
+        let fill = "    c = c;\n".repeat(fill);
+        format!(
+            "override saturation: f32 = 1.1;\noverride tonemap: u32 = 1u;\n\
+             fn post(input: PostInput) -> vec4<f32> {{\n    var c = input.color.rgb * saturation;\n\
+             {body}{fill}    return vec4<f32>(c * f32(tonemap), input.color.a);\n}}\n"
+        )
+    };
+    let expressions = |steps: usize, fill: usize| {
+        let mut files = sample().files;
+        files.insert(GRADE.into(), grade(steps, fill).into_bytes());
+        let report = check(&Pack::from_files(files).unwrap()).unwrap();
+        (report.stages.iter())
+            .find(|s| s.label == "Colour grade")
+            .unwrap()
+            .expressions
+    };
+    let base = expressions(0, 0);
+    assert_eq!(expressions(0, 3), base + 3, "a fill line is one expression");
+    let step = (expressions(100, 0) - base) / 100;
+    assert!(step >= 1);
+    let steps = (24_000 - base) / step - 1;
+    let under = expressions(steps, 0);
+    assert!(under <= 24_000);
+    let fill = 24_000 - under;
+    assert_eq!(expressions(steps, fill), 24_000);
+    one(
+        GRADE,
+        &grade(steps, fill + 1),
+        "24001 expressions; a stage may hold 24000",
+    );
+}
+
+/// The limits through the whole check, not the manifest alone: 40 post passes and 128 options,
+/// each option an `override` one pass reads, translate for every backend; one more pass or one
+/// more option and the pack is refused.
+#[test]
+fn a_pack_at_the_post_and_option_limits_passes_the_check() {
+    let pack = |passes: usize, options: usize| {
+        let mut manifest =
+            String::from("schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n");
+        let mut files = std::collections::BTreeMap::new();
+        for i in 0..passes {
+            manifest += &format!("[[post]]\nfile = \"p{i}.wgsl\"\n");
+            // Pass `i` reads options i, i + passes, ...: each option is read once.
+            let mine: Vec<usize> = (i..options).step_by(passes).collect();
+            let overrides: String = (mine.iter())
+                .map(|o| format!("override o{o}: bool = false;\n"))
+                .collect();
+            let dim =
+                (mine.iter()).fold("1.0".to_owned(), |f, o| format!("select({f}, 0.5, o{o})"));
+            let text = format!(
+                "{overrides}fn post(input: PostInput) -> vec4<f32> {{\n    \
+                 return input.color * {dim};\n}}\n"
+            );
+            files.insert(format!("p{i}.wgsl"), text.into_bytes());
+        }
+        for o in 0..options {
+            manifest += &format!(
+                "[[options]]\nid = \"o{o}\"\nname = \"O{o}\"\ntype = \"bool\"\ndefault = false\n"
+            );
+        }
+        files.insert(MANIFEST.into(), manifest.into_bytes());
+        Pack::from_files(files)
+    };
+    let report = check(&pack(40, 128).unwrap()).unwrap();
+    let post = (report.stages.iter()).filter(|s| s.kind == StageKind::Post);
+    assert_eq!(post.count(), 40);
+    let e = pack(41, 128).unwrap_err();
+    assert!(e.contains("41 post passes; a pack may chain 40"), "{e}");
+    let e = pack(40, 129).unwrap_err();
+    assert!(e.contains("129 options; a pack may declare 128"), "{e}");
 }
 
 /// A 0.2 pack with `[ray_tracing]` and the entity stage `entity` (no post pass, no material),

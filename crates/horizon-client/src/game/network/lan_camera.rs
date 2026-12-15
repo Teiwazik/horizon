@@ -103,15 +103,15 @@ impl Game<'_> {
             return true;
         }
         match self.level_entity(id) {
-            // Projectile.isPickable: the redirectable projectiles
-            // (`#redirectable_projectile`); ShulkerBullet's is `true`.
-            Some(t @ Target::Projectile(_)) => matches!(
-                self.target_type(t).as_str(),
-                "minecraft:fireball"
-                    | "minecraft:wind_charge"
-                    | "minecraft:breeze_wind_charge"
-                    | "minecraft:shulker_bullet"
-            ),
+            // Projectile.isPickable: a redirectable projectile
+            // (`#minecraft:redirectable_projectile`) that is not stuck in the
+            // ground (`AbstractArrow.isPickable`), or a shulker bullet, whose
+            // `isPickable` is `true`: `attackable_projectile`, as a blow asks.
+            Some(Target::Projectile(pid)) => self
+                .creatures
+                .projectiles
+                .iter()
+                .any(|p| p.id == pid && self.attackable_projectile(p)),
             // LivingEntity: not removed. ArmorStand: not a marker.
             Some(Target::Mob(_)) => self.camera_state(id).is_some(),
             Some(Target::Stand(s)) => self.armor_stands.iter().any(|a| a.id == s && !a.marker),
@@ -226,8 +226,9 @@ impl Game<'_> {
         }
     }
 
-    /// The camera part of `ServerPlayer.tick` for every guest, after the
-    /// `/spectate` requests commands queued.
+    /// The camera part of `ServerPlayer.tick` for every guest in the level in
+    /// place, after the `/spectate` requests commands queued and the
+    /// spectators the entities that went through a portal take along.
     pub(super) fn tick_guest_cameras(&mut self) {
         for (conn, id) in std::mem::take(&mut self.cmds.camera_requests) {
             if let Some(gi) = self
@@ -238,6 +239,7 @@ impl Game<'_> {
                 self.guest_set_camera(gi, id);
             }
         }
+        self.run_camera_travels();
         let cameras: Vec<(u32, GuestCamera)> = self
             .cmds
             .guest_cameras
@@ -253,6 +255,11 @@ impl Game<'_> {
                 continue;
             };
             let g = &host.hub.guests[gi];
+            // ServerPlayer.tick runs in the player's own level: a spectator elsewhere
+            // watches an entity that is not in this one.
+            if !host.hub.here(g) {
+                continue;
+            }
             let state = self.camera_state(camera.id);
             if camera_ends(
                 state.is_some(),
@@ -278,6 +285,69 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::camera_ends;
+
+    /// `Projectile.isPickable` for a spectator's camera: a flying wind
+    /// charge (in `#minecraft:redirectable_projectile`) may be watched, a
+    /// stuck one may not (`AbstractArrow.isPickable` asks `!isInGround`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_stuck_redirectable_projectile_is_no_spectator_camera() {
+        use crate::game::game_tests::tests::server_game;
+        use horizon_client::lan::{NetConfig, hub::HubConfig};
+        use horizon_core::position::ChunkPos;
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.build_registries();
+        game.set_allow_commands(true);
+        game.block_ticks
+            .add_empty_chunk(ChunkPos::new(0, 0))
+            .unwrap();
+        assert!(game.run_command("forceload add 0 0"));
+        game.lan_host(
+            crate::game::lan::LanSettings {
+                port: 0,
+                guest_commands: true,
+                force_game_mode: false,
+            },
+            NetConfig {
+                announce: false,
+                ..NetConfig::loopback(0, "camera-test".into(), 2)
+            },
+            HubConfig {
+                default_game_mode: 0,
+                guest_commands: true,
+                force_game_mode: false,
+                hardcore: false,
+                view_distance: 2,
+                simulation_distance: 2,
+                dimension: "minecraft:overworld".into(),
+                allow_flight: false,
+                seed: 0,
+                max_players: 2,
+                integrated: false,
+                levels: Default::default(),
+                level_seeds: Default::default(),
+            },
+        )
+        .unwrap();
+        let before = game.next_entity;
+        assert!(game.run_command("summon wind_charge 0.5 200.5 0.5 {NoGravity:1b}"));
+        game.lan_assign_ids();
+        assert!(game.next_entity > before, "the charge joined the level");
+        let id = game.next_entity as i32;
+        assert!(game.camera_pickable(id), "a flying wind charge is a camera");
+        let i = game
+            .creatures
+            .projectiles
+            .iter()
+            .position(|p| p.id as i32 == id)
+            .expect("the summoned charge");
+        game.creatures.projectiles.update(i, |p| p.stuck = true);
+        assert!(
+            !game.camera_pickable(id),
+            "a stuck wind charge is no spectator camera"
+        );
+    }
 
     /// A living camera is followed until the player sneaks, leaves
     /// spectator mode or is teleported; a dead one ends it at once.

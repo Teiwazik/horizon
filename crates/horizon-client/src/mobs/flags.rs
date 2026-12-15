@@ -12,11 +12,16 @@ pub struct Flags {
     pub lava_walker: bool,
     /// EntityTypeTags.POWDER_SNOW_WALKABLE_MOBS, resolved at load.
     pub powder_snow_walkable: bool,
+    /// EntityTypeTags.NO_ANGER_FROM_WIND_CHARGE, resolved at load: a wind
+    /// charge's hit does not name its shooter as the mob's attacker.
+    pub no_anger_from_wind_charge: bool,
+    /// EntityTypeTags.CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE, resolved at load:
+    /// a kinetic spear's stab does not dismount this type (the struck
+    /// passenger stays on its vehicle; damage and knockback still apply).
+    pub cannot_be_dismounted_by_item_usage: bool,
     /// LivingEntity.omnidirectionalAirMover (bees and parrots).
     pub omnidirectional: bool,
     pub fire_immune: bool,
-    /// EntityTypeTags.BURN_IN_DAYLIGHT
-    pub burns_in_day: bool,
     pub undead: bool,
     pub breathes_water: bool,
     /// Drowns out of water (fish, squid, dolphins after their air runs out).

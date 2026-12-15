@@ -11,6 +11,26 @@ mod draw;
 #[path = "stations/tooltip.rs"]
 mod tooltip;
 use super::smithing_icons::smithing_slot_icons;
+
+thread_local! {
+    /// Nesting depth of tooltip mod callbacks on this thread; re-entrant `ItemResource::tooltip`
+    /// queries fall back to base lines while non-zero.
+    static IN_TOOLTIP_CALLBACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct TooltipCallbackGuard;
+impl TooltipCallbackGuard {
+    fn enter() -> Self {
+        IN_TOOLTIP_CALLBACK.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+impl Drop for TooltipCallbackGuard {
+    fn drop(&mut self) {
+        IN_TOOLTIP_CALLBACK.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
 /// Invalid measurements must not reach tooltip positioning or reserve empty space.
 fn tooltip_component_size(size: Option<[f32; 2]>) -> Option<[f32; 2]> {
     size.filter(|size| size.iter().all(|v| v.is_finite() && *v > 0.0))
@@ -48,6 +68,7 @@ use horizon_client::{
     stations::{self, AnvilResult, EnchantOffers},
     text::Text,
 };
+use horizon_core::identifier::Identifier;
 use horizon_core::random::{LegacyRandom, RandomSource};
 use mod_api::{TooltipElement, TooltipImage};
 
@@ -254,14 +275,15 @@ impl CyclingSlot {
         }
     }
     /// What `CyclingSlotBackground.extractRenderState` draws for an empty slot: the icon before
-    /// this one fading out while this one fades in, with their alphas.
-    fn shown(&self, partial: f32) -> Vec<(&'static str, f32)> {
+    /// this one fading out while this one fades in, with their alphas. `delta_ticks` is
+    /// vanilla's `a` (`getIconTransitionTransparency`: `tick % 30 + a`).
+    fn shown(&self, delta_ticks: f32) -> Vec<(&'static str, f32)> {
         if self.icons.is_empty() {
             return Vec::new();
         }
         let fading = self.icons.len() > 1 && self.tick >= Self::CHANGE_TICKS;
         let alpha = if fading {
-            (((self.tick % Self::CHANGE_TICKS) as f32 + partial).min(Self::FADE_TICKS))
+            (((self.tick % Self::CHANGE_TICKS) as f32 + delta_ticks).min(Self::FADE_TICKS))
                 / Self::FADE_TICKS
         } else {
             1.0
@@ -354,6 +376,16 @@ impl Station {
     }
     pub(super) fn new_kind(kind: Kind, pos: [i32; 3]) -> Self {
         Self::new(kind, pos)
+    }
+    /// `Game::relist_stonecutter` on this station: only the list changes,
+    /// never a slot.
+    fn relist_stonecutter(&mut self, env: &horizon_client::menu::Env) {
+        if self.kind != Kind::Stonecutter || !self.stone.relists(env) {
+            return;
+        }
+        self.stone = horizon_client::menu::Stonecutter::listed(env, self.inputs[0].as_ref());
+        self.selected = None;
+        self.stonecutter_changed();
     }
     /// `StonecutterScreen.containerChanged`: a changed input puts the list back at the top.
     pub(super) fn stonecutter_changed(&mut self) {
@@ -485,6 +517,28 @@ fn argb(c: i32) -> u32 {
 fn rgb_of(rgba: u32) -> u32 {
     (rgba & 0xFF) << 16 | (rgba >> 8 & 0xFF) << 8 | (rgba >> 16 & 0xFF)
 }
+/// The custom statistic a workstation's `useWithoutItem` awards after
+/// `openMenu`: `AbstractFurnaceBlock.openContainer` and
+/// `BrewingStandBlock.useWithoutItem` award it even when `createMenu` refused
+/// a lock, so the refused open calls this too.
+pub(super) fn station_open_stat(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "minecraft:crafting_table" => "interact_with_crafting_table",
+        "minecraft:furnace" => "interact_with_furnace",
+        "minecraft:blast_furnace" => "interact_with_blast_furnace",
+        "minecraft:smoker" => "interact_with_smoker",
+        "minecraft:brewing_stand" => "interact_with_brewingstand",
+        "minecraft:beacon" => "interact_with_beacon",
+        "minecraft:grindstone" => "interact_with_grindstone",
+        "minecraft:smithing_table" => "interact_with_smithing_table",
+        "minecraft:stonecutter" => "interact_with_stonecutter",
+        "minecraft:loom" => "interact_with_loom",
+        "minecraft:cartography_table" => "interact_with_cartography_table",
+        n if n.ends_with("anvil") => "interact_with_anvil",
+        _ => return None,
+    })
+}
+
 impl Game<'_> {
     /// `EnchantmentScreen.containerTick`'s `tickBook` for an open enchanting table.
     pub(super) fn tick_enchanting_book(&mut self) {
@@ -502,35 +556,17 @@ impl Game<'_> {
         matches!(self.container_kind(), Some(BlockEntity::Brewing(_)))
     }
     /// Opens a workstation menu for the block; false when it is not one.
-    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str) -> bool {
+    /// `award_stat` is false for a spectator's open, whose `useWithoutItem`
+    /// never ran (see `spectator_open_menu`).
+    pub(super) fn open_station(&mut self, pos: [i32; 3], name: &str, award_stat: bool) -> bool {
         let Some(kind) = Kind::from_block(name) else {
             return false;
         };
-        if self.level.xp_seed == 0 {
-            self.level.xp_seed = random_source::entity().next_int();
-        }
         self.station = Some(Station::new(kind, pos));
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        let stat = match name {
-            "minecraft:crafting_table" => "interact_with_crafting_table",
-            "minecraft:furnace" => "interact_with_furnace",
-            "minecraft:blast_furnace" => "interact_with_blast_furnace",
-            "minecraft:smoker" => "interact_with_smoker",
-            "minecraft:brewing_stand" => "interact_with_brewingstand",
-            "minecraft:beacon" => "interact_with_beacon",
-            "minecraft:grindstone" => "interact_with_grindstone",
-            "minecraft:smithing_table" => "interact_with_smithing_table",
-            "minecraft:stonecutter" => "interact_with_stonecutter",
-            "minecraft:loom" => "interact_with_loom",
-            "minecraft:cartography_table" => "interact_with_cartography_table",
-            n if n.ends_with("anvil") => "interact_with_anvil",
-            _ => "",
-        };
-        if !stat.is_empty() {
-            self.award_custom_stat(stat, 1);
-        }
+        if award_stat && let Some(stat) = station_open_stat(name) { self.award_custom_stat(stat, 1); }
         true
     }
     /// `AbstractContainerMenu.clearContainer`: inputs go back to the player.
@@ -625,8 +661,7 @@ impl Game<'_> {
     pub(super) fn anvil_item_name(&self, s: &Station) -> String {
         match &s.inputs[0] {
             Some(input)
-                if input.custom_name().is_none()
-                    && s.name == self.pack.names.display_item(&input.item) =>
+                if input.custom_name().is_none() && s.name == self.stack_hover_name(input) =>
             {
                 String::new()
             }
@@ -697,7 +732,7 @@ impl Game<'_> {
                 let name = self.anvil_item_name(&s);
                 let hover = s.inputs[0]
                     .as_ref()
-                    .map(|i| stations::hover_name(&self.pack.names, i))
+                    .map(|i| self.stack_hover_name(i))
                     .unwrap_or_default();
                 s.anvil = stations::anvil_result(
                     &enchantments,
@@ -910,8 +945,10 @@ impl Game<'_> {
         }
     }
     /// `AnvilMenu.onTake`'s level part: out of creative a 12% chance
-    /// (`AnvilBlock.damage`) to wear the anvil a stage, or break a damaged one
-    /// (level event 1029); otherwise level event 1030. True when it broke.
+    /// (`AnvilBlock.damage`) to wear the anvil a stage (`setBlock` with
+    /// `UPDATE_CLIENTS`), or break a damaged one through `Level.removeBlock`
+    /// (`UPDATE_ALL`, so a falling block on top drops) and level event 1029;
+    /// otherwise level event 1030. True when it broke.
     pub(super) fn anvil_used(&mut self, pos: [i32; 3], creative: bool) -> bool {
         let state = self.world.block(pos[0], pos[1], pos[2]);
         let name = self.res.facts().get(state).name.clone();
@@ -921,17 +958,24 @@ impl Game<'_> {
         );
         if !creative && anvil && random_source::entity().next_float() < 0.12 {
             match &*name {
-                "minecraft:anvil" => {
-                    let _ = self.set_state_named(pos, "minecraft:chipped_anvil", &["facing"]);
-                    self.native_anvil_damaged(self.dim.id(), pos, &name, "minecraft:chipped_anvil");
-                }
-                "minecraft:chipped_anvil" => {
-                    let _ = self.set_state_named(pos, "minecraft:damaged_anvil", &["facing"]);
-                    self.native_anvil_damaged(self.dim.id(), pos, &name, "minecraft:damaged_anvil");
+                "minecraft:anvil" | "minecraft:chipped_anvil" => {
+                    let next = if &*name == "minecraft:anvil" {
+                        "minecraft:chipped_anvil"
+                    } else {
+                        "minecraft:damaged_anvil"
+                    };
+                    let _ = self.set_state_named_with_flags(
+                        pos,
+                        next,
+                        &["facing"],
+                        horizon_world::level::flags::UPDATE_CLIENTS,
+                    );
+                    self.native_anvil_damaged(self.dim.id(), pos, &name, next);
                 }
                 _ => {
-                    let _ = self.world.set(pos[0], pos[1], pos[2], self.world.air);
-                    self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                    let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+                    self.with_level(|b, level, ticks| b.remove_block(level, ticks, at, false));
+                    let _ = self.process_level_events();
                     self.native_anvil_damaged(self.dim.id(), pos, &name, "minecraft:air");
                     self.level_event_at(1029, pos, 0);
                     return true;
@@ -1061,7 +1105,7 @@ impl Game<'_> {
         let pos = s.pos;
         let enchanted_item = enchanted.clone();
         self.enchantment_performed(lapis_needed as i32);
-        self.level.xp_seed = random_source::entity().next_int();
+        self.level.xp_seed = self.next_enchantment_seed();
         if let Some(s) = self.station.as_mut() {
             s.inputs[0] = Some(enchanted);
             if !self.creative
@@ -1173,17 +1217,21 @@ impl Game<'_> {
     }
     /// Recompute after slot changes; the anvil box follows its input item.
     fn station_after_input(&mut self) {
-        let Some(s) = self.station.as_mut() else {
-            return;
-        };
-        if s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last {
+        let anvil_input = self
+            .station
+            .as_ref()
+            .filter(|s| s.kind == Kind::Anvil && s.inputs[0] != s.anvil_last)
+            .map(|s| s.inputs[0].clone());
+        if let Some(input) = anvil_input {
             // AnvilScreen.slotChanged: the box follows its input item.
-            s.anvil_last = s.inputs[0].clone();
-            let name = s.inputs[0]
+            let name = input
                 .as_ref()
-                .map(|i| stations::hover_name(&self.pack.names, i))
+                .map(|i| self.stack_hover_name(i))
                 .unwrap_or_default();
-            anvil::input_changed(s, name);
+            if let Some(s) = self.station.as_mut() {
+                s.anvil_last = input;
+                anvil::input_changed(s, name);
+            }
         }
         self.station_changed();
     }
@@ -1225,7 +1273,7 @@ impl Game<'_> {
             });
             if taken {
                 self.audio
-                    .play("minecraft:ui.stonecutter.select_recipe", None, 1.0, 1.0);
+                    .play("minecraft:ui.stonecutter.select_recipe", None, 0.25, 1.0);
                 self.remote_station_button(index as i32);
                 return true;
             }
@@ -1391,7 +1439,8 @@ impl Game<'_> {
         edit.focused = true;
         edit.text_color = u32::MAX;
         edit.max_length = anvil::NAME_CHARS;
-        edit.draw(batch, &self.gui.atlas, None);
+        let hovered = edit.hovered_at(self.cursor);
+        edit.draw_hovered(batch, &self.gui.atlas, None, hovered);
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1498,33 +1547,60 @@ impl Game<'_> {
             _ => u32::MAX,
         }
     }
-    /// `ItemStack.getHoverName`: the custom name, a potion's or tipped
-    /// arrow's contents, a written book's title, the item name component,
-    /// else the item's name.
-    fn stack_hover_name(&self, stack: &ItemStack) -> String {
-        if let Some(n) = stack.custom_name() {
-            n.to_owned()
-        } else if let Some(key) = brewing::contents_name_key(stack) {
-            self.pack
-                .names
-                .display_get(&key)
-                .unwrap_or_else(|| self.pack.names.display_item(&stack.item))
-        } else if let Some(title) = stack
-            .data()
-            .and_then(|d| d.written.as_ref())
-            .map(|w| w.title.as_str())
-            .filter(|t| !t.trim().is_empty())
-        {
-            title.to_owned()
-        } else if let Some(n) = stack.item_name() {
-            n
-        } else if stack.data().is_some_and(|d| d.ominous_banner) {
-            self.translate_with_fallback("block.minecraft.ominous_banner", "Ominous Banner")
-        } else if let Some(head) = horizon_client::item_tooltip::player_head_name(stack) {
-            head.title(&|key| self.pack.names.display_get(key))
-        } else {
-            self.pack.names.display_item(&stack.item)
+}
+
+impl horizon_client::menu::ItemNames for Game<'_> {
+    fn hover_name(&self, stack: &ItemStack) -> String {
+        self.stack_hover_name(stack)
+    }
+}
+
+impl Game<'_> {
+    /// `ItemPart::item_name` (`Item.getName(ItemStack)`): a part-supplied name
+    /// for `stack`, or `None` to keep the default (`minecraft:item_name`, else
+    /// the item's own name). Costs one lookup when no part listens for the item.
+    pub(in crate::game) fn part_item_name(
+        &self,
+        stack: &ItemStack,
+    ) -> Option<horizon_client::text::Text> {
+        if !mod_api::__private::item_listens(mod_api::HookId::ItemName, &stack.item) {
+            return None;
         }
+        let mut name = None;
+        self.native_item_name(stack, &mut name);
+        name
+    }
+    /// `ItemStack.getHoverName` as plain text: the custom name, a part's
+    /// `item_name`, else vanilla's hover name (potion/tipped arrow contents,
+    /// written book title, player head, `item_name` component, ominous banner,
+    /// or the item's name).
+    pub(in crate::game) fn stack_hover_name(&self, stack: &ItemStack) -> String {
+        if let Some(n) = stack.custom_name() {
+            return n;
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name.plain();
+        }
+        stations::hover_name(&self.pack.names, stack)
+    }
+    /// `ItemStack.getStyledHoverName`: the custom name in italics, a part's
+    /// `item_name` with its own style, else vanilla's styled hover name.
+    pub(in crate::game) fn styled_stack_name(
+        &self,
+        stack: &ItemStack,
+    ) -> horizon_client::text::Text {
+        if let Some(component) = stack.data().and_then(|d| d.custom_name.as_ref()) {
+            return horizon_client::entity_nbt::name_text(component).with_style(
+                &horizon_client::text::Style {
+                    italic: Some(true),
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(name) = self.part_item_name(stack) {
+            return name;
+        }
+        horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack))
     }
     /// `ItemStack.getTooltipLines`. A `nested` stack is a crossbow's
     /// projectile: `ChargedProjectiles.addProjectileTooltip` takes its details
@@ -1553,8 +1629,9 @@ impl Game<'_> {
         creative: bool,
     ) -> Option<Vec<mod_api::TooltipElement>> {
         self.items().get(&stack.item)?;
+        let mod_callbacks = IN_TOOLTIP_CALLBACK.with(|depth| depth.get() == 0);
         Some(
-            self.build_stack_tooltip_lines(stack, false, creative, advanced, false)
+            self.build_stack_tooltip_lines(stack, false, creative, advanced, mod_callbacks)
                 .into_iter()
                 .map(|(text, color)| {
                     text.try_into_api()
@@ -1573,19 +1650,28 @@ impl Game<'_> {
         advanced: bool,
         mod_callbacks: bool,
     ) -> Vec<(horizon_client::text::Text, u32)> {
+        let _tooltip_callback_guard = mod_callbacks.then(TooltipCallbackGuard::enter);
         let e: &Enchantments = self.active_enchantment_definitions();
         let color = self.rarity_color(stack);
         let advanced = !nested && advanced;
         let display = horizon_client::item_tooltip::tooltip_display(stack);
         let mut lines = Vec::new();
-        // `getTooltipLines`' own branch: a tooltip the stack doesn't hide.
-        let shown = !nested && display.name_visible(creative);
+        // `getTooltipLines`: outside a creative tab, a hidden tooltip returns before
+        // `addDetailsToTooltip`, with only `OP_NBT_WARNING` when it applies. A crossbow's
+        // projectile goes to `addDetailsToTooltip` directly, hidden or not.
+        if !nested && !display.name_visible(creative) {
+            self.push_op_warning(stack, &mut lines);
+            return lines;
+        }
+        let shown = !nested;
         if shown {
-            let name =
-                horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+            let name = self.styled_stack_name(stack);
             lines.push((name, color));
         }
         let translate = |k: &str| self.pack.names.display_get(k);
+        // `TooltipContext.of(level).tickRate`: the level's `/tick rate`, which
+        // effect durations count at, as the inventory's effect list does.
+        let tick_rate = self.clock.rate();
         let push = |lines: &mut Vec<(horizon_client::text::Text, u32)>, s: String, c: u32| {
             lines.push((horizon_client::text::Text::legacy(&s), c));
         };
@@ -1652,7 +1738,7 @@ impl Game<'_> {
         let map = stack
             .data()
             .and_then(|d| d.map_id)
-            .and_then(|id| self.maps.data.get(&id))
+            .and_then(|id| self.maps.data.get(id))
             .map(|m| (m.locked, m.scale));
         for text in
             horizon_client::item_tooltip::map_id_lines(stack, &display, advanced, map, &translate)
@@ -1663,6 +1749,13 @@ impl Game<'_> {
         // Bees.addToTooltip.
         if let Some(text) = horizon_client::item_tooltip::bees_line(stack, &display, &translate) {
             push(&mut lines, text, gray);
+        }
+        details.start("minecraft:container_loot", lines.len());
+        // SeededContainerLoot.addToTooltip.
+        if let Some(text) = horizon_client::item_tooltip::container_loot_line(
+            stack, item_info, &display, &translate,
+        ) {
+            push(&mut lines, text, u32::MAX);
         }
         details.start("minecraft:container", lines.len());
         // ItemContainerContents.addToTooltip.
@@ -1689,6 +1782,12 @@ impl Game<'_> {
                     rgba(170, 170, 170, 255),
                 );
             }
+        }
+        details.start("minecraft:pot_decorations", lines.len());
+        // PotDecorations.addToTooltip.
+        for text in horizon_client::item_tooltip::pot_decoration_lines(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
         }
         details.start("minecraft:written_book_content", lines.len());
         // WrittenBookContent.addToTooltip.
@@ -1763,7 +1862,7 @@ impl Game<'_> {
             };
             // PotionContents.getPotionDescription: the effect names are
             // translatable, read in the selected language like every other line.
-            for (text, cat) in brewing::tooltip(stack, scale, &translate) {
+            for (text, cat) in brewing::tooltip(stack, scale, tick_rate, &translate) {
                 let c = match cat {
                     brewing::Category::Beneficial => rgba(85, 85, 255, 255),
                     brewing::Category::Harmful => rgba(255, 85, 85, 255),
@@ -1807,30 +1906,28 @@ impl Game<'_> {
         }
         details.start("minecraft:stored_enchantments", lines.len());
         if display.shows("minecraft:stored_enchantments") {
-            for (text, curse) in e.tooltip(stack.stored_enchantments()) {
-                push(
-                    &mut lines,
+            for (text, curse) in e.tooltip_text(stack.stored_enchantments()) {
+                lines.push((
                     text,
                     if curse {
                         rgba(255, 85, 85, 255)
                     } else {
                         rgba(170, 170, 170, 255)
                     },
-                );
+                ));
             }
         }
         details.start("minecraft:enchantments", lines.len());
         if display.shows("minecraft:enchantments") {
-            for (text, curse) in e.tooltip(stack.enchantments()) {
-                push(
-                    &mut lines,
+            for (text, curse) in e.tooltip_text(stack.enchantments()) {
+                lines.push((
                     text,
                     if curse {
                         rgba(255, 85, 85, 255)
                     } else {
                         rgba(170, 170, 170, 255)
                     },
-                );
+                ));
             }
         }
         details.start("minecraft:dyed_color", lines.len());
@@ -1841,6 +1938,13 @@ impl Game<'_> {
             let text = horizon_client::text::Text::legacy(&text);
             lines.push((if italic { text.italic() } else { text }, gray));
         }
+        details.start("minecraft:profile", lines.len());
+        // ResolvableProfile.Dynamic.addToTooltip.
+        if let Some(text) =
+            horizon_client::item_tooltip::dynamic_profile_line(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
+        }
         details.start("minecraft:lore", lines.len());
         // ItemLore.addToTooltip: after the enchantments, before the attributes
         // (ItemStack.addDetailsToTooltip).
@@ -1849,14 +1953,34 @@ impl Game<'_> {
                 lines.push((text, u32::MAX));
             }
         }
+        details.start("minecraft:sulfur_cube_content", lines.len());
+        // SulfurCubeContent.addToTooltip.
+        if let Some(text) =
+            horizon_client::item_tooltip::sulfur_cube_line(stack, &display, &translate)
+        {
+            lines.push((text, u32::MAX));
+        }
         details.start("minecraft:attribute_modifiers", lines.len());
-        let shown = display.shows("minecraft:attribute_modifiers");
-        let (modifier_lines, added) =
-            self.stack_attribute_tooltip(stack, shown, nested, advanced, creative, mod_callbacks);
+        let modifiers_shown = display.shows("minecraft:attribute_modifiers");
+        let (modifier_lines, added) = self.stack_attribute_tooltip(
+            stack,
+            modifiers_shown,
+            nested,
+            advanced,
+            creative,
+            mod_callbacks,
+        );
         for (text, c) in modifier_lines {
             push(&mut lines, text, c);
         }
         lines.extend(added);
+        details.start("minecraft:intangible_projectile", lines.len());
+        // ItemStack.INTANGIBLE_TOOLTIP.
+        if let Some(text) =
+            horizon_client::item_tooltip::intangible_line(stack, &display, &translate)
+        {
+            push(&mut lines, text, gray);
+        }
         details.start("minecraft:unbreakable", lines.len());
         // ItemStack.UNBREAKABLE_TOOLTIP.
         if let Some(text) =
@@ -1864,19 +1988,29 @@ impl Game<'_> {
         {
             push(&mut lines, text, rgba(85, 85, 255, 255));
         }
+        // SignText.FRONT_TEXT and BACK_TEXT.
+        for (component, title) in [
+            ("minecraft:sign_text_front", "sign.front_text"),
+            ("minecraft:sign_text_back", "sign.back_text"),
+        ] {
+            details.start(component, lines.len());
+            lines.extend(horizon_client::item_tooltip::sign_text_lines(
+                stack, component, title, &display, &translate,
+            ));
+        }
         details.start("minecraft:ominous_bottle_amplifier", lines.len());
         // OminousBottleAmplifier.addToTooltip.
-        if let Some((text, c)) =
-            horizon_client::item_tooltip::ominous_bottle_line(stack, &display, &translate)
-        {
+        if let Some((text, c)) = horizon_client::item_tooltip::ominous_bottle_line(
+            stack, &display, tick_rate, &translate,
+        ) {
             push(&mut lines, text, c);
         }
         details.start("minecraft:suspicious_stew_effects", lines.len());
         // SuspiciousStewEffects.addToTooltip: the creative flag, which vanilla
         // sets for the creative screen's own slots, as `name_visible` above.
-        for (text, c) in
-            horizon_client::item_tooltip::stew_lines(stack, creative, &display, &translate)
-        {
+        for (text, c) in horizon_client::item_tooltip::stew_lines(
+            stack, creative, &display, tick_rate, &translate,
+        ) {
             push(&mut lines, text, c);
         }
         details.start("minecraft:block_state", lines.len());
@@ -1908,7 +2042,16 @@ impl Game<'_> {
             )
         {
             let gray = rgba(170, 170, 170, 255);
-            match block_entity_item::spawner_entity(stack) {
+            // `EntityType.CODEC` against the registry: the prepared entity
+            // types (loaded on the first block-entity tick), a content
+            // type in the mob registry, and — until the registry loads —
+            // any well-formed id, as vanilla's always-present registry
+            // would answer for the types it knows.
+            match block_entity_item::spawner_entity(stack, |id| {
+                !self.entity_types_loaded()
+                    || self.entity_type_exists(id)
+                    || self.res.mob_types().get(id).is_some()
+            }) {
                 Some(id) => {
                     let key = format!("entity.{}", id.replacen(':', ".", 1));
                     push(&mut lines, self.translate_with_fallback(&key, &id), gray);
@@ -1978,37 +2121,20 @@ impl Game<'_> {
                 );
             }
         }
-        // ItemStack.OP_NBT_WARNING: `BlockItem` and `SpawnEggItem`
-        // `.shouldPrintOpWarning` for a player with game master permission;
-        // a nested projectile has no player. The first line is bold.
-        if !nested
-            && self.ui.registries.permission >= 2
-            && (item_info.is_some_and(|i| i.block.is_some())
-                && block_entity_item::op_warning(stack)
-                || block_entity_item::spawn_egg_op_warning(stack))
-        {
-            for (i, (key, fallback)) in [
-                ("item.op_warning.line1", "Warning:"),
-                (
-                    "item.op_warning.line2",
-                    "Use of this item might lead to command execution.",
-                ),
-                (
-                    "item.op_warning.line3",
-                    "Do not use unless you know the exact contents!",
-                ),
-            ]
-            .into_iter()
-            .enumerate()
+        // ItemStack.DISABLED_ITEM_TOOLTIP: after the advanced lines, before
+        // the op warning. A nested projectile has no player, so neither
+        // line shows for it, as in vanilla.
+        if !nested {
+            let enabled_features = self
+                .remote
+                .as_ref()
+                .map_or(&self.level.enabled_features, |remote| &remote.features);
+            if let Some(text) =
+                horizon_client::item_tooltip::disabled_line(enabled_features, &translate)
             {
-                let text = horizon_client::text::Text::legacy(
-                    &self.translate_with_fallback(key, fallback),
-                );
-                lines.push((
-                    if i == 0 { text.bold() } else { text },
-                    rgba(255, 85, 85, 255),
-                ));
+                push(&mut lines, text, rgba(255, 85, 85, 255));
             }
+            self.push_op_warning(stack, &mut lines);
         }
         // RegisterTooltipAppendersEvent: each registered appender's lines, where its placement puts them.
         if !appenders.is_empty() {
@@ -2067,6 +2193,56 @@ impl Game<'_> {
         }
         lines
     }
+    /// An open stonecutter that listed before the server's table was
+    /// complete lists again from it now, from the input it holds, with none
+    /// selected (`Stonecutter::relists`). Its slots stay as the server set them.
+    pub(in crate::game) fn relist_stonecutter(&mut self) {
+        let Some(mut s) = self.station.take() else {
+            return;
+        };
+        s.relist_stonecutter(&self.menu_env());
+        self.station = Some(s);
+    }
+    /// `ItemStack.OP_NBT_WARNING`, when `BlockItem` or `SpawnEggItem`
+    /// `.shouldPrintOpWarning` holds for a player with game master permission.
+    /// The first line is bold.
+    fn push_op_warning(
+        &self,
+        stack: &ItemStack,
+        lines: &mut Vec<(horizon_client::text::Text, u32)>,
+    ) {
+        if self.ui.registries.permission >= 2
+            && (self
+                .items()
+                .get(&stack.item)
+                .is_some_and(|i| i.block.is_some())
+                && block_entity_item::op_warning(stack)
+                || block_entity_item::spawn_egg_op_warning(stack))
+        {
+            for (i, (key, fallback)) in [
+                ("item.op_warning.line1", "Warning:"),
+                (
+                    "item.op_warning.line2",
+                    "Use of this item might lead to command execution.",
+                ),
+                (
+                    "item.op_warning.line3",
+                    "Do not use unless you know the exact contents!",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let text = horizon_client::text::Text::legacy(
+                    &self.translate_with_fallback(key, fallback),
+                );
+                lines.push((
+                    if i == 0 { text.bold() } else { text },
+                    rgba(255, 85, 85, 255),
+                ));
+            }
+        }
+    }
     /// Menu state for the control socket.
     pub(super) fn station_info(&self) -> serde_json::Value {
         let Some(s) = self.station.as_ref() else {
@@ -2077,14 +2253,14 @@ impl Game<'_> {
                 _ => serde_json::Value::Null,
             };
         };
-        let recipes = &self.stations().recipes.stonecutting;
         serde_json::json!({
             "costs": s.offers.costs,
             "clues": s.offers.clues.iter().map(|c| c.as_ref().map(|(e, l)| format!("{e} {l}"))).collect::<Vec<_>>(),
             "bookcases": s.bookcases,
             "anvil_cost": s.anvil.cost,
             "result": s.result.as_ref().map(|r| format!("{} x{}", r.item, r.count)),
-            "recipes": s.stone.recipes.iter().map(|&i| recipes[i].id.clone()).collect::<Vec<_>>(),
+            // A server's choice has no recipe id: its result item stands in.
+            "recipes": s.stone.recipes.iter().map(|r| if r.id.is_empty() { r.result.item.to_string() } else { r.id.clone() }).collect::<Vec<_>>(),
             "selected": s.selected,
         })
     }
@@ -2170,40 +2346,14 @@ impl Game<'_> {
             &mut border_top,
             &mut border_bottom,
         );
-        if let Some(style) = &texture {
-            let [background, frame] =
-                horizon_client::ui::tooltip_style_sprites(style.namespace(), style.path());
-            let sprites = [background.as_str(), frame.as_str()];
-            if horizon_client::ui::tooltip_sprites(batch, &self.gui.atlas, sprites, [x, y, w, h]) {
-                return;
-            }
-        }
-        let convert = |color: u32| {
-            let [a, r, g, b] = color.to_be_bytes();
-            rgba(r, g, b, a)
-        };
-        let (background, border_top, border_bottom) = (
-            convert(background),
-            convert(border_top),
-            convert(border_bottom),
-        );
-        let atlas = &self.gui.atlas;
-        batch.fill(atlas, x - 3.0, y - 4.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 3.0, y + h + 3.0, w + 6.0, 1.0, background);
-        batch.fill(atlas, x - 4.0, y - 3.0, w + 8.0, h + 6.0, background);
-        batch.fill(atlas, x - 3.0, y - 3.0, w + 6.0, 1.0, border_top);
-        batch.fill(atlas, x - 3.0, y + h + 2.0, w + 6.0, 1.0, border_bottom);
-        batch.fill_gradient(
-            atlas,
-            (x - 3.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
-        );
-        batch.fill_gradient(
-            atlas,
-            (x + w + 2.0, y - 2.0, 1.0, h + 4.0),
-            border_top,
-            border_bottom,
+        tooltip::draw_tooltip_box(
+            batch,
+            &self.gui.atlas,
+            self.items(),
+            stack,
+            texture.as_ref(),
+            [background, border_top, border_bottom],
+            [x, y, w, h],
         );
     }
     pub(super) fn tooltip_text(
@@ -2234,8 +2384,7 @@ impl Game<'_> {
         let Some((_, stack)) = layout.selected.and_then(|i| layout.slots.get(i)) else {
             return;
         };
-        let name =
-            horizon_client::item_tooltip::styled_name(stack, || self.stack_hover_name(stack));
+        let name = self.styled_stack_name(stack);
         let lines = Self::resolved(&[(name, self.rarity_color(stack))]);
         let atlas = &self.gui.atlas;
         let tw = atlas.font.width_text(&lines[0].0);
@@ -2398,6 +2547,11 @@ impl Game<'_> {
         &mut self,
         pos: (i32, i32, i32),
     ) -> horizon_client::Result<()> {
+        if matches!(self.world.block_entities.get(&pos), Some(BlockEntity::Brewing(b))
+            if b.items.iter().flatten().any(|stack| self.quarantine_holds(stack)))
+        {
+            return Ok(());
+        }
         let fuel = self.brewing_fuel_remainder(pos);
         let Some(BlockEntity::Brewing(b)) = self.world.block_entities.get_mut(&pos) else {
             return Ok(());
@@ -2433,7 +2587,7 @@ impl Game<'_> {
             };
             let brewing = &world_stations!(self).brewing;
             b.brew_after_pre(asked, brewing, &|_| rest.clone(), &mut out);
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             post = hooked && (out.brewed || cancelled);
         }
         if out.fuel_taken
@@ -2472,7 +2626,7 @@ impl Game<'_> {
         };
         b.sync_bottles(&mut out);
         if out != brewing::BrewTick::default() {
-            self.world.modified.insert((x >> 4, z >> 4));
+            self.world.mark_dirty((x >> 4, z >> 4));
             if let Some(bottles) = out.bottles {
                 let state = self.world.block(x, y, z);
                 if let Some(mut s) = self.pack.assets.registry.state(state).cloned()
@@ -2553,6 +2707,204 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_anvil_menu_runs_the_anvil_update_listeners() {
+        use mod_api::{
+            self, AnvilUpdateEvent, AnvilUpdateInputs, Flow, Hooks, HostSide, ItemStack, ModEntry,
+            PlayerRef,
+        };
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let api_stack = |id: &str, count: u32| -> ItemStack {
+            crate::game::api_values::test_snapshot(&super::ItemStack::new(id, count))
+        };
+
+        struct FirstListener {
+            target: Arc<Mutex<Option<PlayerRef>>>,
+            cancel: Arc<AtomicBool>,
+            seen: Arc<Mutex<Vec<(u128, i32, [i32; 3], Option<PlayerRef>)>>>,
+            reentrant_returned_none: Arc<AtomicBool>,
+            replacement: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for FirstListener {
+            fn anvil_update(
+                &self,
+                mut host: HostSide<'_>,
+                event: &mut AnvilUpdateEvent<'_>,
+            ) -> Flow {
+                let acting = match &host {
+                    HostSide::Server(server) => server.players().acting_player(),
+                    HostSide::Client(_) => None,
+                };
+                self.seen.lock().unwrap().push((
+                    event.player,
+                    event.player_entity_id,
+                    event.pos,
+                    acting,
+                ));
+                // Re-entrant call from inside an anvil_update listener must return None.
+                if let Some(player) = *self.target.lock().unwrap() {
+                    let reentrant = AnvilUpdateInputs {
+                        left: event.update.left.clone(),
+                        right: event.update.right.clone(),
+                        name: event.update.name.clone(),
+                        output: event.update.output.clone(),
+                        xp_cost: event.update.xp_cost,
+                        material_cost: event.update.material_cost,
+                    };
+                    let inner = player.anvil_update(host.reborrow(), event.pos, &reentrant);
+                    self.reentrant_returned_none
+                        .store(inner.is_none(), Ordering::Relaxed);
+                }
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Flow::Cancel;
+                }
+                event.update.xp_cost *= 2;
+                event.update.material_cost = 0;
+                event.update.output = self.replacement.lock().unwrap().clone();
+                Flow::Continue
+            }
+        }
+
+        struct SecondListener {
+            ran_after_first: Arc<AtomicBool>,
+            expected: Arc<Mutex<Option<ItemStack>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for SecondListener {
+            fn anvil_update(&self, _: HostSide<'_>, event: &mut AnvilUpdateEvent<'_>) -> Flow {
+                assert_eq!(event.update.xp_cost, 6);
+                assert_eq!(event.update.material_cost, 0);
+                assert_eq!(event.update.output, *self.expected.lock().unwrap());
+                event.update.xp_cost += 2;
+                self.ran_after_first.store(true, Ordering::Relaxed);
+                Flow::Continue
+            }
+        }
+
+        let target = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let reentrant_returned_none = Arc::new(AtomicBool::new(false));
+        let ran_after_first = Arc::new(AtomicBool::new(false));
+        let replacement = Arc::new(Mutex::new(None));
+
+        let mods = vec![
+            ModEntry::new(
+                "first",
+                Box::new(FirstListener {
+                    target: target.clone(),
+                    cancel: cancel.clone(),
+                    seen: seen.clone(),
+                    reentrant_returned_none: reentrant_returned_none.clone(),
+                    replacement: replacement.clone(),
+                }),
+            ),
+            ModEntry::new(
+                "second",
+                Box::new(SecondListener {
+                    ran_after_first: ran_after_first.clone(),
+                    expected: replacement.clone(),
+                }),
+            ),
+        ]
+        .into();
+
+        let pos = [4, 65, -2];
+
+        // Server side: fake player runs listeners in order in its turn, returns edits or None on cancel/stale.
+        mod_platform::testing::with_mods(Arc::clone(&mods), || {
+            super::super::native_entity_refs::tests::with_game(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let level = game.level(game.dim.id()).unwrap();
+                let fake = game.fake_player(level, 0xA11CE, "anvil_bot").unwrap();
+                *target.lock().unwrap() = Some(fake);
+
+                let edited = fake
+                    .anvil_update(HostSide::Server(game), pos, &inputs)
+                    .expect("uncancelled listeners return edits");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+                assert_eq!(
+                    *seen.lock().unwrap(),
+                    vec![(fake.uuid(), fake.entity().id() as i32, pos, Some(fake))]
+                );
+
+                // Cancel returns None and stops later listeners.
+                ran_after_first.store(false, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+                assert!(!ran_after_first.load(Ordering::Relaxed));
+
+                // Stale player handle returns None without calling listeners.
+                cancel.store(false, Ordering::Relaxed);
+                assert!(game.player_remove_fake(fake));
+                assert!(
+                    fake.anvil_update(HostSide::Server(game), pos, &inputs)
+                        .is_none()
+                );
+            });
+        });
+
+        // Client side: local player runs listeners in order on HostSide::Client.
+        cancel.store(false, Ordering::Relaxed);
+        ran_after_first.store(false, Ordering::Relaxed);
+        reentrant_returned_none.store(false, Ordering::Relaxed);
+        seen.lock().unwrap().clear();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let diamond_sword = api_stack("minecraft:diamond_sword", 1);
+                *replacement.lock().unwrap() = Some(diamond_sword.clone());
+                let inputs = AnvilUpdateInputs {
+                    left: api_stack("minecraft:iron_sword", 1),
+                    right: Some(api_stack("minecraft:iron_ingot", 2)),
+                    name: Some("Blade".into()),
+                    output: Some(api_stack("minecraft:iron_sword", 1)),
+                    xp_cost: 3,
+                    material_cost: 1,
+                };
+                let local = game.local_player().unwrap();
+                *target.lock().unwrap() = Some(local);
+
+                let edited = local
+                    .anvil_update(HostSide::Client(game), pos, &inputs)
+                    .expect("client local player runs anvil_update listeners");
+                assert_eq!(edited.xp_cost, 8);
+                assert_eq!(edited.material_cost, 0);
+                assert_eq!(edited.output.as_ref(), Some(&diamond_sword));
+                assert!(reentrant_returned_none.load(Ordering::Relaxed));
+                assert!(ran_after_first.load(Ordering::Relaxed));
+
+                cancel.store(true, Ordering::Relaxed);
+                assert!(
+                    local
+                        .anvil_update(HostSide::Client(game), pos, &inputs)
+                        .is_none()
+                );
+            });
+        });
+    }
     #[test]
     #[ignore = "daily"]
     fn resource_tooltip_uses_inventory_lines_and_explicit_flags() {
@@ -2581,9 +2933,128 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "daily"]
+    fn resource_tooltip_includes_mod_edits_and_falls_back_to_base_lines_reentrantly() {
+        use mod_api::{
+            self, ClientHost, Hooks, ItemPart, ItemResource, ItemTooltipEvent, ModEntry, Mods,
+            Registrar, TooltipAppendContext, TooltipAppender, TooltipElement, TooltipEvent,
+            TooltipPlacement,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct PartLine;
+        #[mod_api::horizon_part]
+        impl ItemPart for PartLine {
+            fn tooltip(&self, _: &dyn ClientHost, event: &mut TooltipEvent<'_>) {
+                event
+                    .lines
+                    .push((mod_api::Text::literal("part-line"), u32::MAX));
+            }
+        }
+
+        struct AppenderLine;
+        impl TooltipAppender for AppenderLine {
+            fn append(
+                &self,
+                _: &dyn ClientHost,
+                _: &mod_api::ItemStack,
+                _: &TooltipAppendContext,
+                lines: &mut Vec<(mod_api::Text, u32)>,
+            ) {
+                lines.push((mod_api::Text::literal("appender-line"), u32::MAX));
+            }
+        }
+
+        struct TooltipMod {
+            nested_lines: Arc<Mutex<Vec<Vec<mod_api::Text>>>>,
+        }
+        #[mod_api::__subscriptions]
+        impl Hooks for TooltipMod {
+            fn register(&self, r: &mut dyn Registrar, _: &mod_api::RegistrationContext) {
+                let stick = r.item_key("minecraft:stick");
+                r.item_part(stick, PartLine);
+                r.register_tooltip_appender(
+                    "minecraft:lore",
+                    TooltipPlacement::After("minecraft:lore".to_owned()),
+                    Arc::new(AppenderLine),
+                );
+            }
+            fn item_tooltip(&self, host: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
+                // Re-entrant query from inside a tooltip callback must return base lines only
+                // without re-entering item parts, appenders or item_tooltip.
+                let nested = ItemResource::of(event.stack)
+                    .tooltip(host, event.advanced, event.creative)
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|el| match el {
+                        TooltipElement::Text(t, _) => Some(t),
+                        _ => None,
+                    })
+                    .collect();
+                self.nested_lines.lock().unwrap().push(nested);
+                event
+                    .lines
+                    .push((mod_api::Text::literal("event-line"), u32::MAX));
+            }
+        }
+
+        let nested_lines = Arc::new(Mutex::new(Vec::new()));
+        let mods: Mods = vec![ModEntry::new(
+            "tooltip_query",
+            Box::new(TooltipMod {
+                nested_lines: Arc::clone(&nested_lines),
+            }),
+        )]
+        .into();
+        mod_platform::testing::with_mods(mods.clone(), || {
+            crate::game::api_values::install_parts(&mods).unwrap();
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                let mut stick = super::ItemStack::new("minecraft:stick", 1);
+                stick.data_mut().set_other(
+                    "minecraft:lore",
+                    Some(horizon_core::nbt::Tag::List(vec![
+                        horizon_core::nbt::Tag::String("base-lore".into()),
+                    ])),
+                );
+                let resource = ItemResource::of(&crate::game::api_values::test_snapshot(&stick));
+                let queried = resource.tooltip(game, false, false).unwrap();
+                let inventory: Vec<_> = game
+                    .stack_tooltip_lines(&stick, false, false)
+                    .into_iter()
+                    .map(|(text, color)| TooltipElement::Text(text.try_into_api().unwrap(), color))
+                    .collect();
+                assert!(queried == inventory);
+                let texts: Vec<mod_api::Text> = queried
+                    .iter()
+                    .filter_map(|el| match el {
+                        TooltipElement::Text(t, _) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(texts.contains(&mod_api::Text::literal("part-line")));
+                assert!(texts.contains(&mod_api::Text::literal("appender-line")));
+                assert!(texts.contains(&mod_api::Text::literal("event-line")));
+
+                let recorded = nested_lines.lock().unwrap();
+                assert!(!recorded.is_empty());
+                for nested in recorded.iter() {
+                    assert!(
+                        !nested.contains(&mod_api::Text::literal("part-line"))
+                            && !nested.contains(&mod_api::Text::literal("appender-line"))
+                            && !nested.contains(&mod_api::Text::literal("event-line")),
+                        "re-entrant query must return base lines only"
+                    );
+                }
+            });
+        });
+    }
+
     /// A stick's part adds its line where `Item.appendHoverText` does, after the name and before
     /// the advanced id line; `item_tooltip` (`ItemTooltipEvent`) then gets the whole tooltip, with
-    /// its flags, and its changes are what shows. A stick whose tooltip is hidden asks neither.
+    /// its flags, and its changes are what shows. A stick whose tooltip is hidden asks neither,
+    /// and outside a creative tab its tooltip is empty.
     #[test]
     #[ignore = "daily"]
     fn tooltip_part_lines_come_after_the_name_and_never_for_a_hidden_tooltip() {
@@ -2642,26 +3113,37 @@ mod tests {
                     .map(|(text, _)| text.plain())
                     .collect();
                 assert_eq!(lines, ["Stick", "part", "minecraft:stick", "event"]);
-                // `hide_tooltip`: no name, and the part isn't asked; the advanced lines stay.
-                let mut hidden = stick.clone();
-                hidden.data_mut().set_other(
-                    "minecraft:tooltip_display",
-                    Some(horizon_core::nbt::Tag::compound([(
-                        "hide_tooltip",
-                        horizon_core::nbt::Tag::Byte(1),
-                    )])),
-                );
+                // `hide_tooltip` (`ItemStack.getTooltipLines`): no tooltip at all, not even
+                // the advanced id and component count, and the part isn't asked.
+                let hide = |stack: &super::ItemStack| {
+                    let mut hidden = stack.clone();
+                    hidden.data_mut().set_other(
+                        "minecraft:tooltip_display",
+                        Some(horizon_core::nbt::Tag::compound([(
+                            "hide_tooltip",
+                            horizon_core::nbt::Tag::Byte(1),
+                        )])),
+                    );
+                    hidden
+                };
+                let hidden = hide(&stick);
                 let lines: Vec<String> = game
                     .stack_tooltip_lines(&hidden, false, false)
                     .iter()
                     .map(|(text, _)| text.plain())
                     .collect();
-                assert!(
-                    !lines
-                        .iter()
-                        .any(|l| l == "Stick" || l == "part" || l == "event"),
-                    "{lines:?}"
-                );
+                assert!(lines.is_empty(), "{lines:?}");
+                // Nor a smithing template's `Item.appendHoverText` description.
+                let template = hide(&super::ItemStack::new(
+                    "minecraft:netherite_upgrade_smithing_template",
+                    1,
+                ));
+                let lines: Vec<String> = game
+                    .stack_tooltip_lines(&template, false, false)
+                    .iter()
+                    .map(|(text, _)| text.plain())
+                    .collect();
+                assert!(lines.is_empty(), "{lines:?}");
                 // The creative screen's inventory and hotbar slots aren't creative
                 // tab slots: still hidden there.
                 game.set_screen(super::Screen::Creative);
@@ -2681,6 +3163,43 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_can_annotate_enchantments_by_their_description_key() {
+        use mod_api::{ClientHost, Hooks, ItemTooltipEvent, ModEntry, Mods, text::TextContent};
+
+        struct DescriptionMod;
+        #[mod_api::__subscriptions]
+        impl Hooks for DescriptionMod {
+            fn item_tooltip(&self, _: &dyn ClientHost, event: &mut ItemTooltipEvent<'_>) {
+                let line = event.lines.iter().position(|(text, _)| {
+                    matches!(&text.content, TextContent::Translatable { key, .. }
+                        if key == "enchantment.minecraft.sharpness")
+                });
+                if let Some(line) = line {
+                    event.lines.insert(
+                        line + 1,
+                        (mod_api::Text::literal("Test description"), u32::MAX),
+                    );
+                }
+            }
+        }
+        let mods: Mods = vec![ModEntry::new("description", Box::new(DescriptionMod))].into();
+        mod_platform::testing::with_mods(mods, || {
+            super::super::native_entity_refs::tests::with_game(|game| {
+                for item in ["minecraft:diamond_sword", "minecraft:enchanted_book"] {
+                    let mut stack = super::ItemStack::new(item, 1);
+                    stack.enchant("minecraft:sharpness", 3);
+                    let lines = game.stack_tooltip_lines(&stack, false, false);
+                    assert_eq!(lines[1].0.plain(), "Sharpness III", "{item}");
+                    assert_eq!(lines[1].1, super::rgba(170, 170, 170, 255));
+                    assert_eq!(lines[2].0.plain(), "Test description", "{item}");
+                }
+            });
+        });
+    }
+
     /// A helmet's armour lines go where `ItemStack.addAttributeTooltips` puts them; a mod's
     /// `gather_skipped_attribute_tooltips` takes a slot group out, heading and all, and its
     /// `add_attribute_tooltips` line lands right after what is left, with the local player
@@ -2968,14 +3487,85 @@ mod tests {
     fn stonecutter_wheel_moves_one_row() {
         let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
         s.inputs[0] = Some(ItemStack::new("minecraft:stone", 1));
-        s.stone.recipes = (0..26).collect();
+        let cut = horizon_client::stations::Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(Vec::new()),
+            result: ItemStack::new("minecraft:stone", 1),
+            waiting: false,
+        };
+        s.stone.recipes = std::iter::repeat_n(cut.clone(), 26).collect();
         assert!(s.stonecutter_scrolls());
         s.stonecutter_scroll_to(s.scroll + 1.0 / 4.0);
         assert_eq!(s.start, 4);
         s.stonecutter_scroll_to(s.scroll + 5.0);
         assert_eq!((s.scroll, s.start), (1.0, 16));
-        s.stone.recipes.truncate(12);
+        s.stone.recipes = std::iter::repeat_n(cut, 12).collect();
         assert!(!s.stonecutter_scrolls());
+    }
+
+    /// A relist when the server's table is complete (#21322) lists from the
+    /// input the server set, even one above this client's stack limit, and
+    /// leaves that input as it is.
+    #[test]
+    fn a_relist_leaves_the_servers_input_as_it_is() {
+        use horizon_client::{
+            banner::Banners,
+            brewing::Brewing,
+            crafting::Recipes,
+            menu::Env,
+            stations::{StationRecipes, Stonecutting},
+        };
+        let root = std::env::temp_dir().join(format!("horizon-relist-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data/minecraft/recipe")).unwrap();
+        let none = &horizon_world::loot::PackOverlay::NONE;
+        let items = horizon_client::items::Items::for_tests(Default::default());
+        let load = crate::game::test_server_load();
+        let recipes = Recipes::load(&root, &items, none, &load).unwrap();
+        let brewing = Brewing::load(&root, &items, none);
+        let _ = std::fs::remove_dir_all(&root);
+        let (banners, station_recipes) = (Banners::default(), StationRecipes::default());
+        let (enchantments, names) = (Default::default(), Default::default());
+        let table: std::sync::Arc<[Stonecutting]> = [Stonecutting {
+            id: String::new(),
+            input: horizon_client::crafting::Ingredient::of(vec!["minecraft:stone".into()]),
+            result: ItemStack::new("minecraft:stone_bricks", 1),
+            waiting: false,
+        }]
+        .into();
+        let context = load.loop_context(horizon_world::native_load_context::LoopSide::Client, []);
+        let env = Env {
+            crafting_remainder: None,
+            player: None,
+            player_entity_id: None,
+            loop_context: &context,
+            can_equip: None,
+            items: &items,
+            recipes: &recipes,
+            brewing: &brewing,
+            banners: &banners,
+            station_recipes: &station_recipes,
+            stonecutting: Some(&table),
+            enchantments: &enchantments,
+            names: &names,
+            trade: None,
+            maps: None,
+            limited_crafting: false,
+            known_recipes: None,
+            slot_rules: None,
+            item_names: None,
+        };
+        let mut s = Station::new(Kind::Stonecutter, [0, 0, 0]);
+        let input = ItemStack::new("minecraft:stone", 99);
+        s.inputs[0] = Some(input.clone());
+        s.relist_stonecutter(&env);
+        assert_eq!(s.inputs[0], Some(input));
+        let listed: Vec<_> = s
+            .stone
+            .recipes
+            .iter()
+            .map(|r| r.result.item.to_string())
+            .collect();
+        assert_eq!(listed, ["minecraft:stone_bricks"]);
     }
 }
 
@@ -2996,6 +3586,8 @@ mod cycling_tests {
         // one before fades out.
         slot.advance(130, &icons);
         assert_eq!(slot.shown(0.0), vec![("helmet", 1.0), ("sword", 0.0)]);
+        // A fractional frame delta advances the fade (`tick % 30 + a`).
+        assert_eq!(slot.shown(0.5), vec![("helmet", 0.875), ("sword", 0.125)]);
         assert_eq!(slot.shown(2.0), vec![("helmet", 0.5), ("sword", 0.5)]);
         assert_eq!(slot.shown(4.0), vec![("sword", 1.0)]);
         // A new list starts again from its first icon, keeping the tick count.

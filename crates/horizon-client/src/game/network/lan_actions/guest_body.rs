@@ -4,7 +4,7 @@ use horizon_client::{
     lan::guest::Guest,
     motion::{MotionResources, PlayerMotion},
 };
-use horizon_core::geometry::Vec3;
+use horizon_core::{geometry::Vec3, random::RandomSource};
 
 pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool {
     let p = Vec3::new(guest.position[0], guest.position[1], guest.position[2]);
@@ -27,6 +27,11 @@ pub(super) fn initialize(resources: &MotionResources, guest: &mut Guest) -> bool
         let _ = m.set_walking_speed_base(g.abilities.walking_speed);
         // LivingEntity.readAdditionalSaveData: the saved attributes.
         let _ = m.apply_saved_attributes(g.saved.as_ref().and_then(|t| t.get("attributes")));
+        // Player.readAdditionalSaveData: a loaded player with a zero XpSeed
+        // draws one from its own Entity.random.
+        if g.xp_seed == 0 {
+            g.xp_seed = m.random.next_int();
+        }
     }
     // ServerPlayer.restoreFrom: a body that follows another takes its
     // attributes (a scale of 0.1 stays 0.1 after a respawn or a trip
@@ -88,7 +93,7 @@ impl Game<'_> {
         let fell = host
             .hub
             .guest(conn)
-            .and_then(|g| g.moves.last().map(|m| m.0[1]))
+            .and_then(|g| g.moves.last().map(|m| m.delta()[1]))
             .unwrap_or(0.0);
         self.guest_glide_tick(conn, fell);
         let Some((moves, from_ground)) = self.lan.as_mut().and_then(|host| {
@@ -107,7 +112,7 @@ impl Game<'_> {
         let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
         // Each move the player sent put it somewhere (`handleMovePlayer`'s `setPos`).
         let (id, end) = (g.entity_id as u32, g.position);
-        self.entity_section_walked(id, end, moves.iter().map(|m| m.0));
+        self.entity_section_walked(id, end, moves.iter().map(|m| m.delta()));
         let g = self.lan.as_ref().unwrap().hub.guest(conn).unwrap();
         if g.spectator() {
             // ServerPlayer.doTick runs the player's whole tick for a spectator
@@ -175,6 +180,7 @@ impl Game<'_> {
             let leather_boots = super::super::worn_boots::leather_boots(&game.armor);
             let freeze_immune = game.wears_freeze_immune();
             let burn_immune = game.wears_burn_from_stepping_immunity();
+            let breathes_under_water = game.player_breathes_under_water();
             let boat = game.riding_boat_fluid_box();
             // LivingEntity.getAirSupply reduction: the helmet's Respiration
             // level, which the window's sync_player_body sets but a served
@@ -209,7 +215,7 @@ impl Game<'_> {
             if w.player.flying && !riding {
                 w.player.fall_distance = 0.0;
             }
-            let travelled: Vec<[f64; 3]> = moves.iter().map(|m| m.0).collect();
+            let travelled: Vec<[f64; 3]> = moves.iter().map(|m| m.delta()).collect();
             // The tick's whole movement, for the delta movement a glide's wall
             // hit reads (`handleMovePlayer` gives the server copy the client's
             // own movement).
@@ -243,7 +249,8 @@ impl Game<'_> {
             let mut rose = None;
             let mut at = start;
             let had_moves = !moves.is_empty();
-            for (moved, on_ground) in moves {
+            for (queued, moved) in moves.into_iter().zip(travelled.iter().copied()) {
+                let on_ground = queued.on_ground;
                 let movement = Vec3::new(moved[0], moved[1], moved[2]);
                 at = at.add_vector(movement);
                 let landed = (|| -> horizon_client::Result<()> {
@@ -279,6 +286,7 @@ impl Game<'_> {
             w.player.leather_boots = leather_boots;
             w.player.freeze_immune = freeze_immune;
             w.player.burn_from_stepping_immune = burn_immune;
+            w.player.breathes_under_water = breathes_under_water;
             let _ = w.server_block_damage(start);
             let _ = w.update_soul_speed_block();
             let _ = w.tick_environment_damage();
@@ -325,8 +333,9 @@ impl Game<'_> {
             // LivingEntity.baseTick: a new block position runs the worn
             // enchantments' location_changed effects (frost walker).
             game.location_changed_effects([start.x, start.y, start.z], from_ground);
-            // LivingEntity.baseTick: outside the world border, then tickEffects.
-            game.border_damage();
+            // LivingEntity.baseTick: outside the world border (the `else` of
+            // the in-wall hurt above), then tickEffects.
+            game.border_damage(in_wall);
             game.tick_mob_effects();
             // Soul Speed's effects (LivingEntity.baseTick's location_changed
             // and tick effects); its particle goes to the players around.
@@ -362,6 +371,8 @@ impl Game<'_> {
             // down, so a wind charge spares the moved-wrongly check and the
             // impulse reset for 40 ticks, not for good.
             player.impulse.tick_grace_time();
+            // LivingEntity.aiStep's pushEntities, after travel: the cramming damage (#20869).
+            game.player_cramming();
             // Player.aiStep's entity contacts run with the player's body,
             // even when the level and its mobs are frozen. Flush their damage
             // events and marked velocity through the existing guest path.
@@ -466,6 +477,7 @@ impl Game<'_> {
                 // reaches every player around but the hurt one, whose own
                 // client plays it from handleDamageEvent (arismoko/horizon#4149).
                 MotionEvent::HurtSound(sound) => self.guest_hurt_sound(conn, sound),
+                MotionEvent::LavaBurn { pitch } => self.guest_lava_burn(conn, pitch),
                 // LivingEntity.checkFallDamage: the crumbs reach every player.
                 MotionEvent::Fall(horizon_client::landing::FallEvent::Particles {
                     state,
@@ -731,7 +743,7 @@ pub(super) const HOLDS: &[&str] = &[
     "game.guest_entity_events.is_empty()",
     "game.guest_cooldowns.is_empty()",
     "game.guest_player_sounds.is_empty()",
-    "game.guest_block_sounds.is_empty()",
+    "game.guest_level_sounds.is_empty()",
     "game.guest_equipment_breaks.is_empty()",
     "!horizon_client::block_contact::has_pending()",
 ];
@@ -840,7 +852,7 @@ impl QuietTurn {
             && gate(25, game.guest_entity_events.is_empty())
             && gate(26, game.guest_cooldowns.is_empty())
             && gate(27, game.guest_player_sounds.is_empty())
-            && gate(28, game.guest_block_sounds.is_empty())
+            && gate(28, game.guest_level_sounds.is_empty())
             && gate(29, game.guest_equipment_breaks.is_empty())
             && gate(30, !horizon_client::block_contact::has_pending())
     }

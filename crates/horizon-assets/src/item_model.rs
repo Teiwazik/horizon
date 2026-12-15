@@ -21,6 +21,7 @@ mod fluid_container;
 mod foreign;
 mod mod_properties;
 mod special;
+mod static_mask;
 pub use fluid_container::{FluidAppearance, FluidContainer, FluidContainerTextures};
 pub use mod_properties::{
     SpecialModelSlot, is_item_model_type, is_mod_id, is_range_property, is_select_property,
@@ -29,6 +30,7 @@ pub use mod_properties::{
     register_tint_sources, special_model_slot,
 };
 pub use special::{SpecialKind, SpecialModel};
+pub use static_mask::StaticComponentMask;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
@@ -190,6 +192,10 @@ impl DisplayContext {
         Self::Fixed,
         Self::OnShelf,
     ];
+    pub const COUNT: usize = Self::ALL.len();
+    pub const fn index(self) -> usize {
+        self as usize
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -280,6 +286,18 @@ pub fn identifier(name: &str) -> Result<String> {
     }
     Ok(format!("{namespace}:{path}"))
 }
+/// Whether `name` is already a canonical `namespace:path` identifier (so [`identifier`] would
+/// return `Ok(name.to_owned())` without allocation).
+fn is_canonical_identifier(name: &str) -> bool {
+    let Some((namespace, path)) = name.split_once(':') else {
+        return false;
+    };
+    let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(&c);
+    !namespace.is_empty()
+        && !path.contains(':')
+        && namespace.bytes().all(valid)
+        && path.bytes().all(|c| valid(c) || c == b'/')
+}
 fn ident(v: &Value) -> Result<String> {
     identifier(&string(v)?)
 }
@@ -309,7 +327,7 @@ fn non_negative(v: &Value) -> Result<i32> {
     }
     Ok(i)
 }
-/// `ExtraCodecs.RGB_COLOR_CODEC`: an int, or three floats in 0..1.
+/// `ExtraCodecs.RGB_COLOR_CODEC`: an int (kept raw), or three floats in 0..1 (opaque).
 fn rgb(v: &Value) -> Result<i32> {
     if v.is_array() {
         let [r, g, b] = vector::<3>(v)?;
@@ -710,6 +728,11 @@ pub enum TintSource {
     },
 }
 impl TintSource {
+    /// Whether this tint depends only on static model data (never on stack components,
+    /// owner, level, or host [`ItemEnv`] callbacks).
+    pub fn is_constant(&self) -> bool {
+        matches!(self, Self::Constant(_))
+    }
     fn decode(v: &Value) -> Result<Self> {
         let m = object(v)?;
         let default = || rgb(required(m, "default")?);
@@ -1029,7 +1052,7 @@ impl NumericProperty {
 
 /// The item components a stack carries: a prototype plus an explicit patch
 /// (`None` removes a prototype component).
-pub type Components = BTreeMap<String, Value>;
+pub type Components = serde_json::Map<String, Value>;
 
 /// A stack's components read in place: its patch first, then its item's defaults. Reading one copies
 /// nothing, where [`ItemModels::components`] clones the defaults for a stack with a patch (an enchanted
@@ -1307,6 +1330,9 @@ pub struct SpecialPart {
     /// ARGB per tint index, as an item model's `tints`; a quad whose index is past them draws
     /// white.
     pub tints: Vec<i32>,
+    /// Optional per-layer item display transform; when `None`, inherits the base model's display
+    /// transform.
+    pub item_transform: Option<crate::model::ItemTransform>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
@@ -1325,15 +1351,22 @@ pub struct ResolvedItem {
 #[derive(Default)]
 pub struct ItemModels {
     pub definitions: BTreeMap<String, ClientItem>,
-    pub prototypes: Arc<BTreeMap<String, Components>>,
+    pub prototypes: Arc<BTreeMap<String, Value>>,
 }
 
 impl ItemModels {
+    fn prototype(&self, item: &str) -> &Components {
+        static NONE: std::sync::LazyLock<Components> = std::sync::LazyLock::new(Components::new);
+        self.prototypes
+            .get(item)
+            .and_then(Value::as_object)
+            .unwrap_or(&NONE)
+    }
+
     /// The stack's components: its item's defaults with the stack's patch on top. A stack
     /// with no patch (most stacks a screen draws) borrows the defaults instead of copying them.
     pub fn components(&self, stack: &StackView) -> std::borrow::Cow<'_, Components> {
-        static NONE: Components = BTreeMap::new();
-        let prototype = self.prototypes.get(&stack.item).unwrap_or(&NONE);
+        let prototype = self.prototype(&stack.item);
         if stack.patch.is_empty() {
             return std::borrow::Cow::Borrowed(prototype);
         }
@@ -1341,9 +1374,8 @@ impl ItemModels {
     }
     /// The stack's components, read in place (see [`ComponentsView`]).
     pub fn components_view<'a>(&'a self, stack: &'a StackView) -> ComponentsView<'a> {
-        static NONE: Components = BTreeMap::new();
         ComponentsView {
-            prototype: self.prototypes.get(&stack.item).unwrap_or(&NONE),
+            prototype: self.prototype(&stack.item),
             patch: &stack.patch,
         }
     }
@@ -1367,8 +1399,7 @@ impl ItemModels {
         let Some(Value::String(model_id)) = components.get("minecraft:item_model") else {
             return;
         };
-        let id = identifier(model_id).unwrap_or_else(|_| model_id.clone());
-        let definition = self.definitions.get(&id);
+        let definition = self.definition_for(model_id);
         out.oversized_in_gui = definition.is_some_and(|d| d.oversized_in_gui);
         let mut state = Resolve {
             models: self,
@@ -1381,6 +1412,56 @@ impl ItemModels {
             Some(d) => state.node(out, &d.model, &Mat4::IDENTITY),
             None => state.missing(out, &Mat4::IDENTITY),
         }
+    }
+    fn definition_for(&self, model_id: &str) -> Option<&ClientItem> {
+        if is_canonical_identifier(model_id) {
+            self.definitions.get(model_id)
+        } else {
+            let id = identifier(model_id).unwrap_or_else(|_| model_id.to_owned());
+            self.definitions.get(&id)
+        }
+    }
+    fn static_definition(&self, item: &str) -> Option<&ClientItem> {
+        if item == "minecraft:air" {
+            return None;
+        }
+        let prototype = self.prototypes.get(item)?.as_object()?;
+        if prototype_has_foil(item, prototype) {
+            return None;
+        }
+        let Value::String(model_id) = prototype.get("minecraft:item_model")? else {
+            return None;
+        };
+        let definition = self.definition_for(model_id)?;
+        definition
+            .model
+            .is_static_without_components()
+            .then_some(definition)
+    }
+    /// Whether a plain stack of `item` (count > 0, no component patch, no prototype foil)
+    /// resolves identically regardless of [`Context`] or [`ItemEnv`].
+    pub fn is_static_item(&self, item: &str) -> bool {
+        self.static_definition(item).is_some()
+    }
+    /// Every prototype item id whose plain stack resolves statically (see [`Self::is_static_item`]).
+    pub fn static_item_ids(&self) -> Vec<String> {
+        self.prototypes
+            .keys()
+            .filter(|item| self.is_static_item(item))
+            .cloned()
+            .collect()
+    }
+    /// Resolve a plain stack of `item` (count > 0, no component patch) without constructing a
+    /// [`StackView`], [`Context`], or calling [`ItemEnv`]. Returns `None` for air or any item
+    /// whose definition is dynamic, missing, or carries prototype foil.
+    pub fn resolve_static(&self, item: &str) -> Option<ResolvedItem> {
+        let definition = self.static_definition(item)?;
+        let mut out = ResolvedItem {
+            layers: Vec::new(),
+            oversized_in_gui: definition.oversized_in_gui,
+        };
+        append_static_node(&mut out, &definition.model, &Mat4::IDENTITY);
+        Some(out)
     }
     /// `ItemModelResolver.shouldPlaySwapAnimation`.
     pub fn hand_animation_on_swap(&self, stack: &StackView) -> bool {
@@ -1426,6 +1507,61 @@ fn depth_scale(z: f32) -> Mat4 {
 
 fn compose(parent: &Mat4, own: &Option<Mat4>) -> Mat4 {
     own.as_ref().map_or(*parent, |t| parent.mul(t))
+}
+
+fn prototype_has_foil(item: &str, prototype: &Components) -> bool {
+    if let Some(v) = prototype.get("minecraft:enchantment_glint_override") {
+        return v.as_bool().unwrap_or(false);
+    }
+    let enchanted = prototype
+        .get("minecraft:enchantments")
+        .is_some_and(enchantments_present);
+    enchanted
+        || (item == "minecraft:compass" && prototype.contains_key("minecraft:lodestone_tracker"))
+}
+
+fn append_static_node(out: &mut ResolvedItem, node: &ItemModelNode, parent: &Mat4) {
+    match node {
+        ItemModelNode::Empty => {}
+        ItemModelNode::Model(leaf) => {
+            let transform = compose(parent, &leaf.transformation);
+            let tints = leaf
+                .tints
+                .iter()
+                .map(|t| match t {
+                    TintSource::Constant(v) => *v,
+                    _ => unreachable!("is_static_without_components guarantees constant tints"),
+                })
+                .collect();
+            out.layers.push(Layer {
+                content: LayerContent::Model {
+                    model: leaf.model.clone(),
+                },
+                tints,
+                foil: FoilType::None,
+                transform,
+            });
+        }
+        ItemModelNode::Composite {
+            models,
+            transformation,
+        } => {
+            let child = compose(parent, transformation);
+            for m in models {
+                append_static_node(out, m, &child);
+            }
+        }
+        ItemModelNode::Condition { .. }
+        | ItemModelNode::Select { .. }
+        | ItemModelNode::RangeDispatch { .. }
+        | ItemModelNode::Special { .. }
+        | ItemModelNode::RegisteredSpecial { .. }
+        | ItemModelNode::FluidContainer(_)
+        | ItemModelNode::BundleSelectedItem
+        | ItemModelNode::Registered { .. } => {
+            unreachable!("is_static_without_components rejected dynamic node")
+        }
+    }
 }
 
 impl Resolve<'_> {

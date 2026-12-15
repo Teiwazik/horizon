@@ -3,7 +3,7 @@
 //! worldgen worker threads, so a generator keeps no mutable state and its
 //! chunk carries no `Host`.
 use crate::registry::BlockStateId;
-use horizon_core::position::ChunkPos;
+use horizon_core::{identifier::Identifier, position::ChunkPos};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -33,6 +33,13 @@ pub trait ChunkAccess {
     /// `setBlockState`: write `state` at `pos`, answering whether it was
     /// written. A position outside the chunk or that range is skipped.
     fn set_block(&mut self, pos: [i32; 3], state: BlockStateId) -> bool;
+    /// The name of the biome stored at block `pos` of this chunk (`minecraft:plains`), read from
+    /// the chunk's biome cells, which are filled before the terrain. None for a position outside
+    /// the chunk or its range, and for a chunk whose level has no named biome table.
+    fn biome_at(&self, pos: [i32; 3]) -> Option<String> {
+        let _ = pos;
+        None
+    }
 }
 
 /// The vanilla stages a level runs around a mod's terrain
@@ -67,11 +74,37 @@ pub trait ModChunkGenerator: Send + Sync {
     fn vanilla_stages(&self) -> VanillaStages {
         VanillaStages::default()
     }
+    /// Whether the generator may leave chunks to vanilla ([`owns_chunk`](Self::owns_chunk)),
+    /// asked once at registration. When true the level's pipeline is vanilla's whole pipeline
+    /// and the mod's terrain and [`vanilla_stages`](Self::vanilla_stages) apply to the chunks it
+    /// owns only.
+    fn declines_chunks(&self) -> bool {
+        false
+    }
+    /// The vanilla stages the chunk it owns at `pos` runs (per zone "keep structures, caves,
+    /// decoration"); defaults to [`vanilla_stages`](Self::vanilla_stages). Only asked when
+    /// [`declines_chunks`](Self::declines_chunks) is true.
+    fn stages_at(&self, _level: &str, _seed: i64, _pos: ChunkPos) -> VanillaStages {
+        self.vanilla_stages()
+    }
+    /// Whether the generator builds the terrain of the chunk at `pos`; false leaves that chunk
+    /// to vanilla's noise terrain, surface, carvers, structures and features. Pure and cheap:
+    /// asked more than once per chunk, on worker threads. Only asked when
+    /// [`declines_chunks`](Self::declines_chunks) is true.
+    fn owns_chunk(&self, _level: &str, _seed: i64, _pos: ChunkPos) -> bool {
+        true
+    }
+    /// Whether the chunk it owns at `pos` gets the creature packs vanilla adds to a freshly
+    /// generated chunk (`spawnOriginalMobs`) and the mobs of its structures. False by default.
+    /// A chunk it declines always gets them (the noise settings may still turn them off).
+    fn mobs_at(&self, _level: &str, _seed: i64, _pos: ChunkPos) -> bool {
+        false
+    }
 }
 
 /// The installed generators, `modid:void` → generator. Set once, before any
 /// world opens (the executable hands the mods' registrations over).
-pub type ModChunkGenerators = BTreeMap<String, Arc<dyn ModChunkGenerator>>;
+pub type ModChunkGenerators = BTreeMap<Identifier, Arc<dyn ModChunkGenerator>>;
 
 static MOD_GENERATORS: OnceLock<ModChunkGenerators> = OnceLock::new();
 static EMPTY: ModChunkGenerators = BTreeMap::new();
@@ -86,4 +119,66 @@ pub fn install_mod_chunk_generators(
 /// The installed generators: empty until the executable installs the mods'.
 pub fn mod_chunk_generators() -> &'static ModChunkGenerators {
     MOD_GENERATORS.get().unwrap_or(&EMPTY)
+}
+
+/// The vanilla levels a mod's generator owns, `level` → generator id (`replace_level_generator`).
+/// Set once, with the generators.
+pub type LevelGeneratorReplacements = BTreeMap<String, Identifier>;
+
+static LEVEL_REPLACEMENTS: OnceLock<LevelGeneratorReplacements> = OnceLock::new();
+static NO_REPLACEMENTS: LevelGeneratorReplacements = BTreeMap::new();
+
+/// Install the process-wide table once; a second installation keeps the first.
+pub fn install_level_generator_replacements(
+    replacements: LevelGeneratorReplacements,
+) -> Result<(), LevelGeneratorReplacements> {
+    LEVEL_REPLACEMENTS.set(replacements)
+}
+
+/// The installed replacements: empty until the executable installs the mods'.
+pub fn level_generator_replacements() -> &'static LevelGeneratorReplacements {
+    LEVEL_REPLACEMENTS.get().unwrap_or(&NO_REPLACEMENTS)
+}
+
+/// `stem` (a level stem as JSON) with its generator's type swapped for `generator`, keeping the
+/// stem's own settings and biome source: the stem `{"type": generator, "settings": ...,
+/// "biome_source": ...}` the level would have been given. None when the stem has no generator object.
+pub fn with_generator_type(
+    stem: &serde_json::Value,
+    generator: &Identifier,
+) -> Option<serde_json::Value> {
+    let mut stem = stem.clone();
+    stem.get_mut("generator")?
+        .as_object_mut()?
+        .insert("type".to_owned(), generator.to_string().into());
+    Some(stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn with_generator_type_replaces_only_generator_type() {
+        let stem = json!({
+            "type": "minecraft:overworld",
+            "generator": {
+                "type": "minecraft:noise",
+                "settings": "minecraft:overworld",
+                "biome_source": {"type": "minecraft:fixed", "biome": "minecraft:plains"}
+            }
+        });
+        let replacement = Identifier::parse("example:custom").unwrap();
+        let replaced = with_generator_type(&stem, &replacement).unwrap();
+        assert_eq!(replaced["generator"]["type"], "example:custom");
+        assert_eq!(replaced["generator"]["settings"], "minecraft:overworld");
+        assert_eq!(
+            replaced["generator"]["biome_source"]["biome"],
+            "minecraft:plains"
+        );
+        assert!(
+            with_generator_type(&json!({"type": "minecraft:overworld"}), &replacement).is_none()
+        );
+    }
 }

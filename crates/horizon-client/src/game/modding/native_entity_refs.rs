@@ -21,7 +21,7 @@ mod roll_loot_tests;
 #[path = "native_entity_refs/save_lending.rs"]
 mod save_lending;
 use super::{
-    Game,
+    Dim, Game,
     commands::Target,
     entity::{Entity as _, entity_lists_of, for_each_entity},
     transactions::After,
@@ -159,12 +159,12 @@ impl Game<'_> {
             || self.native_client_tracked(entity).is_some())
         .then_some(entity)
     }
-    pub(super) fn entity_by_uuid(&self, uuid: mod_api::EntityUuid) -> Option<EntityRef> {
-        if !self.is_logical_server() {
-            return None;
-        }
-        let epoch = self.native_lifecycle.epoch()?;
-        let dimension = self.dim.key();
+    fn entity_by_uuid_in_dimension(
+        &self,
+        epoch: mod_api::WorldEpoch,
+        dimension: DimensionKey,
+        uuid: mod_api::EntityUuid,
+    ) -> Option<EntityRef> {
         let uuid = horizon_client::lan::playerdata::uuid_ints(uuid.0);
         let mut after = None;
         loop {
@@ -184,6 +184,26 @@ impl Game<'_> {
             after = Some(id);
         }
     }
+    pub(super) fn entity_by_uuid(&self, uuid: mod_api::EntityUuid) -> Option<EntityRef> {
+        if !self.is_logical_server() {
+            return None;
+        }
+        let epoch = self.native_lifecycle.epoch()?;
+        self.entity_by_uuid_in_dimension(epoch, self.dim.key(), uuid)
+    }
+    pub(super) fn level_entity_by_uuid(
+        &self,
+        level: LevelRef,
+        uuid: mod_api::EntityUuid,
+    ) -> Option<EntityRef> {
+        if !self.is_logical_server()
+            || !self.level_handle_current(level)
+            || level.dimension() != self.dim.key()
+        {
+            return None;
+        }
+        self.entity_by_uuid_in_dimension(level.epoch(), level.dimension(), uuid)
+    }
     /// Whether the entity is made of parts that are entities of their own
     /// (`Entity.isMultipartEntity`): the dragon, not one of its parts.
     pub(super) fn entity_is_multipart(&self, entity: EntityRef) -> Option<bool> {
@@ -202,6 +222,19 @@ impl Game<'_> {
         (1..=8)
             .map(|offset| self.entity(id.checked_add(offset)?))
             .collect()
+    }
+    /// The item stack middle-clicking the entity produces (`Entity.getPickResult`),
+    /// on either side, without range checks. None for players, kinds without a pick
+    /// result, or a stale handle.
+    pub(super) fn entity_pick_result(
+        &self,
+        entity: EntityRef,
+    ) -> Option<horizon_client::items::ItemStack> {
+        let id = match self.native_entity_read_target(entity)? {
+            Target::Player | Target::Guest(_) => return None,
+            _ => i32::try_from(entity.id()).ok()?,
+        };
+        self.pick_result_of(id)
     }
     /// The level `dimension` (`minecraft:the_nether`) as a handle: on a client,
     /// the level it shows, whatever the server calls it, or one the server opened
@@ -332,13 +365,57 @@ impl Game<'_> {
     }
     /// The entity lists' entities whose boxes meet `bounds`, in list order.
     fn listed_entities_in(&self, bounds: Aabb) -> Vec<u32> {
+        macro_rules! scan {
+            ($lists:expr, $ids:expr) => {
+                for_each_entity!($lists, entity => {
+                    // The join flush assigns zero IDs later; a handle could alias another entity.
+                    if entity.id() != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()) {
+                        $ids.push(entity.id());
+                    }
+                });
+            };
+        }
+        let all = entity_lists_of!(self);
+        // The primed TNT, which can number in the tens of thousands, come from the TNT list's cell grid: only
+        // those whose position is within a block of the box are looked at, each checked as the walk checks it, and
+        // they stand in the list order between the lists before and after theirs.
+        let candidates = {
+            let (lo, hi) = (bounds.min_position(), bounds.max_position());
+            self.tnts.grid_indices(
+                [lo.x, lo.y, lo.z],
+                [hi.x, hi.y, hi.z],
+                horizon_gameplay::tnt::PrimedTnt::SIZE + 0.02,
+            )
+        };
         let mut ids = Vec::new();
-        for_each_entity!(entity_lists_of!(self), entity => {
-            // The join flush assigns zero IDs later; a handle could alias another entity.
+        let Some(candidates) = candidates else {
+            scan!(all, ids);
+            return ids;
+        };
+        let (mut head, mut tail) = (all, all);
+        // Before the TNT list: mobs, items, boats, carts, armor stands.
+        head.tnts = &[];
+        head.falling = &[];
+        head.orbs = &[];
+        head.projectiles = &[];
+        head.rockets = &[];
+        head.tridents = &[];
+        head.general = &[];
+        // After it: falling blocks, orbs, projectiles, rockets, tridents, general rows.
+        tail.mobs = &[];
+        tail.dropped = &[];
+        tail.boats = &[];
+        tail.carts = &[];
+        tail.armor_stands = &[];
+        tail.tnts = &[];
+        scan!(head, ids);
+        for i in candidates {
+            let entity = &self.tnts[i];
             if entity.id() != 0 && !entity.is_removed() && bounds.intersects(entity.bounds()) {
                 ids.push(entity.id());
             }
-        });
+        }
+        scan!(tail, ids);
         ids
     }
     /// `ClientLevel.getEntities` for `level_entities_in`: the entities the server
@@ -490,6 +567,21 @@ impl Game<'_> {
         if !self.native_level_write_position(level, pos)? {
             return Ok(false);
         }
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        if !self.transactions.is_empty() && type_for(WATER_CAULDRON).is_some() {
+            let old = self.world.block(pos[0], pos[1], pos[2]);
+            let facts = self.res.facts();
+            let was = facts.get(old).name.as_ref();
+            let now = facts.get(state).name.as_ref();
+            if was == WATER_CAULDRON || (was == "minecraft:cauldron" && now == WATER_CAULDRON) {
+                if self.world_debug {
+                    return Ok(false);
+                }
+                return Ok(
+                    old != state && self.journal_set_block_with_flags(pos, state, flags.bits())
+                );
+            }
+        }
         Ok(self.native_set_block(level.dimension_id(), pos, state, flags.bits()))
     }
     /// Remove a block in place (`Level.removeBlock`), preserving its fluid.
@@ -503,7 +595,9 @@ impl Game<'_> {
             return false;
         }
         let changed =
-            self.with_level(|_, level, ticks| level.remove_block_write(ticks, pos, moved));
+            horizon_world::level::change_cause::scope(super::block_change_cause::mod_cause, || {
+                self.with_level(|_, level, ticks| level.remove_block_write(ticks, pos, moved))
+            });
         let _ = self.process_level_events();
         changed
     }
@@ -550,6 +644,67 @@ impl Game<'_> {
         let _ = self.process_level_events();
         Ok(true)
     }
+    /// `level_update_shape`: the state `BlockState.updateShape` gives the block at `pos` for a
+    /// neighbour in `direction` that became `neighbour`. Writes nothing; ticks it asks for queue.
+    /// None off the level in place, for a position that isn't loaded and for a `neighbour` that is
+    /// no block state.
+    pub(super) fn level_update_shape(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        direction: horizon_core::geometry::Direction,
+        neighbour: BlockStateId,
+    ) -> Option<BlockStateId> {
+        if !self.native_level_write_allowed(level, pos)
+            || self.dim.key() != level.dimension()
+            || self.pack.assets.registry.state(neighbour).is_none()
+        {
+            return None;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let [dx, dy, dz] = direction.normal();
+        let beside = at.offset(dx, dy, dz);
+        let shaped = self.with_level(|b, level, ticks| {
+            b.update_shape(level, ticks, state, at, direction, beside, neighbour)
+        });
+        let _ = self.process_level_events();
+        Some(shaped)
+    }
+    /// `level_update_from_neighbour_shapes`: the state `Block.updateFromNeighbourShapes` gives the
+    /// block at `pos`. Writes nothing. None as for `level_update_shape`.
+    pub(super) fn level_update_from_neighbour_shapes(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+    ) -> Option<BlockStateId> {
+        if !self.native_level_write_allowed(level, pos) || self.dim.key() != level.dimension() {
+            return None;
+        }
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let shaped = self
+            .with_level(|b, level, ticks| b.update_from_neighbour_shapes(level, ticks, at, state));
+        let _ = self.process_level_events();
+        Some(shaped)
+    }
+    /// `level_update_from_neighbour_shapes_typed`: the state `Block.updateFromNeighbourShapes`
+    /// gives `state` at `pos`. Writes nothing; ticks neighbour shapes ask for are queued.
+    pub(super) fn level_update_from_neighbour_shapes_typed(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        state: BlockStateId,
+    ) -> Result<BlockStateId, mod_api::LevelWriteError> {
+        if !self.native_level_write_position(level, pos)? {
+            return Ok(state);
+        }
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let shaped = self
+            .with_level(|b, level, ticks| b.update_from_neighbour_shapes(level, ticks, at, state));
+        let _ = self.process_level_events();
+        Ok(shaped)
+    }
     /// Destroy a block in the level in place (`Level.destroyBlock`), optionally dropping
     /// resources with `tool` (None is an empty hand). With `collect`, return the dropped
     /// stacks without spawning their item entities; otherwise return an empty list after
@@ -569,13 +724,17 @@ impl Game<'_> {
             return None;
         }
         let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
-        let (changed, drops) = self.with_level(|b, level, ticks| {
+        let (changed, mut drops) = self.with_level(|b, level, ticks| {
             level.drop_tool = Some(((pos[0], pos[1], pos[2]), tool.cloned()));
             level.drop_into = collect.then(Vec::new);
             let changed = b.destroy_block(level, ticks, at, drop);
             (changed, level.drop_into.take().unwrap_or_default())
         });
         let _ = self.process_level_events();
+        if changed && collect && self.provenance_on() {
+            use horizon_core::provenance::{Actor, MintSource};
+            self.provenance_minted(&mut drops, MintSource::BlockBreak, Actor::Server, pos);
+        }
         changed.then_some(drops)
     }
 
@@ -631,6 +790,64 @@ impl Game<'_> {
         let name = &self.res.facts().get(state).name;
         Some(self.items().mining_speed(tool, name))
     }
+    /// Place the configured feature `feature` at `pos` as `/place feature` does (Paper's
+    /// `World#generateTree`). Refusals are checked in order and named by [`FeatureRefusal`]; an
+    /// unloaded, out-of-world or locked position places nothing and is `Ok(false)`.
+    pub(super) fn level_generate_tree(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        feature: &str,
+    ) -> Result<bool, mod_api::FeatureRefusal> {
+        use mod_api::FeatureRefusal;
+        if !self.is_logical_server() {
+            return Err(FeatureRefusal::Client);
+        }
+        if !self.level_handle_current(level) {
+            return Err(FeatureRefusal::Stale);
+        }
+        if self.dim.key() != level.dimension() {
+            return Err(FeatureRefusal::NotInPlace);
+        }
+        if !self.native_level_write_allowed(level, pos) {
+            return Ok(false);
+        }
+        let at = horizon_core::position::BlockPos::new(pos[0], pos[1], pos[2]);
+        let (placed, entities) = self
+            .with_level(|b, level, ticks| b.place_feature(level, ticks, feature, at))
+            .ok_or(FeatureRefusal::UnknownFeature)?;
+        for entity in entities {
+            self.spawn_entity_from_nbt(horizon_core::nbt::Tag::Compound(entity));
+        }
+        let _ = self.process_level_events();
+        Ok(placed)
+    }
+    /// Place the registry structure `structure` with its start in the chunk of `pos`, as
+    /// `/place structure` does. Refusals are checked in order and named by [`StructureRefusal`];
+    /// an unloaded, out-of-world or locked position, a structure with no start there and a piece
+    /// that failed are `Ok(false)`.
+    pub(super) fn level_generate_structure(
+        &mut self,
+        level: LevelRef,
+        pos: [i32; 3],
+        structure: &str,
+    ) -> Result<bool, mod_api::StructureRefusal> {
+        use mod_api::StructureRefusal;
+        if !self.is_logical_server() {
+            return Err(StructureRefusal::Client);
+        }
+        if !self.level_handle_current(level) {
+            return Err(StructureRefusal::Stale);
+        }
+        if self.dim.key() != level.dimension() {
+            return Err(StructureRefusal::NotInPlace);
+        }
+        if !self.native_level_write_allowed(level, pos) {
+            return Ok(false);
+        }
+        self.place_structure_for_mod(structure, pos)
+            .ok_or(StructureRefusal::UnknownStructure)
+    }
     /// Apply bone meal to the block at `pos` as a dispenser does (`BoneMealItem.growCrop`, then
     /// `growWaterPlant`): the mods' `bonemeal` hook first, level event 1505 when something grew.
     /// False for a refused write, a stale or parked handle, a client, and a block that did not
@@ -666,6 +883,92 @@ impl Game<'_> {
             return false;
         }
         self.set_biome_at(pos, biome)
+    }
+    /// Set the biome of every 4x4x4 cell holding a block of `min <= pos < max` to `biome`, cell by
+    /// cell through `set_biome_at` (so each changed column is resent, and a transaction journals
+    /// it). Refusals are checked whole, before any cell changes, and named by [`BiomeFillRefusal`].
+    pub(super) fn level_fill_biome(
+        &mut self,
+        level: LevelRef,
+        min: [i32; 3],
+        max: [i32; 3],
+        biome: &str,
+    ) -> Result<u32, mod_api::BiomeFillRefusal> {
+        use mod_api::BiomeFillRefusal;
+        const MAX_CELLS: u64 = 16_384;
+        if !self.is_logical_server() {
+            return Err(BiomeFillRefusal::Client);
+        }
+        if !self.level_handle_current(level) {
+            return Err(BiomeFillRefusal::Stale);
+        }
+        if self.dim.key() != level.dimension() {
+            return Err(BiomeFillRefusal::NotInPlace);
+        }
+        if !world_biomes!(self).list.iter().any(|b| b.name == biome) {
+            return Err(BiomeFillRefusal::UnknownBiome);
+        }
+        if (0..3).any(|axis| min[axis] >= max[axis]) {
+            return Ok(0);
+        }
+        let (cx0, cx1) = (min[0] >> 2, (max[0] - 1) >> 2);
+        let (cy0, cy1) = (min[1] >> 2, (max[1] - 1) >> 2);
+        let (cz0, cz1) = (min[2] >> 2, (max[2] - 1) >> 2);
+        // Widened and checked: the three spans can each reach 2^30 cells.
+        let span = |lo: i32, hi: i32| (i64::from(hi) - i64::from(lo) + 1) as u64;
+        let cells = span(cx0, cx1)
+            .checked_mul(span(cy0, cy1))
+            .and_then(|n| n.checked_mul(span(cz0, cz1)))
+            .unwrap_or(u64::MAX);
+        if cells > MAX_CELLS {
+            return Err(BiomeFillRefusal::TooManyCells {
+                asked: u32::try_from(cells).unwrap_or(u32::MAX),
+                max: MAX_CELLS as u32,
+            });
+        }
+        let in_height =
+            self.world.shape.contains_y(min[1]) && self.world.shape.contains_y(max[1] - 1);
+        let columns_loaded = (min[0] >> 4..=(max[0] - 1) >> 4).all(|cx| {
+            (min[2] >> 4..=(max[2] - 1) >> 4).all(|cz| self.world.chunks.contains_key(&(cx, cz)))
+        });
+        if !in_height || !columns_loaded {
+            return Err(BiomeFillRefusal::NotLoaded);
+        }
+        // A carrier transfer fence on any block of a cell refuses the whole box, before any write.
+        for cy in cy0..=cy1 {
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    for (dx, dy, dz) in (0..64).map(|i| (i & 3, (i >> 2) & 3, i >> 4)) {
+                        if self.world.carrier_fences.locks_cell(&[
+                            cx * 4 + dx,
+                            cy * 4 + dy,
+                            cz * 4 + dz,
+                        ]) {
+                            return Err(BiomeFillRefusal::NotLoaded);
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = 0u32;
+        let mut columns: Vec<(i32, i32)> = Vec::new();
+        for cy in cy0..=cy1 {
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    if let Some(key) = self.write_biome_at([cx * 4, cy * 4, cz * 4], biome) {
+                        changed += 1;
+                        if !columns.contains(&key) {
+                            columns.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        // One resend for each changed column, however many of its cells changed.
+        for key in columns {
+            self.after_commit(crate::game::transactions::After::Biome(key));
+        }
+        Ok(changed)
     }
     /// One residency boundary for state-bearing block writes; position refusal is vanilla.
     fn native_level_write_position(
@@ -842,10 +1145,14 @@ impl Game<'_> {
         }
         match self.native_entity_read_target(entity) {
             Some(target) => self.target_position(target),
-            None => self.native_client_display_position(entity).or_else(|| {
-                self.native_client_tracked(entity)
-                    .map(|(_, position)| position)
-            }),
+            None => self
+                .far_entity(entity)
+                .and_then(|far| Some(far.place?.position))
+                .or_else(|| self.native_client_display_position(entity))
+                .or_else(|| {
+                    self.native_client_tracked(entity)
+                        .map(|(_, position)| position)
+                }),
         }
     }
     /// The block the entity's position is in (`Entity.blockPosition`). API
@@ -857,7 +1164,11 @@ impl Game<'_> {
     /// The entity's yaw and pitch in degrees (`Entity.getYRot`, `getXRot`); 0
     /// for the kinds that don't turn. API 373.
     pub(super) fn entity_rotation(&self, entity: EntityRef) -> Option<[f32; 2]> {
-        Some(self.target_rotation(self.native_entity_read_target(entity)?))
+        match self.native_entity_read_target(entity) {
+            Some(target) => Some(self.target_rotation(target)),
+            // A player another region holds, as the roster last had them.
+            None => Some(self.far_entity(entity)?.place?.rotation),
+        }
     }
     /// The entity's type (`Entity.getType`): `minecraft:zombie`. API
     /// 373.
@@ -869,11 +1180,11 @@ impl Game<'_> {
             }
         }
     }
-    /// The entity's UUID (`Entity.getUUID`), the one it is saved with; an
-    /// entity that has none yet gets it now, as a new vanilla entity does.
-    /// On a client, the one the server added it with (a player's is its
-    /// profile's). API 373.
-    pub(super) fn entity_uuid(&mut self, entity: EntityRef) -> Option<u128> {
+    /// The entity's UUID as far as it is known (`Entity.getUUID`): a player's
+    /// profile, the one a saved entity has, or the one a writable host gave it
+    /// (`entity_uuid`). None for a mob that has none yet, and for a stale
+    /// handle. On a client, the one the server added it with. API 410.
+    pub(super) fn entity_known_uuid(&self, entity: EntityRef) -> Option<u128> {
         if let Some(r) = &self.remote {
             let id = i32::try_from(entity.id()).ok()?;
             if self.native_entity_read_target(entity).is_none()
@@ -896,17 +1207,48 @@ impl Game<'_> {
                 .copied()
                 .map(uuid_from_words);
         }
-        let words = match self.native_entity_target(entity)? {
+        let Some(target) = self.native_entity_target(entity) else {
+            return self.far_entity(entity).map(|far| far.uuid);
+        };
+        let words = match target {
             Target::Player => {
                 let dimension = self.current_player_resident_location()?.owner.dimension;
-                return self
-                    .known_resident_entity_uuid_at(dimension, entity.id())
-                    .map(uuid_from_words);
+                self.known_resident_entity_uuid_at(dimension, entity.id())?
             }
             Target::Guest(conn) => return self.command_guest(conn).map(|g| g.uuid),
-            _ => self.uuid_for(entity.id()),
+            _ => self.known_uuid_for(entity.id())?,
         };
         Some(uuid_from_words(words))
+    }
+    /// The UUID a server's entity that is not a player is known by: the one
+    /// it is saved with, else the one already minted for it.
+    fn known_uuid_for(&self, id: u32) -> Option<[i32; 4]> {
+        self.known_resident_entity_uuid_at(self.dim.key(), id)
+            .or_else(|| self.persist.uuids.get(&id).copied())
+    }
+    /// The same known UUID by entity id alone, for the goal view: the
+    /// tick's mob list is taken out of the game, so the view cannot resolve
+    /// the mob through the host, but the UUID table stays in the game.
+    pub(super) fn known_mob_uuid(&self, id: u32) -> Option<u128> {
+        self.known_uuid_for(id).map(uuid_from_words)
+    }
+    /// The entity's UUID (`Entity.getUUID`), the one it is saved with; an
+    /// entity that has none yet gets it now, as a new vanilla entity does.
+    /// On a client, the one the server added it with (a player's is its
+    /// profile's). API 373.
+    pub(super) fn entity_uuid(&mut self, entity: EntityRef) -> Option<u128> {
+        if let Some(uuid) = self.entity_known_uuid(entity) {
+            return Some(uuid);
+        }
+        // Only a server's mob (or another entity that is not a player or a
+        // guest) without a UUID gets one now; a client never mints one.
+        if self.remote.is_some() {
+            return None;
+        }
+        match self.native_entity_target(entity)? {
+            Target::Player | Target::Guest(_) => None,
+            _ => Some(uuid_from_words(self.uuid_for(entity.id()))),
+        }
     }
     /// The level the entity is in (`Entity.level`): on a client, the
     /// client's level. API 373.
@@ -914,6 +1256,9 @@ impl Game<'_> {
         let key = match self.native_entity_read_target(entity) {
             Some(t) if self.is_logical_server() => self.target_level(t).key(),
             Some(_) => self.native_level_key(),
+            None if self.is_logical_server() => {
+                Dim::from_id(&self.far_entity(entity)?.place?.dimension).key()
+            }
             None => self
                 .native_client_tracked(entity)
                 .map(|_| self.native_level_key())?,
@@ -1045,6 +1390,7 @@ pub(super) mod tests {
                 "XDG_DATA_HOME",
                 "XDG_CONFIG_HOME",
                 "XDG_RUNTIME_DIR",
+                "XDG_CACHE_HOME",
                 "HORIZON_LAUNCHER_TRASH",
                 "HORIZON_LAUNCHER_CLIPBOARD",
                 "HORIZON_LAUNCHER_DESKTOP",
@@ -1314,6 +1660,14 @@ pub(super) mod tests {
         );
     }
 
+    /// Held while a test fixture loads the resources: two loads at once in one process share the mod platform's
+    /// phase (`PhaseGuard`'s "scoped phase returns to its declared destination" panicked on one of them).
+    pub(in crate::game) fn resource_load_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOAD.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(in crate::game) fn with_game_role(
         root: std::path::PathBuf,
         role: super::super::execution_role::ExecutionRole,
@@ -1346,6 +1700,7 @@ pub(super) mod tests {
         .unwrap();
         let saves = tempfile::tempdir().unwrap();
         let settings = Settings::default();
+        let loading = resource_load_lock();
         let loaded = load_resources(
             horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
             Vec::new(),
@@ -1359,6 +1714,7 @@ pub(super) mod tests {
             &mut |_, _| unreachable!(),
         )
         .unwrap();
+        drop(loading);
         let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
         options.resources = root.clone();
         options.execution_role = role;
@@ -1430,6 +1786,30 @@ pub(super) mod tests {
             assert_eq!(game.entity_nbt(entity), Some(nbt));
             game.enter_command_level(original).unwrap();
             assert_eq!(game.dim, original);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_saved_uuid_reads_without_a_writable_host_as_entity_uuid_gives_it() {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.build_registries();
+            let uuid = (9u128 << 96) | 5;
+            assert!(game.as_console(|game| game.run_command(
+                "summon cow 8.5 70 8.5 {UUID:[I;9,0,0,5]}"
+            )));
+            let id = *game
+                .persist
+                .uuids
+                .iter()
+                .find(|(_, value)| **value == [9, 0, 0, 5])
+                .unwrap()
+                .0;
+            let entity = game.entity(id).unwrap();
+            // The read answers the saved UUID, the same one the writable read gives.
+            assert_eq!(game.entity_known_uuid(entity), Some(uuid));
+            assert_eq!(game.entity_uuid(entity), Some(uuid));
         });
     }
 
@@ -1631,6 +2011,192 @@ pub(super) mod tests {
             let level = game.level(game.dim.id()).unwrap();
             assert_eq!(level.best_neighbor_signal(game, [4, 64, 5]), Some(0));
             assert_eq!(level.signal(game, [5, 64, 5], West), Some(0));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_fills_a_box_of_biome_cells_and_refuses_whole() {
+        use horizon_client::chunk::Chunk;
+        use mod_api::BiomeFillRefusal;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level(game.dim.id()).unwrap();
+            let target = usize::from(game.world.chunks[&(0, 0)].biome(0, 64, 0) == 0);
+            let name = world_biomes!(game).list[target].name.clone();
+            // Two cells in x, one in y (64..68), two in z: four 4x4x4 cells.
+            assert_eq!(
+                game.level_fill_biome(level, [0, 64, 0], [8, 68, 8], &name),
+                Ok(4)
+            );
+            assert_eq!(
+                usize::from(game.world.chunks[&(0, 0)].biome(7, 67, 7)),
+                target,
+                "the last cell of the box changed"
+            );
+            assert_eq!(
+                game.level_fill_biome(level, [0, 64, 0], [8, 68, 8], &name),
+                Ok(0),
+                "already set"
+            );
+            assert_eq!(
+                game.level_fill_biome(level, [0, 64, 0], [8, 68, 8], "minecraft:nope"),
+                Err(BiomeFillRefusal::UnknownBiome)
+            );
+            assert_eq!(
+                game.level_fill_biome(level, [100_000, 64, 0], [100_008, 68, 8], &name),
+                Err(BiomeFillRefusal::NotLoaded),
+                "unloaded columns refuse the whole box"
+            );
+            assert_eq!(
+                game.level_fill_biome(level, [4, 64, 4], [4, 68, 8], &name),
+                Ok(0),
+                "an empty box"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_generates_an_oak_tree_and_refuses_an_unknown_feature() {
+        use horizon_client::chunk::Chunk;
+        use mod_api::FeatureRefusal;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let registry = game.pack.assets.registry;
+            let grass = registry.default_state("minecraft:grass_block").unwrap();
+            game.world.set(0, 63, 0, grass).unwrap();
+            let level = game.level(game.dim.id()).unwrap();
+            assert_eq!(
+                game.level_generate_tree(level, [0, 64, 0], "minecraft:oak"),
+                Ok(true)
+            );
+            let trunk = game.world.block(0, 64, 0);
+            assert_eq!(
+                &*game.res.facts().get(trunk).name,
+                "minecraft:oak_log",
+                "the trunk starts at the given position"
+            );
+            assert_eq!(
+                game.level_generate_tree(level, [0, 64, 0], "minecraft:nope"),
+                Err(FeatureRefusal::UnknownFeature)
+            );
+            assert_eq!(
+                game.level_generate_tree(level, [100_000, 64, 0], "minecraft:oak"),
+                Ok(false),
+                "unloaded"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_generates_a_structure_and_refuses_an_unknown_one() {
+        use horizon_client::chunk::Chunk;
+        use mod_api::StructureRefusal;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let level = game.level(game.dim.id()).unwrap();
+            assert_eq!(
+                game.level_generate_structure(level, [0, 64, 0], "minecraft:nope"),
+                Err(StructureRefusal::UnknownStructure)
+            );
+            assert_eq!(
+                game.level_generate_structure(level, [100_000, 64, 0], "minecraft:shipwreck"),
+                Ok(false),
+                "unloaded"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_level_uses_items_on_a_block_with_no_player() {
+        use horizon_core::geometry::Direction;
+        use horizon_items::items::ItemStack;
+        use mod_api::{InteractionResult, UseRefusal};
+
+        with_game(|game| {
+            // A server with its stone floor and a bystander fake; the actor is made per call.
+            crate::game::native_server::fake_action_tests::fake(game, None, 0);
+            let registry = game.pack.assets.registry;
+            let dirt = registry.default_state("minecraft:dirt").unwrap();
+            let copper = registry.default_state("minecraft:copper_block").unwrap();
+            game.world.set(-2, 64, 0, dirt).unwrap();
+            game.world.set(2, 64, 0, copper).unwrap();
+            let level = game.level(game.dim.id()).unwrap();
+            let stack = |item| ItemStack::new(item, 1);
+            // A hoe tills dirt with air above it.
+            assert_eq!(
+                game.level_use_item_on_block(
+                    level,
+                    [-2, 64, 0],
+                    stack("minecraft:iron_hoe"),
+                    Direction::Up
+                ),
+                Ok(InteractionResult::Success)
+            );
+            let tilled = game.world.block(-2, 64, 0);
+            assert_eq!(&*game.res.facts().get(tilled).name, "minecraft:farmland");
+            // Honeycomb waxes copper.
+            assert_eq!(
+                game.level_use_item_on_block(
+                    level,
+                    [2, 64, 0],
+                    stack("minecraft:honeycomb"),
+                    Direction::Up
+                ),
+                Ok(InteractionResult::Success)
+            );
+            let waxed = game.world.block(2, 64, 0);
+            assert_eq!(
+                &*game.res.facts().get(waxed).name,
+                "minecraft:waxed_copper_block"
+            );
+            // An item with no use on a block passes; an empty stack is refused; an unloaded
+            // position fails.
+            assert_eq!(
+                game.level_use_item_on_block(
+                    level,
+                    [-2, 64, 0],
+                    stack("minecraft:diamond"),
+                    Direction::Up
+                ),
+                Ok(InteractionResult::Pass)
+            );
+            assert_eq!(
+                game.level_use_item_on_block(
+                    level,
+                    [-2, 64, 0],
+                    ItemStack::new("minecraft:iron_hoe", 0),
+                    Direction::Up
+                ),
+                Err(UseRefusal::UnknownItem)
+            );
+            assert_eq!(
+                game.level_use_item_on_block(
+                    level,
+                    [100_000, 64, 0],
+                    stack("minecraft:iron_hoe"),
+                    Direction::Up
+                ),
+                Ok(InteractionResult::Fail)
+            );
         });
     }
 
@@ -1937,6 +2503,74 @@ pub(super) mod tests {
                 game.tick_scheduled().unwrap();
                 assert_eq!(signal_reads(), reads, "after {elapsed} ticks");
             }
+        });
+    }
+
+    /// `tick_block`'s host updates neighbours as `Level.updateNeighborsAt` and its kin do, and
+    /// tells one block of a change (`Level.neighborChanged`), inside the tick's write; a block
+    /// part's `on_place` runs where `onPlace` does and may write and handle it (#21398). TNT
+    /// shows each: it primes (and leaves) on a neighbour update while powered, and on placement
+    /// beside power unless the part handles that.
+    #[test]
+    #[ignore = "daily"]
+    fn the_tick_host_updates_neighbours_and_a_part_handles_on_place() {
+        use mod_platform::__private::part_tests::{
+            on_places, tick_neighbours_and_on_place_game_thread, tick_writes,
+        };
+
+        tick_neighbours_and_on_place_game_thread();
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let registry = game.pack.assets.registry;
+            let state = |name: &str| registry.default_state(name).unwrap();
+            for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+                let mut chunk = horizon_client::chunk::Chunk::empty(x, z);
+                chunk.lit = true;
+                game.world.chunks.insert((x, z), std::sync::Arc::new(chunk));
+            }
+            game.block_ticks
+                .add_empty_chunk(horizon_core::position::ChunkPos::new(0, 0))
+                .unwrap();
+            // Put down without telling anyone: glass, the redstone block two east of it, and TNT
+            // east of and south of the redstone block, powered and not yet primed.
+            let (glass, power, east, south) = ([4, 64, 5], [6, 64, 5], [7, 64, 5], [6, 64, 6]);
+            for (pos, name) in [
+                (glass, "minecraft:glass"),
+                (power, "minecraft:redstone_block"),
+                (east, "minecraft:tnt"),
+                (south, "minecraft:tnt"),
+            ] {
+                game.world.set(pos[0], pos[1], pos[2], state(name)).unwrap();
+            }
+            let at = |p: [i32; 3]| horizon_core::position::BlockPos::new(p[0], p[1], p[2]);
+            let block = |game: &mut super::super::Game<'_>, p: [i32; 3]| {
+                let id = game.world.block(p[0], p[1], p[2]);
+                registry.state(id).unwrap().name.clone()
+            };
+            let tick_glass = |game: &mut super::super::Game<'_>| {
+                game.with_level(|b, level, ticks| b.schedule_tick(level, ticks, at(glass), 1));
+                game.world.game_time += 1;
+                game.tick_scheduled().unwrap();
+            };
+            // First tick: the redstone block's neighbours but its south side. The east TNT
+            // primes and goes; the south one is not told.
+            tick_glass(game);
+            assert_eq!(tick_writes(), [true]);
+            assert_eq!(&*block(game, east), "minecraft:air");
+            assert_eq!(&*block(game, south), "minecraft:tnt");
+            // Second tick: the south TNT alone is told, and primes.
+            tick_glass(game);
+            assert_eq!(tick_writes(), [true]);
+            assert_eq!(&*block(game, south), "minecraft:air");
+
+            // TNT set on the redstone block: its part is told where it landed, writes stone on
+            // top of it and handles the placement, so the TNT doesn't prime.
+            let dimension = game.dim.id().to_owned();
+            let top = [6, 65, 5];
+            assert!(game.native_set_block(&dimension, top, state("minecraft:tnt"), 3));
+            assert_eq!(on_places(), [(top, false)]);
+            assert_eq!(&*block(game, top), "minecraft:tnt");
+            assert_eq!(&*block(game, [6, 66, 5]), "minecraft:stone");
         });
     }
 
@@ -2456,7 +3090,7 @@ pub(super) mod tests {
             held.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("kept".into()));
             game.inventory[game.selected] = Some(held.clone());
             game.mobs.push(Mob::new(12, kind.clone(), Vec3::ZERO, 0.0));
-            assert!(game.interact_sulfur_cube(0, &item));
+            assert!(game.interact_sulfur_cube(0, &item).unwrap());
             assert_eq!(game.inventory[game.selected].as_ref().unwrap().count, 2);
             held.count = 1;
             assert_eq!(game.mobs[0].equipment_stacks()[6], Some(held.clone()));
@@ -2586,6 +3220,8 @@ pub(super) mod tests {
                         ticks_frozen: 0,
                         invulnerable: false,
                         invulnerable_time: 0,
+                        impulse: Default::default(),
+                        spawn_extra_particles_on_fall: false,
                     });
                 }
                 guest.inventory[0] = Some(ItemStack::new("minecraft:stone", 1));
@@ -4081,6 +4717,7 @@ pub(super) mod tests {
                 .unwrap()
         };
         game.inventory[game.selected] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:light".into(),
             count: 1,
             damage: 0,
@@ -4390,6 +5027,7 @@ pub(super) mod tests {
                 panic!("chest block entity missing")
             };
             items[0] = Some(horizon_client::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:diamond".into(),
                 count: 3,
                 damage: 0,
@@ -4540,8 +5178,8 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
-            game.spawn_entity(16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(16, 16, "minecraft:pig", [40.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level
@@ -4586,7 +5224,9 @@ pub(super) mod tests {
         use horizon_core::geometry::Vec3;
         use horizon_protocol::{
             connection::Pipe,
-            packets::play::{AddEntity, Clientbound as C, RemoveEntities},
+            packets::play::{
+                AddEntity, Clientbound as C, PlayerInfo, PlayerInfoUpdate, RemoveEntities,
+            },
         };
         use mod_api::{Host, LevelRef};
         with_game(|game| {
@@ -4606,7 +5246,7 @@ pub(super) mod tests {
                 .unwrap();
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let add_player = |game: &mut crate::game::Game<'_>, id, uuid, x| {
                 game.handle_packet(C::AddEntity(AddEntity {
                     id,
@@ -4621,6 +5261,20 @@ pub(super) mod tests {
                 }))
                 .unwrap();
             };
+            // Vanilla refuses a player entity with no player-info entry, so
+            // the roster entries land before the spawns.
+            game.handle_packet(C::PlayerInfoUpdate(PlayerInfoUpdate {
+                actions: 1,
+                entries: [9, 10, 11]
+                    .into_iter()
+                    .map(|uuid| PlayerInfo {
+                        uuid,
+                        name: Some(format!("Player{uuid}")),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }))
+            .unwrap();
             // 18 stands in the box, 19 far outside it, 20 in it until the server removes it.
             add_player(game, 18, 9, 1.0);
             add_player(game, 19, 10, 40.0);
@@ -4673,7 +5327,7 @@ pub(super) mod tests {
             remote.profile = 42;
             game.player =
                 Some(horizon_client::motion::PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
-            game.spawn_entity(15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
             let level = game.level("minecraft:overworld").unwrap();
             let ids = |host: &dyn Host, level: LevelRef, min, max| {
                 level
@@ -4703,8 +5357,64 @@ pub(super) mod tests {
             );
         });
     }
+
+    #[test]
+    #[ignore = "daily"]
+    fn level_entity_by_uuid_resolves_in_place_and_refuses_parked_other_and_stale() {
+        use crate::game::execution_role::ExecutionRole;
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+        use mod_api::{DimensionKey, EntityUuid, Host, LevelRef, WorldEpoch};
+
+        with_game(|game| {
+            let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs.push(Mob::new(90, kind, Vec3::ZERO, 0.0));
+            let pig = game.entity(90).expect("spawned pig handle");
+            let uuid = EntityUuid(pig.uuid(game).expect("pig UUID"));
+            let overworld = game.level("minecraft:overworld").expect("overworld handle");
+            let stale = LevelRef::new(
+                WorldEpoch::new(overworld.epoch().get() + 1),
+                overworld.dimension(),
+            );
+
+            // Resolves through the in-place level handle; another level and stale handle return None.
+            let host: &dyn Host = game;
+            assert_eq!(overworld.entity_by_uuid(host, uuid), Some(pig));
+            assert_eq!(overworld.entity_by_uuid(host, EntityUuid(u128::MAX)), None);
+            assert_eq!(
+                LevelRef::new(overworld.epoch(), DimensionKey::NETHER).entity_by_uuid(host, uuid),
+                None
+            );
+            assert_eq!(stale.entity_by_uuid(host, uuid), None);
+
+            // Parking the overworld by switching to the nether makes both the parked overworld
+            // handle and the active nether handle return None for the overworld pig.
+            assert!(
+                game.enter_command_level(super::super::Dim::Nether)
+                    .is_some()
+            );
+            let nether = game.level("minecraft:the_nether").expect("nether handle");
+            let host: &dyn Host = game;
+            assert_eq!(overworld.entity_by_uuid(host, uuid), None);
+            assert_eq!(nether.entity_by_uuid(host, uuid), None);
+
+            // Switching back restores lookup through the overworld handle, while a client role refuses.
+            assert!(
+                game.enter_command_level(super::super::Dim::Overworld)
+                    .is_some()
+            );
+            assert_eq!(overworld.entity_by_uuid(game, uuid), Some(pig));
+            game.options.execution_role = ExecutionRole::Client;
+            assert_eq!(overworld.entity_by_uuid(game, uuid), None);
+        });
+    }
 }
 
 #[cfg(test)]
 #[path = "native_entity_refs/restitution_replay_tests.rs"]
 mod restitution_replay_tests;
+
+#[cfg(test)]
+#[path = "native_entity_refs/sculk_teleport_tests.rs"]
+mod sculk_teleport_tests;

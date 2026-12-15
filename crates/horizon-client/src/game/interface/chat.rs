@@ -1,5 +1,7 @@
 //! Chat, the command registries and the per-world state behind commands
 //! (game rules, the world clock, difficulty), bound to the game.
+#[path = "chat/submit.rs"]
+mod submit;
 #[cfg(test)]
 #[path = "chat/suggestion_completion_tests.rs"]
 mod suggestion_completion_tests;
@@ -10,7 +12,10 @@ use horizon_client::{
         Chat, ChatAbilities, ChatAction, ChatScreen, ChatSource, ChatVisibility, Commands,
         QUEUE_EXPAND_ID, SYSTEM_INDICATOR, normalize_chat_message,
     },
-    command::{ArgType, Dispatcher, MOD_COMMAND, Registries},
+    command::{
+        ArgType, Context, Dispatcher, MOD_COMMAND, Registries, Suggestion, SuggestionsBuilder,
+        Suggests,
+    },
     gamerules::GameRules,
     hud::HudBatch,
     screen_draw::Measure,
@@ -33,6 +38,21 @@ pub(super) fn chat_tree(
         Some(server) => &server.chat_tree,
         None => horizon_client::command::vanilla::game_dispatcher(),
     }
+}
+/// `SharedSuggestionProvider.suggest` of `TagCommand.getTags`: the tags
+/// `SharedSuggestionProvider.matchesSubStr` matches the word at `start`.
+pub(in crate::game) fn tag_suggestions(
+    command: &str,
+    start: usize,
+    tags: &[String],
+) -> Vec<Suggestion> {
+    let mut builder = SuggestionsBuilder::new(command, start);
+    builder.suggest_matching(
+        tags.iter()
+            .map(String::as_str)
+            .filter(|tag| tag.encode_utf16().count() <= 32767),
+    );
+    builder.out
 }
 /// The arguments of a typed `/profiler` the client answers itself: only when the chat tree's `profiler` is Horizon's, else the server or mod that owns the name runs it.
 fn horizon_profiler_args<'a>(
@@ -153,6 +173,18 @@ fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
 }
 
 impl Game<'_> {
+    /// Resolve the mod policy once for the local chat, not on receipt, layout or submit.
+    pub(super) fn configure_chat_history(&mut self) {
+        let mut capacity = None;
+        self.native_chat_history_capacity(
+            horizon_client::chat::DEFAULT_HISTORY_CAPACITY,
+            &mut capacity,
+        );
+        if let Some(capacity) = capacity {
+            self.ui.chat.configure_history_capacity(capacity);
+        }
+    }
+
     /// The tree the chat box colours, completes and parses with for the
     /// world's connection: `base`, the tree the server sent, or the game's own
     /// before it does. Built where that base changes — once per connection —
@@ -780,6 +812,19 @@ impl Game<'_> {
         ids.sort();
         self.ui.registries.loot_tables = ids;
     }
+    /// `ResourceArgument`'s damage types are the server's: the installed
+    /// catalog's, vanilla's with the content mods' and the world packs'. A world
+    /// opening installs its catalog after [`Self::build_registries`] ran, so
+    /// function admission syncs again before it compiles the pack's functions.
+    pub(in crate::game) fn sync_damage_type_registry(&mut self) {
+        self.ui.registries.damage_types = self
+            .health_resources
+            .damage
+            .entries()
+            .map(|(_, d)| d.name.clone())
+            .collect();
+        self.ui.registries.sync_damage_type_ids();
+    }
     /// Registry contents for argument parsing (built when a world opens).
     pub(super) fn build_registries(&mut self) {
         let permission = owner_permission(self.allow_commands());
@@ -787,12 +832,6 @@ impl Game<'_> {
         reg.permission = permission;
         let ids = resource_ids(&self.options.resources);
         self.ui.registries.recipes = ids.recipes.clone();
-        self.ui.registries.damage_types = self
-            .health_resources
-            .damage
-            .entries()
-            .map(|(_, d)| d.name.clone())
-            .collect();
         self.sync_loot_table_ids();
         // ResourceOrIdArgument decodes an inline feature while the command is
         // parsed, with the codec and blocks placement uses (the world's live features,
@@ -907,6 +946,8 @@ impl Game<'_> {
                 break;
             }
         }
+        // After the export: its damage type entry brings vanilla's tags, which the ids join.
+        self.sync_damage_type_registry();
         let reg = &mut self.ui.registries;
         // Native component names were validated and frozen before resources loaded.
         // The same inventory supplies both wire IDs and command components.
@@ -972,6 +1013,54 @@ impl Game<'_> {
                 uuid: remote.profile,
                 name: remote.profile_name.clone(),
             });
+    }
+    /// ServerCommandSuggestionsProvider: the completions of a guest's command.
+    /// `TagCommand`'s `tag remove` completes from `getTags`, the tags of the
+    /// parsed `targets`, which only the server can resolve and does as the
+    /// guest (`EntityArgument.getEntities(c, "targets")`).
+    pub(super) fn guest_command_suggestions(
+        &mut self,
+        conn: u32,
+        d: &Dispatcher,
+        command: &str,
+    ) -> ((usize, usize), Vec<Suggestion>) {
+        let parse = d.parse(command, &self.ui.registries);
+        let ((start, end), mut suggestions) =
+            d.client_suggestions(&parse, command.len(), &self.ui.registries);
+        let mut range = (start, end);
+        if matches!(
+            d.suggests_at(&parse, command.len(), self.ui.registries.permission),
+            Some(Suggests::EntityTags)
+        ) {
+            let (_, at, context) = parse.context.suggestion_context(command.len());
+            let at = at.min(command.len());
+            let tags = self
+                .as_guest(conn, |g| g.tag_suggestion_values(context))
+                .unwrap_or_default();
+            let tags = tag_suggestions(command, at, &tags);
+            if !tags.is_empty() {
+                suggestions.extend(tags);
+                // `Suggestions.merge`: the word the tags complete, not the
+                // empty range an answer-less local list leaves.
+                range = (at, command.len());
+            }
+        }
+        (range, suggestions)
+    }
+    /// `TagCommand.getTags`: every tag of the parsed `targets`, each once.
+    pub(in crate::game) fn tag_suggestion_values(&mut self, ctx: &Context) -> Vec<String> {
+        let Ok(targets) = self.entities(ctx, "targets", false) else {
+            return Vec::new();
+        };
+        let mut tags: Vec<String> = Vec::new();
+        for target in targets {
+            for tag in self.tags_of(target) {
+                if !tags.contains(&tag) {
+                    tags.push(tag);
+                }
+            }
+        }
+        tags
     }
     /// `ChatComponent.createScreen`: T or / opens the chat with the draft kept
     /// last time, when this method can restore it (a command draft only for
@@ -1048,6 +1137,19 @@ impl Game<'_> {
             self.capture(true);
         }
     }
+    /// `ChatScreen.removed` with the INTERRUPTED reason (another screen, or
+    /// none, took the chat's place): the text left in the box stays the draft.
+    pub(super) fn chat_screen_interrupted(&mut self) {
+        let text = self
+            .ui
+            .chat_screen
+            .as_ref()
+            .map_or_else(String::new, |s| s.value().to_owned());
+        self.keep_chat_draft(&text, ChatExit::Interrupted);
+        self.ui.chat_draft_shown = false;
+        self.ui.chat_screen = None;
+        self.ui.chat.reset_scroll();
+    }
     /// `ChatScreen.removed`: the text left in the box becomes the draft unless
     /// `shouldDiscardDraft` (closed on purpose without Save Chat Drafts, or
     /// sent); blank text discards the draft. A draft still shown unchanged
@@ -1083,15 +1185,7 @@ impl Game<'_> {
         // Another screen took over the open chat (death, a container the
         // server opened): `ChatScreen.removed` runs with the INTERRUPTED reason.
         if self.screen != Screen::Chat && self.ui.chat_screen.is_some() {
-            let text = self
-                .ui
-                .chat_screen
-                .as_ref()
-                .map_or_else(String::new, |s| s.value().to_owned());
-            self.keep_chat_draft(&text, ChatExit::Interrupted);
-            self.ui.chat_draft_shown = false;
-            self.ui.chat_screen = None;
-            self.ui.chat.reset_scroll();
+            self.chat_screen_interrupted();
         }
         if self.screen != Screen::Chat {
             self.ui.in_bed_chat = false;
@@ -1163,6 +1257,13 @@ impl Game<'_> {
             capture.push(text);
             return;
         }
+        self.system_message_local(text);
+    }
+    /// `system_message` without the command capture: a line the window
+    /// shows itself even while a guest's command output is being captured
+    /// for that guest, so the line is not echoed back to them a second
+    /// time with the feedback.
+    pub(super) fn system_message_local(&mut self, text: Text) {
         // Connected to a server (single player's own included), the chat on
         // screen is the connection's: the game's own messages join it.
         if self.remote.is_some() {
@@ -1237,6 +1338,8 @@ impl Game<'_> {
     }
     /// A key (and the text it typed) while the chat screen is open.
     pub(super) fn chat_key_code(&mut self, key: KeyCode, typed_text: Option<&str>) {
+        // Tab shows the list with what mods add to the text so far.
+        self.ask_chat_suggestions();
         // The live modifiers, not `self.keys`: every ModifiersChanged runs
         // sync_toggle, which drops ShiftLeft and ControlLeft from `self.keys`
         // while a screen is open.
@@ -1286,20 +1389,7 @@ impl Game<'_> {
                 self.close_chat(ChatExit::Intentional);
             }
             ChatAction::Submit(message) => {
-                // InBedChatScreen sends without closing (`closeOnSubmit` is
-                // false): the box empties and the screen stays.
-                if self.ui.in_bed_chat && self.sleeping.is_some() {
-                    screen.suggest_command(&m, &c, "");
-                    self.ui.chat.reset_scroll();
-                    self.ui.chat_screen = Some(screen);
-                } else {
-                    // The screen is taken here, so close_chat sees no text: a sent
-                    // message discards the draft (DONE).
-                    self.close_chat(ChatExit::Done);
-                }
-                if !message.is_empty() {
-                    self.handle_chat_input(&message);
-                }
+                self.submit_chat_line(screen, &message);
             }
             ChatAction::None => {
                 // charTyped: the text the key typed.
@@ -1327,6 +1417,27 @@ impl Game<'_> {
                 &completion.text,
                 &completion.input,
             );
+        }
+    }
+    /// `chat_suggestions`: mods' completions for the plain chat text the box
+    /// just worked out its list for (`ChatScreen::take_chat_query`), joined to
+    /// that list. With no mod listening nothing is asked or copied.
+    fn ask_chat_suggestions(&mut self) {
+        if !mod_api::__private::listened(mod_api::HookId::ChatSuggestions) {
+            return;
+        }
+        let Some((input, cursor)) = self
+            .ui
+            .chat_screen
+            .as_mut()
+            .and_then(ChatScreen::take_chat_query)
+        else {
+            return;
+        };
+        let mut suggestions = Vec::new();
+        self.native_chat_suggestions(&input, cursor, &mut suggestions);
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.add_chat_suggestions(&input, cursor, suggestions);
         }
     }
     /// The server's completions for an `ask_server` request
@@ -1746,6 +1857,9 @@ impl Game<'_> {
         Some(horizon_protocol::crypto::uuid_string(bits))
     }
     pub(super) fn draw_chat_screen(&mut self, batch: &mut HudBatch) {
+        // A change no key was pressed after (a click, a paste, the chat opening
+        // on a draft) reaches mods by the next frame.
+        self.ask_chat_suggestions();
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         self.gui_layer("minecraft:chat", batch, |g, batch| g.draw_chat(batch));
         let Some(mut screen) = self.ui.chat_screen.take() else {
@@ -1896,7 +2010,8 @@ impl Game<'_> {
         self.ui.registries.random_sequences = self.rand_sequences.ids();
         &mut self.ui.registries
     }
-    /// Advance every clock the world has met (ServerClockManager.tick) when `advance_time` allows
+    /// Advance every registered clock (ServerClockManager.init makes one per
+    /// WORLD_CLOCK element and tick ticks them all) when `advance_time` allows
     /// it: each at its own rate, unless paused. The active clock's total is World.day_time.
     pub(super) fn advance_clock(&mut self) {
         if !self
@@ -1909,6 +2024,11 @@ impl Game<'_> {
             return;
         }
         let mut names: Vec<String> = self.ui.command_clocks.keys().cloned().collect();
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         let active = self.active_clock().to_owned();
         for name in [
             OVERWORLD_CLOCK.to_owned(),
@@ -1951,6 +2071,14 @@ impl Game<'_> {
             self.ui.command_clocks.get(clock).map_or(0, |c| c.0)
         }
     }
+    /// The named clock's total the sky samples a timeline on: a remote
+    /// client's `ClientClockManager` total, else the integrated server's.
+    pub(in crate::game) fn named_clock_time(&self, clock: &str) -> i64 {
+        match &self.remote {
+            Some(remote) => remote.clock_time_by_name(clock),
+            None => self.command_clock_time(clock),
+        }
+    }
     pub(in crate::game) fn set_command_clock_time(&mut self, clock: &str, total: i64) {
         if clock == "minecraft:the_end" {
             self.world.end_clock = total;
@@ -1989,7 +2117,8 @@ impl Game<'_> {
             .unwrap_or_else(|| OVERWORLD_CLOCK.to_owned())
     }
     /// What the LAN hub's time packets need: the Overworld's total while `World.day_time` follows
-    /// another clock, and that clock with its rate.
+    /// another clock, and that clock with its rate; each instance's partial tick
+    /// (`ServerClockInstance.packNetworkState`).
     pub(in crate::game) fn sync_hub_clocks(&mut self) {
         let active = self.active_clock().to_owned();
         let overworld = self.command_clock_time(OVERWORLD_CLOCK);
@@ -2005,13 +2134,25 @@ impl Game<'_> {
             0.0
         };
         if let Some(host) = self.lan.as_mut() {
+            host.hub.overworld_partial = self.ui.clock.partial;
+            host.hub.end_partial = self.ui.end_clock.partial;
             if active == OVERWORLD_CLOCK {
                 host.hub.overworld_day = None;
                 host.hub.level_clock = None;
             } else {
                 host.hub.overworld_day = Some(overworld);
-                host.hub.level_clock = Some((active, rate));
+                host.hub.level_clock = Some((active, rate, state.partial));
             }
+        }
+    }
+    /// A `/time` mutation of a clock instance (`ServerClockManager.modifyClock`):
+    /// refresh what the hub would tell and bump its clock revision for the next
+    /// publication to each audience, partial resets included — the jump threshold
+    /// in `sync_world` alone would swallow a reset whose total barely moved.
+    pub(in crate::game) fn note_clock_mutation(&mut self) {
+        self.sync_hub_clocks();
+        if let Some(host) = self.lan.as_mut() {
+            host.hub.clock_revision = host.hub.clock_revision.wrapping_add(1);
         }
     }
     /// Makes `to` the clock `World.day_time` follows, as the level entered has it as its default
@@ -2067,6 +2208,7 @@ impl Game<'_> {
             fire_spread_radius_around_player: r
                 .int_at(horizon_client::gamerules::vanilla::FIRE_SPREAD_RADIUS_AROUND_PLAYER),
             spread_vines: r.bool_at(horizon_client::gamerules::vanilla::SPREAD_VINES),
+            tnt_explodes: r.bool_at(horizon_client::gamerules::vanilla::TNT_EXPLODES),
         }
     }
     /// Apply rules mirrored in other state (natural regeneration, difficulty).
@@ -2161,6 +2303,14 @@ impl Game<'_> {
         self.world.day_time = self.switch_clock(&clock);
         self.ui.chat.clear();
         self.build_registries();
+        // `ServerClockManager.init`: one instance per registered world clock,
+        // loaded above where the save had it; the rest start at 0 here and
+        // tick from the first tick, never-met clocks included.
+        for name in self.ui.registries.ids("minecraft:world_clock").to_vec() {
+            if name != OVERWORLD_CLOCK && name != "minecraft:the_end" {
+                self.ui.command_clocks.entry(name).or_default();
+            }
+        }
         // The world opens with its test instances (`Registries.TEST_INSTANCE`).
         self.snapshot_test_defs();
         self.sync_rules();
@@ -3142,9 +3292,13 @@ mod enchantment_snapshot_tests {
                 .unwrap()
                 .unwrap(),
         );
-        game.world_tables.as_mut().unwrap().stations.enchantments = synced.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            synced;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = synced.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = synced;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")
@@ -3187,9 +3341,13 @@ mod enchantment_snapshot_tests {
             assert_eq!(reg.ids("minecraft:item"), item_ids);
             assert_eq!(reg.effects, effects);
         }
-        game.world_tables.as_mut().unwrap().stations.enchantments = base.clone();
-        std::sync::Arc::make_mut(&mut game.world_tables.as_mut().unwrap().items).enchantments =
-            base;
+        let tables = game
+            .world_tables
+            .as_mut()
+            .and_then(std::sync::Arc::get_mut)
+            .unwrap();
+        std::sync::Arc::make_mut(&mut tables.stations).enchantments = base.clone();
+        std::sync::Arc::make_mut(&mut tables.items).enchantments = base;
         assert!(
             game.active_enchantment_definitions()
                 .get("h024:audit")

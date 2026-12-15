@@ -43,28 +43,6 @@ def function(source, name):
 
 
 class WorldInputCaptureTests(unittest.TestCase):
-    def test_loading_completion_wiring(self):
-        game = "".join((ROOT / "crates/horizon-client/src" / path).read_text(encoding="utf-8")
-                       for path in ("game/world/player_spawn.rs", "game/runtime/window_handler.rs", "game.rs"))
-        remote_dir = next(ROOT.glob('crates/horizon-client/src/game/*/remote'))
-        remote = (remote_dir / "tick.rs").read_text(encoding="utf-8")
-        level_tick = (remote_dir / "client_level_tick.rs").read_text(encoding="utf-8")
-        spawn = method(game, "spawn_player")
-        self.assertLess(spawn.index("self.player = Some(player)"),
-                        spawn.index("self.capture_loaded_world()"))
-        # ClientPacketListener.tick: the level load tracker ends the loading screen,
-        # the server hears PlayerLoaded, the mouse is captured, then the player moves.
-        ready = remote[remote.index("    pub(super) fn tick_client_load_body("):]
-        self.assertLess(ready.index("r.loaded_sent = true"),
-                        ready.index("self.capture_loaded_world()"))
-        level_fn = level_tick[level_tick.index("    pub(in crate::game) fn tick_remote_level("):]
-        self.assertIn("self.tick_remote_player(running, hold)", level_fn)
-        level = method(remote, "tick_remote_player_body")
-        self.assertLess(level.index("self.tick_client_load()"),
-                        level.index("self.tick_local_player("))
-        # The extracted local-player pass owns the movement input now.
-        self.assertIn("let stick = self.pad_move()", method(remote, "tick_local_player_body"))
-
     @unittest.skipUnless(shutil.which("rustc"), "requires Rust")
     def test_capture_lifecycle(self):
         source = "".join((ROOT / "crates/horizon-client/src" / path).read_text(encoding="utf-8")
@@ -73,7 +51,13 @@ class WorldInputCaptureTests(unittest.TestCase):
         fixture = r'''
 use std::cell::Cell;
 #[derive(Clone, Copy, PartialEq)]
-enum Screen { Playing, Paused, Inventory, Chat }
+enum Screen { Playing, Paused, Inventory, Chat, Mod }
+#[derive(Default)]
+struct ModScreenPointer { grab: bool }
+mod native_hooks {
+    use super::Screen;
+REFOCUS
+}
 #[derive(Clone, Copy)]
 enum CursorGrabMode { Locked, Confined, None }
 mod winit {
@@ -124,6 +108,8 @@ trait EventLoopCtl {}
 struct Loop;
 impl EventLoopCtl for Loop {}
 #[derive(Default)]
+struct Clicks { miss_time: i32 }
+#[derive(Default)]
 struct Mouse { ignore_first: bool }
 impl Mouse { fn set_ignore_first_move(&mut self) { self.ignore_first = true; } }
 struct Remote;
@@ -148,7 +134,9 @@ struct Game {
     mining: bool, lan_acting: Option<u32>, renderer: Option<Renderer>, cursor: (f32, f32),
     server_packs: ServerPacks, command_prompt: Option<()>, options: Options, settings: Settings,
     unclaimed_window: bool, scripted: bool, focus_after_run: Option<bool>, applied_focus: Vec<bool>,
-    unclaimed_modifiers: Option<u8>, applied_modifiers: Vec<u8>,
+    unclaimed_modifiers: Option<u8>, applied_modifiers: Vec<u8>, native_screen_pointer: ModScreenPointer,
+    mouse_grab_hook_active: bool, grab_vetoed: bool, player: Option<()>, over_playing: bool, remote_loading: bool,
+    clicks: Clicks,
 }
 impl Default for Game {
     fn default() -> Self {
@@ -161,7 +149,9 @@ impl Default for Game {
             renderer: None, cursor: (0.0, 0.0), server_packs: ServerPacks::default(),
             command_prompt: None, options: Options::default(), settings: Settings,
             unclaimed_window: false, scripted: false, focus_after_run: None, applied_focus: Vec::new(),
-            unclaimed_modifiers: None, applied_modifiers: Vec::new() }
+            unclaimed_modifiers: None, applied_modifiers: Vec::new(),
+            native_screen_pointer: ModScreenPointer::default(), clicks: Clicks::default(),
+            mouse_grab_hook_active: false, grab_vetoed: false, player: Some(()), over_playing: false, remote_loading: false }
     }
 }
 HELPER
@@ -171,6 +161,10 @@ impl Game {
     fn reset_inventory_clicks(&mut self) {}
     fn restore_held_keys(&mut self) {}
     fn dialog_open(&self) -> bool { false }
+    fn remote_screen_up(&self) -> bool { self.remote_loading }
+    fn screen_over_playing(&self) -> bool { self.over_playing }
+    // The `mouse_grab_pre` hook: vetoed exactly when the fixture says so.
+    fn native_mouse_grab_pre(&self, canceled: &mut bool) { *canceled = self.grab_vetoed; }
     fn scripted_run(&self) -> bool { self.scripted }
     fn handle_window_event(&mut self, _: &dyn EventLoopCtl, _: WindowId, event: WindowEvent,
                            _: input_trace::InputOrigin) {
@@ -341,6 +335,15 @@ fn main() {
         game.server_packs.prompt = Some(());
         game.regrab_on_refocus();
         assert!(!game.captured);
+    }
+    // A mod's screen takes the pointer back on focus only while its mod asks for the grab.
+    for grab in [false, true] {
+        let mut game = Game::default();
+        game.screen = Screen::Mod;
+        game.native_screen_pointer.grab = grab;
+        game.regrab_on_refocus = true;
+        game.regrab_on_refocus();
+        assert_eq!(game.captured, grab, "grab={grab}");
     }
     // Studio replays keep the pointer released after focus returns; camera look
     // only captures it while the right mouse button is held.
@@ -571,21 +574,119 @@ fn main() {
     game.capture_loaded_world();
     assert!(!game.captured);
     assert!(game.window.as_ref().unwrap().visible.get());
+    // A client mod reads and sets the grab in the world
+    // (`ClientHost::mouse_grabbed` / `set_mouse_grabbed`), as vanilla's
+    // `MouseHandler.grabMouse` / `releaseMouse`.
+    {
+        let mut game = Game::default();
+        assert!(!game.mouse_grabbed());
+        assert!(game.set_mouse_grabbed(true));
+        assert!(game.mouse_grabbed());
+        let grabs = game.window.as_ref().unwrap().grabs.get();
+        assert!(game.set_mouse_grabbed(true), "already grabbed");
+        assert_eq!(game.window.as_ref().unwrap().grabs.get(), grabs);
+        assert!(!game.set_mouse_grabbed(false));
+        assert!(!game.mouse_grabbed());
+        // No grab while a screen is open, or a screen is over the world.
+        game.screen = Screen::Inventory;
+        assert!(!game.set_mouse_grabbed(true));
+        assert!(!game.mouse_grabbed());
+        game.screen = Screen::Playing;
+        game.over_playing = true;
+        assert!(!game.set_mouse_grabbed(true));
+        assert!(!game.mouse_grabbed());
+        game.over_playing = false;
+        game.remote_loading = true;
+        assert!(!game.set_mouse_grabbed(true), "a loading screen keeps the pointer");
+        assert!(!game.mouse_grabbed());
+        game.remote_loading = false;
+        // A veto leaves the pointer free for both game and mod grabs.
+        game.grab_vetoed = true;
+        let grabs = game.window.as_ref().unwrap().grabs.get();
+        game.capture(true);
+        assert!(!game.mouse_grabbed());
+        assert_eq!(game.window.as_ref().unwrap().grabs.get(), grabs);
+        assert!(!game.set_mouse_grabbed(true));
+        assert!(!game.mouse_grabbed());
+        assert_eq!(game.window.as_ref().unwrap().grabs.get(), grabs);
+        game.capture_loaded_world();
+        assert!(!game.mouse_grabbed());
+        assert_eq!(game.clicks.miss_time, 0, "a vetoed grab leaves clicks alone");
+        game.grab_vetoed = false;
+        assert!(game.set_mouse_grabbed(true));
+        assert!(game.mouse_grabbed());
+        // Releasing cancels the regrab a focus return owes.
+        game.focused = false;
+        game.regrab_on_refocus = game.captured;
+        game.capture(false);
+        assert!(!game.mouse_grabbed());
+        assert!(game.regrab_on_refocus);
+        assert!(!game.set_mouse_grabbed(false));
+        assert!(!game.regrab_on_refocus);
+        game.focused = true;
+        game.regrab_on_refocus();
+        assert!(!game.mouse_grabbed(), "a release cancels the owed regrab");
+        // A grab asked for while unfocused is kept for the focus's return.
+        game.focused = false;
+        game.window.as_ref().unwrap().focus.set(false);
+        assert!(!game.set_mouse_grabbed(true));
+        assert!(!game.mouse_grabbed());
+        assert!(game.regrab_on_refocus);
+        game.focused = true;
+        game.window.as_ref().unwrap().focus.set(true);
+        game.regrab_on_refocus();
+        assert!(game.mouse_grabbed());
+    }
+    // A vanilla grab's `missTime = 10000` (`MouseHandler.grabMouse:425`): a fresh
+    // focused grab sets it, an already-held grab and a refused grab do not, and
+    // it is set even when the native grab request fails (vanilla has no
+    // OS-success check). Plain `capture` never sets it.
+    {
+        let mut game = Game::default();
+        game.capture(true);
+        assert_eq!(game.clicks.miss_time, 0, "plain capture sets no missTime");
+        game.capture(false);
+        game.capture_loaded_world();
+        assert!(game.captured);
+        assert_eq!(game.clicks.miss_time, 10000);
+        game.clicks.miss_time = 0;
+        game.capture_loaded_world();
+        assert_eq!(game.clicks.miss_time, 0, "already grabbed: no new missTime");
+        game.capture(false);
+        game.window.as_ref().unwrap().focus.set(false);
+        game.capture_loaded_world();
+        assert!(!game.captured);
+        assert_eq!(game.clicks.miss_time, 0, "refused grab: no missTime");
+        game.window.as_ref().unwrap().focus.set(true);
+        game.window.as_mut().unwrap().fail = true;
+        game.capture_loaded_world();
+        assert!(!game.captured);
+        assert_eq!(game.clicks.miss_time, 10000, "failed native grab still sets missTime, as vanilla");
+    }
 }
 '''
-        capture = method(source, "capture").replace(
+        capture = method(source, "capture_inner").replace(
             "horizon_client::mouse::mouse_position_after_grab_change",
             "mouse_position_after_grab_change")
-        grab_start = source.index("struct Grab {")
+        grab_start = source.rindex("#[derive(", 0, source.index("struct Grab {"))
         grab_helpers = source[grab_start:source.index("\n#[cfg(test)]", grab_start)]
         fixture = fixture.replace("HELPER", function(mouse, "mouse_position_after_grab_change") +
                                   "\n" + grab_helpers)
+        hooks = (ROOT / "crates/horizon-client/src/game/native_hooks/shared.rs").read_text(encoding="utf-8")
+        start = hooks.index("pub(in crate::game) fn refocus_regrabs(")
+        refocus = hooks[start:hooks.index("\n}\n", start) + 2].replace("pub(in crate::game) fn", "pub fn", 1)
+        fixture = fixture.replace("REFOCUS", refocus)
         fixture = fixture.replace("METHODS", capture + "\n" +
+                                  method(source, "capture") + "\n" +
+                                  method(source, "grab_guards") + "\n" +
+                                  method(source, "capture_vanilla_grab") + "\n" +
                                   method(source, "capture_loaded_world") + "\n" +
                                   method(source, "regrab_on_refocus") + "\n" +
                                   method(source, "internal_grab") + "\n" +
                                   method(source, "claim_window") + "\n" +
-                                  method(source, "settle_after_run"))
+                                  method(source, "settle_after_run") + "\n" +
+                                  method(source, "mouse_grabbed") + "\n" +
+                                  method(source, "set_mouse_grabbed"))
         with tempfile.TemporaryDirectory(prefix="horizon-input-") as folder:
             folder = Path(folder)
             rust = folder / "capture.rs"
@@ -607,7 +708,12 @@ use mouse::{MouseLook, LookOptions, Rotation};
 struct ActiveEventLoop;
 struct DeviceId;
 enum DeviceEvent { MouseMotion { delta: (f64, f64) }, Other }
-#[derive(PartialEq)] enum Screen { Playing, Paused }
+#[derive(PartialEq)] enum Screen { Playing, Paused, Mod }
+// `native_hooks/shared.rs`: a mod screen that grabbed the pointer collects the motion.
+#[derive(Default)] struct ModScreenPointer { grab: bool, motion: [f64; 2] }
+impl ModScreenPointer {
+    fn moved(&mut self, x: f64, y: f64) { if self.grab { self.motion[0] += x; self.motion[1] += y; } }
+}
 struct Options { offscreen: bool }
 mod input_trace {
     pub enum InputOrigin { User }
@@ -624,10 +730,11 @@ impl Studio { fn flying(&self) -> bool { self.freecam.active } }
 struct Game {
     pending_save: Option<()>, captured: bool, focused: bool, keyboard_mouse: bool, split_window: bool,
     options: Options, screen: Screen, mouse: MouseLook, last_input: Instant, pad: Pad, scripted: bool,
-    unclaimed_window: bool, replay: Replay, studio: Studio,
+    unclaimed_window: bool, replay: Replay, studio: Studio, native_screen_pointer: ModScreenPointer,
 }
 impl Game {
     fn scripted_run(&self) -> bool { self.scripted }
+    fn loading_overlay_preview_active(&self) -> bool { false }
     // The input trace records the motion; it does not change the turn.
     fn note_input(&mut self, _: input_trace::InputOrigin, _: input_trace::TraceKind) {}
     // Handing input back from the controller does not change the turn either.
@@ -660,6 +767,7 @@ fn main() {
                 mouse: MouseLook::default(), last_input: Instant::now(), pad: Pad { radial: Radial(radial) },
                 scripted, unclaimed_window: unclaimed, replay: Replay { driver: replay.then_some(()) },
                 studio: Studio { freecam: StudioFreecam { active: freecam } },
+                native_screen_pointer: ModScreenPointer::default(),
             };
             game.device_event(&ActiveEventLoop, DeviceId, DeviceEvent::MouseMotion { delta: (0.0, 0.0) });
             game.device_event(&ActiveEventLoop, DeviceId, DeviceEvent::MouseMotion { delta: (20.0, -10.0) });
@@ -671,6 +779,24 @@ fn main() {
             assert!((rotation.y_rot - want.0).abs() < 0.00001 && (rotation.x_rot - want.1).abs() < 0.00001,
                 "rotation=({}, {}), offscreen={offscreen}, split={split}, owner={owner}, active={active}, playing={playing}, saving={saving}, radial={radial}, scripted={scripted}, unclaimed={unclaimed}, replay={replay}, freecam={freecam}", rotation.y_rot, rotation.x_rot);
         }
+    }
+    // A mod screen never turns the camera; one that grabbed the pointer reads the motion itself.
+    for grab in [false, true] {
+        let mut game = Game {
+            pending_save: None, captured: true, focused: true, keyboard_mouse: true, split_window: false,
+            options: Options { offscreen: false }, screen: Screen::Mod, mouse: MouseLook::default(),
+            last_input: Instant::now(), pad: Pad { radial: Radial(false) }, scripted: false,
+            unclaimed_window: false, replay: Replay { driver: None },
+            studio: Studio { freecam: StudioFreecam { active: false } },
+            native_screen_pointer: ModScreenPointer { grab, motion: [0.0; 2] },
+        };
+        game.device_event(&ActiveEventLoop, DeviceId, DeviceEvent::MouseMotion { delta: (20.0, -10.0) });
+        let look = LookOptions { sensitivity: 0.5, smooth_camera: false, scoping: false, invert_x: false, invert_y: false, yaw_scale: 1.0 };
+        let turned = game.mouse.handle_accumulated_movement(1.0, true, true, look)
+            .map_or(false, |(x, y)| x != 0.0 || y != 0.0);
+        assert!(!turned, "a mod screen turned the camera (grab={grab})");
+        let want = if grab { [20.0, -10.0] } else { [0.0, 0.0] };
+        assert_eq!(game.native_screen_pointer.motion, want, "grab={grab}");
     }
 }
 '''

@@ -83,11 +83,18 @@ fn the_facing_is_read_back_and_other_kinds_answer_none() {
         let painting = game.entity(PAINTING).expect("the painting's handle");
         // Both start south (data value 3 for the frame, 0 for the painting).
         assert_eq!(game.entity_hanging_direction(frame), Some(Direction::South));
-        assert_eq!(game.entity_hanging_direction(painting), Some(Direction::South));
+        assert_eq!(
+            game.entity_hanging_direction(painting),
+            Some(Direction::South)
+        );
         assert!(game.entity_set_hanging_direction(painting, Direction::East));
-        assert_eq!(game.entity_hanging_direction(painting), Some(Direction::East));
+        assert_eq!(
+            game.entity_hanging_direction(painting),
+            Some(Direction::East)
+        );
         // A stale handle answers None, as a set does.
-        let stale = mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get() + 1), FRAME);
+        let stale =
+            mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get() + 1), FRAME);
         assert_eq!(game.entity_hanging_direction(stale), None);
     });
 }
@@ -137,7 +144,10 @@ fn a_hanging_entity_is_valid_until_it_is_gone() {
     with_hanging(|game| {
         let frame = game.entity(FRAME).expect("the frame's handle");
         assert!(game.entity_is_valid(frame));
-        let stale = mod_api::EntityRef::new(mod_api::WorldEpoch::new(frame.epoch().get().wrapping_add(1)), FRAME);
+        let stale = mod_api::EntityRef::new(
+            mod_api::WorldEpoch::new(frame.epoch().get().wrapping_add(1)),
+            FRAME,
+        );
         assert!(!game.entity_is_valid(stale));
         game.item_frames.clear();
         assert!(!game.entity_is_valid(frame));
@@ -238,5 +248,63 @@ fn hanging_break_names_the_nether_it_happens_in() {
             assert!(!game.break_frame_by(0, None), "the listener kept the frame");
             assert_eq!(*seen.lock().unwrap(), vec!["minecraft:the_nether"]);
         });
+    });
+}
+
+/// The shared flags byte (entry 0) the tracker holds for entity `id`.
+fn tracked_shared_flags(game: &mut super::Game<'_>, id: u32) -> Option<i8> {
+    use horizon_protocol::entity_data::Value;
+    let mut states = horizon_client::lan::entity::States::default();
+    game.lan_object_states(&mut states, false, 0);
+    let state = states
+        .as_slice()
+        .iter()
+        .find(|e| e.id == id as i32)
+        .expect("the hanging entity is tracked");
+    let entry = state
+        .meta
+        .iter()
+        .chain(&state.defaults)
+        .find(|m| m.0 == 0)?;
+    match entry.2 {
+        Value::Byte(flags) => Some(flags),
+        _ => None,
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_frame_is_hidden_and_shown_through_its_handle() {
+    super::native_guest_turn_tests::with_guests(|game| {
+        game.options.dedicated = Some(Vec::new());
+        with_hanging_in(game);
+        let frame = game.entity(FRAME).expect("the frame's handle");
+        let painting = game.entity(PAINTING).expect("the painting's handle");
+        let chunk = (
+            game.item_frames[0].pos[0] >> 4,
+            game.item_frames[0].pos[2] >> 4,
+        );
+        game.world.modified.clear();
+
+        assert_eq!(game.entity_is_invisible(frame), Some(false));
+        assert!(game.entity_set_invisible(frame, true));
+        assert_eq!(game.entity_is_invisible(frame), Some(true));
+        assert!(game.item_frames[0].invisible);
+        assert!(game.world.modified.contains(&chunk));
+        assert_eq!(
+            tracked_shared_flags(game, FRAME).map(|b| b & 0x20),
+            Some(0x20)
+        );
+
+        game.world.modified.clear();
+        assert!(game.entity_set_invisible(frame, false));
+        assert_eq!(game.entity_is_invisible(frame), Some(false));
+        assert!(!game.item_frames[0].invisible);
+        assert!(game.world.modified.contains(&chunk));
+        assert_eq!(tracked_shared_flags(game, FRAME).map(|b| b & 0x20), Some(0));
+
+        // Paintings do not store an invisibility flag.
+        assert_eq!(game.entity_is_invisible(painting), None);
+        assert!(!game.entity_set_invisible(painting, true));
     });
 }

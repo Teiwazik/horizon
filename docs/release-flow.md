@@ -14,7 +14,7 @@ reopened; labels never start it):
 | Job | Runs on | What | Time |
 | --- | --- | --- | --- |
 | `verify` | Blacksmith's runners for every pull request (approved forks' included), the merge queue and main's pushes. `SELF_HOSTED_CI=all` sends this repository's own to our checks runners (label `horizon-checks`, the CI VPS's); forks' pull requests see no repository variable, so no switch moves them ([CI runners](ci-runners.md)) | One job per part, side by side: the public-tree check and the Python tests (`verify (tree and Python tests)`), rustfmt and clippy with warnings denied (`verify (format and lint)`), clippy of the server build (`verify (server build lint)`), the launcher's checks (`verify (launcher)`) and the Rust tests (`verify (Rust tests)`); `verify` waits for them and passes when each passed or had nothing to do. Each Rust part keeps its build folder between runs (a sticky disk on Blacksmith's, the runner's own on ours) | ~8 min |
-| `parity / parity` | A runner with the label `horizon-game`: the Mac mini's and playhorizon's (below) | Only for a change to a harness, an oracle, a probe or the runner (or the `run-parity` label): the vanilla harnesses the change can affect (`tools/parity.py --changed <base>`). Other pull requests skip it: [parity-main](#parity-on-main) checks them on main | seconds when nothing is affected; minutes per affected harness |
+| `parity / parity` | A registered runner with the label `horizon-game`; no current repository runner advertises this label | Only for a change to a harness, an oracle, a probe or the runner (or the `run-parity` label): the vanilla harnesses the change can affect (`tools/parity.py --changed <base>`). Other pull requests skip it: [parity-main](#parity-on-main) checks them on main | seconds when nothing is affected; minutes per affected harness |
 
 Pushes to main run `verify` only; the nightly audit covers main's harnesses.
 
@@ -31,20 +31,18 @@ minutes.
 The job is `.github/workflows/parity.yml`, a reusable workflow: `checks` calls it for pull requests from this
 repository, `run-parity.yml` for a fork's pull request a maintainer labels `run-parity`.
 
-A pull request every harness reaches (a crate split moves files every probe links: #2160 ran all 352 harnesses, 71
-minutes on a Mac mini runner, while five other pull requests' jobs queued behind it) carries the `full-parity` label:
-its job runs on playhorizon's runner only (4 harnesses at a time), and waits for it while that runner is busy
-instead of taking the Mac mini's. Labels don't start `checks`: add it when opening the pull request
-(`gh pr create --label full-parity`), or before the next push.
+A pull request every harness reaches (a crate split moves files every probe links: #2160 ran all 352 harnesses) carries
+the `full-parity` label. Its job uses the `horizon-game` route when a runner is registered. No current repository
+runner advertises that label, so this remains advisory and waits for the route to return. Labels don't start `checks`:
+add it when opening the pull request (`gh pr create --label full-parity`), or before the next push.
 
 A pull request that must leave the picture alone (HDR, shader packs) carries the `frame-identity` label: its job also
 runs `frame_identity` ([parity-workflow.md](parity-workflow.md)), which no automatic selection picks, since it fails
 any change that moves the picture on purpose. Like `full-parity`, it is read when the job starts.
 
-Horizon never downloads the game, so harnesses that compare with vanilla run only where the maintainer's own
-copy is: the Mac mini and playhorizon (below). Their runners run as the maintainer's account and keep their checkout
-between runs (`clean: false`), so the probes build incrementally into `.local/parity-target` and earlier passes
-stand.
+Horizon never downloads the game, so pull-request harnesses run only on a registered `horizon-game` runner with
+the maintainer's own copy. No current repository runner advertises that label. Main's batch runs use the dedicated
+`horizon-parity-main` runner, and hosted parity remains the advisory route on Blacksmith.
 
 The job tests the pull request's head merged into main's current tip, which is what merging it would land: harness
 and game fixes that reached main after the branch was made apply to it too, and an old branch runs main's runner
@@ -88,29 +86,9 @@ other platforms unless it is named on the command line. Today it holds only `sav
 platform's libm, pass on the Mac mini since `horizon_core::jmath` computes what HotSpot computes (checked
 2026-10-14).
 
-**Pull requests from forks** never run code on the Mac mini by themselves. A maintainer who has read the change
-adds the `run-parity` label: that runs the job once, on the commit the pull request had then. To run it again
-after new pushes, remove the label and add it again.
-
-**Two runners.** The Mac mini has two runners for this repository, `ludovics-mac-mini`
-(`~/.actions-runners/horizon`, `CARGO_BUILD_JOBS=10`) and `ludovics-mac-mini-2` (`~/.actions-runners/horizon-2`,
-`CARGO_BUILD_JOBS=6`), with the same labels, so the 30-minute nightly audit or a long parity job never holds a
-release's macOS build back. Each keeps its own checkout, `target/` and Rust install; the second's
-`_work/horizon/shared-local` links to the first's, so they share the vanilla data, the preparations (one at a
-time, under a lock) and the parity passes and slots.
-
-**playhorizon's runner.** `playhorizon-horizon` runs on a server a hosting partner lends the project (Ubuntu, 8
-AMD EPYC threads, 30 GB, in Detroit; reachable only through the maintainer's tailnet). Nobody sits at it, so the
-watcher never pauses it except by hand. It gets half the machine: `RUNNER_MEMORY=24`, `CARGO_BUILD_JOBS` and the
-harness slots at 4, and a drop-in (`~/.config/systemd/user/horizon-runner.service.d/cpus.conf`) that starts it under
-`taskset -c 4-7` (the user slice can't set `AllowedCPUs`: systemd doesn't delegate the cpuset controller to it).
-Agents' `tools/remote.sh` runs and benchmarks share CPUs 0-3, so they never slow a pull request's job.
-Without Nix, `linux-runner.sh` takes the build libraries, the JDK, sccache, Xvfb and Mesa's software Vulkan
-(lavapipe; there is no GPU) from apt, and Python 3.13 from uv. The partner can reach the machine, so gh is not
-logged in there: the registration token comes from another machine (`RUNNER_TOKEN`), and no job with secrets may
-run there (parity has none). It is also a parity host (`playhorizon` in `tools/parity_hosts.json`, 3 jobs on CPUs 0-3). Since
-2026-10-26 it has the `horizon-game` label: pull requests' parity jobs run there or on the Mac mini, and
-`full-parity` ones only there.
+**Pull requests from forks** never run code on `horizon-parity-main`. A maintainer who has read the change can add the
+`run-parity` label, which queues the job on `horizon-game` when that runner route is available. The current repository
+has no runner advertising `horizon-game`, so the job remains advisory until an approved host returns.
 
 ## Merging
 
@@ -121,7 +99,8 @@ and ships releases). Branches don't have to be up to date with main: main's own 
 semantic conflict.
 
 **Who merges.** The Horizon Team (GitHub team `horizon-team`: kacpherek, levzzz5154, rdbtCVS, Online5277, dezer-x,
-NikitaMGrimm) and Ludovic. The orchestrator's agents prove only the risky pull requests (below), so a contributor's
+NikitaMGrimm) and Ludovic. A [merge reviewer](#merge-reviewers) merges by comment, inside the folders and until
+the day the council gave them. The orchestrator's agents prove only the risky pull requests (below), so a contributor's
 ordinary pull request doesn't wait for them.
 
 **An ordinary pull request merges on CI.** A Team member:
@@ -134,6 +113,43 @@ ordinary pull request doesn't wait for them.
 
 Never merge your own pull request: another Team member reviews and merges it. Never push to, force-push or rebase a
 contributor's branch.
+
+**The one exception: the nightly translations pull request merges itself.** `l10n/crowdin`, which
+`.github/workflows/crowdin.yml` opens, carries only `lang/*.json` and `tools/lang_review/game/*.json`, and nothing on
+it is a person's judgement: the strings come from Crowdin's approved export. So with the repository variable
+`CROWDIN_AUTOMERGE` set, the run that opens it waits for `verify` and `l10n (changed paths)` by name on
+the commit it pushed, and then adds it to the merge queue (`enqueuePullRequest`, bound with
+`expectedHeadOid` to that same commit). Every other condition above still
+applies, and three of them are checked by machine rather than by a reader:
+
+- `tools/l10n_merge_guard.py` reads the branch's whole diff before anything is queued: every changed path must be a
+  language file or a review record (`en_us.json`, the source, never), and every changed string must be one the
+  export the run downloaded with `export_only_approved` carries; the record's mark alone is not enough,
+  because a person may add one by hand and a proofreader may withdraw one. A string the export does not
+  carry queues nothing, so a language with no proofreader, or a translator's unproofread edit, flows through the pull request as
+  it always did: a Team member reads and merges it.
+- `l10n (changed paths)` (`.github/workflows/l10n-paths.yml`) is the same path allowlist as a required check, so a
+  later push cannot add a workflow, a tool or a manifest to the branch after it was queued. The workflow runs on
+  `pull_request_target`, so the definition that decides is main's: the branch is fetched as git objects, diffed
+  from its merge base and never checked out, and the verdict is reported on the branch's own commit. The guard it
+  runs is main's copy too, never the branch's, so a pull request cannot grade its own work, and it answers
+  `merge_group` as well, or a required check that only speaks for pull requests would stall the queue.
+- The token is the whole job's, not the sync's: `crowdin.yml` imports with the built-in token and hands its files
+  to a second job that pushes, opens and queues, and only that one holds `CROWDIN_PAT` — repository-scoped, with
+  `contents` and `pull requests` write and no ruleset bypass.
+- The switch stays off until a language has an active proofreader in Crowdin: until then every string is unproofread
+  and the pull request holds itself for a person.
+
+Nothing here judges how a translation is formatted: a conversion the game cannot render still passes `verify` and
+reaches a player as the raw template ([#19966](https://github.com/horizon-rust/horizon/issues/19966) tracks that
+check), so that part of translation quality is not covered by this exception.
+
+Setting it up takes nothing in Settings: `main` already requires the merge queue, and this repository's
+`autoMergeAllowed` is `false` on purpose, so "Allow auto-merge" is not a switch that enables this and `gh pr merge
+--auto` has nothing to enable — which is why the run stays until the checks are done and then adds the entry itself.
+It takes the variable `CROWDIN_AUTOMERGE=true`, the secret `CROWDIN_PAT` (a fine-grained token with `contents` and
+`pull requests` write, so the pull request's checks start), and the ruleset on `main` listing `l10n (changed paths)`
+among its required checks ([translations.md](translations.md#crowdin)).
 
 **A risky pull request gets the `needs-proof` label** and waits for an agent's local proof (both single-player
 paths, `lan_e2e`, a screenshot for anything visible) before it merges. Risky means any of:
@@ -161,7 +177,7 @@ fork's pull request: the Team member decides whether to run it, and a skipped ru
 ## Parity on main
 
 Most pull requests merge on `verify` alone and leave the vanilla harnesses to `.github/workflows/parity-main.yml`,
-which runs them on main a batch of merges at a time, on the Mac mini's runner:
+which runs them on main a batch of merges at a time, on the dedicated z2-mini Linux runner:
 
 - It starts on every push to main, one run at a time (`concurrency: parity-main`). A run that started always
   finishes; merges that land while it goes on wait in one pending run: GitHub keeps only the newest and cancels the
@@ -181,14 +197,8 @@ which runs them on main a batch of merges at a time, on the Mac mini's runner:
   fail on and, with `--comment`, comments on its pull request. It has 90 minutes (`--budget`), then says between
   which merges each harness broke; a later search from the same base goes on from there
   (`.local/parity-runner/bisect.json`).
-- Jobs on the self-hosted Mac take turns at compiling (`tools/compile_lock.py`, flock on files in
-  `/Users/Shared/horizon-compile-lock`): parity-main's probe prebuild, pull requests' parity prebuilds and the
-  Nightly's, releases' and the launcher's Mac compiles. A pull request's job is not given the turn while parity-main
-  or a Mac build is waiting or compiling; those wait only for the turn's holder, and a pull request's prebuild that
-  holds it gives it back after its current Cargo run. A holder that dies frees the turn at
-  once (the kernel drops its lock). Waits are bounded (parity-main 20 min and the Mac builds 60, each for all its
-  compiles together; pull requests 60 per prebuild), then the job compiles anyway and says who held the turn. parity-main's prebuild then has 240 minutes (`PREBUILD_LIMIT`),
-  past which its Cargo process group is stopped and the run fails.
+- On Linux `tools/compile_lock.py` is a no-op. parity-main's prebuild has 240 minutes (`PREBUILD_LIMIT`), past which
+  its Cargo process group is stopped and the run fails.
 - The verdict report, `verdict-<run id>-<attempt>.json` (the run's `parity-main-verdict` artifact, uploaded best
   effort), holds the head, the base, the run id and attempt, the exit code, each failed harness's tries (the batch's,
   its retry if `tools/parity.py` gave one, the rerun at HEAD) and `repeat_flakers`: harnesses not on `known_flaky`
@@ -346,9 +356,9 @@ There is no daily run: `daily.yml` and the workflows it called (`ignored-tests.y
 | `perf-wasm.yml` | Pull requests and pushes to main that change `crates/horizon-perf/`, `crates/horizon-perf-format/`, `crates/horizon-bench/`, `xtask/`, `Cargo.lock`, `Cargo.toml` or the workflow itself; manual dispatch | On Linux: `horizon-perf`'s `wasm` test |
 | `mod-registry.yml` | Pull requests and pushes to main that change `crates/horizon-mod-package/`, `crates/horizon-mod-registry/` or the workflow itself | On Linux: `horizon-mod-registry`'s tests |
 | `telemetry-server.yml` | Pull requests and pushes to main that change `crates/horizon-telemetry/`, `crates/horizon-telemetry-server/` or the workflow itself | On Linux: `horizon-telemetry-server`'s tests |
-| `parity.yml`, from `ci.yml` (`parity`) and `run-parity.yml` | A pull request from this repository that changes a harness, an oracle, a probe or the runner, or carries the `run-parity` or `frame-identity` label; the `run-parity` label being added | On the self-hosted `horizon-game` runners: the harnesses the change can affect (`tools/parity.py --changed`) |
-| `parity-main.yml` | Pushes to main; manual dispatch | On the self-hosted macOS `horizon-parity-main` runner: the harnesses the push can affect |
-| `nightly.yml` (`audit`) | Once a day (03:07 in Paris); manual dispatch | On the self-hosted macOS `horizon-game` runners: every harness (`tools/parity.py --all`) |
+| `parity.yml`, from `ci.yml` (`parity`) and `run-parity.yml` | A pull request from this repository that changes a harness, an oracle, a probe or the runner, or carries the `run-parity` or `frame-identity` label; the `run-parity` label being added | On a registered self-hosted `horizon-game` runner: the harnesses the change can affect (`tools/parity.py --changed`); no current repository runner advertises this label |
+| `parity-main.yml` | Pushes to main; manual dispatch on `main` | On z2-mini's self-hosted Linux `horizon-parity-main` runner: the harnesses the push can affect |
+| `nightly.yml` (`audit`) | Manual dispatch only (no schedule since the Mac mini left in 2026-12) | On a self-hosted macOS `horizon-game` runner, which no machine provides now: every harness (`tools/parity.py --all`) |
 
 An `#[ignore]`d test also runs when something else starts it:
 
@@ -430,7 +440,7 @@ keep a working build until they update themselves. `.github/release-line.txt` st
 | `release-now` | A Nightly as soon as main's checks and parity-main pass, past the batch rule and the day's cap |
 | `skip-release` | Doesn't trigger a Nightly or a launcher release and isn't listed in the notes |
 | `run-parity` | Runs the parity job once on a fork's pull request |
-| `full-parity` | Runs the pull request's parity job on playhorizon's runner only (a change every harness reaches) |
+| `full-parity` | Requests every affected harness on the `horizon-game` route; no current repository runner advertises this label |
 | `parity-regression` | Opened by the nightly audit for a harness that fails on main |
 | `release-blocker` | On an issue: no Nightly is published while it is open ([When it releases](#when-it-releases)) |
 
@@ -446,14 +456,21 @@ the notes.
 | `horizon-server-linux-x86_64.tar.gz` | the same Linux job, after the client archive: `horizon-server`, `horizon-prepare` and the game built with `--no-default-features` as `horizon-engine` (docs/server.md) | as above, and neither `libasound.so.2` nor `libudev.so.1` (`tools/check_imports.py --server`) |
 | `horizon-windows-x64.zip` | GitHub `windows-latest`, C runtime linked in | system DLLs only (`tools/check_imports.py`); PE machine is x64 |
 | `horizon-windows-arm64.zip` | GitHub `windows-11-vs2026-arm`, built for `aarch64-pc-windows-msvc`, C runtime linked in | system DLLs only (`tools/check_imports.py`); PE machine is ARM64 and binaries start on the native runner |
-| `horizon-macos-arm64.zip` | The Mac mini's runner (`vars.MAC_RUNNER=macos-latest` sends it to GitHub) | system libraries only (`otool -L`); a 1500-frame offscreen run of a new world (about 12 s; 300 frames end before the world has loaded) with resources prepared from the runner's own Minecraft (`--offscreen --world smoke --frames 1500 --smoke-report`: frames drawn, chunks generated and meshed, a player, no error) |
-| `horizon-macos-x64.zip` | The same runner, cross-built for `x86_64-apple-darwin` (#1161) | as `horizon-macos-arm64.zip`, every program and the 1500-frame run under Rosetta 2; only the arm64 build's `smoke-test.json` is published |
+| `horizon-macos-arm64.zip` | GitHub `macos-15` (Apple Silicon), every program signed ad hoc | system libraries only (`otool -L`); signatures verified before the checks and again in the packaged folder |
+| `horizon-macos-x64.zip` | the same GitHub `macos-15`, cross-built for `x86_64-apple-darwin` (#1161), signed ad hoc | as `horizon-macos-arm64.zip`, every program's checks run under Rosetta 2 |
 
 Each builds `horizon-client`, `horizon-ctl`, `horizon-prepare` and `horizon-server` in release mode, checks they
 exist, verifies Windows PE architectures, checks the `--help` and `--version` entry points, packages the folder with
-`cargo run -p xtask -- package` and archives it. The
-GitHub jobs keep their Cargo caches (`Swatinem/rust-cache`); the Mac mini keeps its `target/`. Only the Mac
-runs the game: GitHub's runners have neither a GPU worth the name nor the game files.
+`cargo run -p xtask -- package` and archives it. Every leg runs on GitHub's own runners since the Mac mini left
+(2026-12); none saves a Cargo cache for a Nightly.
+
+**The smoke test** (`smoke-test.json`, which `publish` checks before it publishes anything) is the `smoke` job's, after
+the builds: the Linux archive draws a new world offscreen for 1500 frames (about 12 s on a GPU; 300 frames end before
+the world has loaded) on hosted `ubuntu-24.04`, on the CPU (Xvfb and Mesa's lavapipe), with resources its own
+`horizon-prepare` makes from the vanilla data (`tools/ci/game_smoke.sh`: frames drawn, chunks generated and meshed, a
+player, no error). The Mac builds no longer draw a world before they ship, as the Mac mini's did: GitHub's Macs have
+no game files of their own, and the data's secret steps run on Linux only. `exporters`, which every leg packages,
+takes the same data the same way. Both follow [hosted parity's rules](ci-runners.md#hosted-parity).
 
 The musl archive is an optional manual download for musl-based Linux desktops; see
 [installation and updates](native-client.md#musl-linux-manual-installation). The launcher still selects the
@@ -500,8 +517,8 @@ so a signed list can't be reused under another tag.
   nothing else. It is the only job that holds the private key, the `RELEASE_SIGNING_KEY` secret of the
   repository's `release` environment, which only real releases from main enter (`environment:` is empty in dry
   runs, which sign with a throwaway key). No code from the repository runs beside the key, so no pull request
-  can read it by changing what a build compiles; the key is in no file, no log and no password vault, and nobody
-  needs to read it.
+  can read it by changing what a build compiles; GitHub's key is in no file, no log and no password vault, and
+  nobody needs to read it (GitLab's has one backup copy with the owner: "Two keys since December 2026" below).
 - The publish job then checks the signature the way launchers do (`horizon-release-sign verify --publishing`,
   crates/horizon-release-sign), against the public keys built in from
   `crates/horizon-release-sign/release-keys.txt`. While that file lists no key, releases go out with SHA256SUMS
@@ -522,15 +539,33 @@ release and never changes again (`--check` says whether it is complete).
 with every key the environment holds, `RELEASE_SIGNING_KEY` and `RELEASE_SIGNING_KEY_NEXT`, and the two names take
 turns:
 
-1. `tools/ci/new_release_key.sh <the empty name>` makes the next key; add its public key to release-keys.txt
-   beside the old one. From then on every release is signed with both keys (one line each).
+1. `tools/ci/new_release_key.sh <the empty name>` makes the next key; add its public key to release-keys.txt,
+   to the roles' `releases` keys (a roles file the root signs: upload the lists re-signed for its epoch first and
+   the new `roles-<n>.json` last, then build it in as one more line of `BUILT_IN_CHAIN` in
+   `crates/horizon-release-sign/src/dist_store.rs`), to `packaging/server/releases-list-keys.txt` and to the installers' copies
+   (`packaging/server/install.sh`, `install.ps1`) beside the old one, then upload both scripts from main to
+   `dl.playhorizon.dev/install/`. From then on
+   every release is signed with both keys (one line each).
 2. Wait until launchers and servers built with both keys are in use (a few weeks: launchers update themselves).
-3. Delete the old key's secret (`gh secret delete <its name> --env release`) and its line in release-keys.txt.
+3. Delete the old key's secret (`gh secret delete <its name> --env release`) and its line in release-keys.txt,
+   releases-list-keys.txt and the installers, and upload the installers to `dl.playhorizon.dev/install/` again.
    The next rotation makes its new key under the name just freed.
 
-If the old key may have leaked, skip the wait: remove its public key from release-keys.txt at once and delete
-its secret. Launchers built before the new key cannot check releases signed only with it: they refuse to install
-them with a clear message, and players download the launcher again from the website once.
+If the old key may have leaked, skip the wait: stop publishing, remove its public key from release-keys.txt (and
+releases-list-keys.txt and the installers' copies) at once, upload the installers from main to
+`dl.playhorizon.dev/install/` (new installs fetch that copy first) and delete its secret. Removing a key from the source doesn't untrust it in
+binaries already installed, so ship new launchers, servers and installers through a channel players can check.
+Launchers built before the new key cannot check releases signed only with it: they refuse to install them with a
+clear message, and players download the launcher again from the website once.
+
+**Two keys since December 2026.** While GitHub hid the organisation, its `release` environment's key (the first
+in release-keys.txt) couldn't sign anything, so a second key was made for GitLab's `release` environment and
+added beside it. It stays with the owner alone until GitLab CI has the same protected signing job as GitHub's,
+then becomes the `RELEASE_SIGNING_KEY` variable of GitLab's `release` environment (the owner keeps one backup
+copy). Until GitHub's key can sign again, releases carry the GitLab key's signature alone: launchers and servers
+built before the second key refuse them. Moving those over takes one release signed with GitHub's key whose
+binaries list both keys, or a launcher installed again by hand. A release can carry both signatures without either
+key leaving its environment: each environment signs the same SHA256SUMS bytes, and the lines are joined.
 
 ### Starting one by hand
 
@@ -719,6 +754,11 @@ release.
   5 minutes, or the oldest 1 hour: a fix to installs or updates starts its release at most ~70 minutes after it
   merges, as the decision runs every 10 minutes, then builds and publishes), `release-now`, `skip-release` and
   `RELEASES_PAUSED`.
+- A fix merged through a security advisory's private fork has no pull request, so the decision doesn't count it.
+  Release it by hand: `gh workflow run launcher --ref main -f dry_run=false -f force=true`, but only after the
+  `checks` run on the fix's commit on `main` has passed. The dispatch releases the newest commit on `main` whose
+  `checks` passed, so one sent earlier ships a commit without the fix. Confirm the release's commit contains the
+  fix, then publish the advisory.
 - The tag is `launcher@X.Y.Z` on the release line (`launcher@0.2.0` first; the game and the launcher count their
   patches separately). Without `.github/release-line.txt`, `launcher-vX.Y.Z`: the patch after the last launcher tag,
   or the next minor (`X.Y+1.0`) when one of those pull requests is labelled `feature`. `launcher-v0.2.0` was taken
@@ -736,10 +776,13 @@ release.
 - Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`, the launcher's
   binary under another name: with no
   arguments it opens the per-user setup (`launcher/src/installer.rs`) instead of Home, and
-  `horizon-launcher.exe uninstall` removes it again. Both files are in the release's signed `SHA256SUMS`.
+  `horizon-launcher.exe uninstall` removes it again. When `SIGNPATH_ORGANIZATION_ID` is configured on a real `main`
+  release, the `sign` job (`release` environment) Authenticode-signs the Windows ZIPs and setup executables via
+  SignPath Foundation before `SHA256SUMS` is generated ([`packaging/windows/README.md`](../packaging/windows/README.md)).
+  Both files are in the release's signed `SHA256SUMS`.
 
-Making a launcher release GitHub's latest instead would break servers: every `horizon-server` already installed,
-`install.sh` and `install.ps1` ask for `releases/latest` and expect the game's archives there, and a server that
+Making a launcher release GitHub's latest instead would break servers: builds of `horizon-server` from before signed
+lists ask for `releases/latest` and expect the game's archives there. A server that
 can't update can't fetch the fix either. So the game release stays the latest, and it sends people to the launcher
 (#1647): its notes open with a "Want to play? Download the Horizon launcher" block (`PLAYERS` in
 `tools/release_train.py`: raw HTML, which GitHub shows and launchers' notes skip; the site's Releases page leaves
@@ -796,7 +839,7 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
   linking the comment that asked; a refusal answers too. Claims are their own workflow
   (`.github/workflows/claim-command.yml`, `tools/ci/claim_command.py`), open to everyone for their own claim.
 - **Refused.** Any label with `release` in its name (`release-now`, `release-blocker`, `skip-release`) and
-  `full-parity`; anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
+  `full-parity`, `run-parity`, and removing `needs-proof` (adding it is fine); anything on Ludovic's own issues and pull requests; a merged pull request; a locked thread; more
   than 60 actions per reviewer in 24 hours (counted from the workflow's own comments).
 - **Safety.** Same as `/nightly`: main's copy of the workflow runs, no pull request's code is checked out or run,
   the comment reaches the script as env vars, and the token has `issues` and `pull-requests` write only.
@@ -813,14 +856,85 @@ Online5277 since 2026-10-27, levzzz5154 since 2026-10-28) and for Ludovic, with 
   `python3 tools/ci/resolve_reviewer_ids.py` fills in IDs for new lines; `--check` reports a listed ID whose login
   changed (a rename to look at) or whose account is gone.
 
+### Merge reviewers
+
+A merge reviewer sends other people's pull requests to the merge queue with a comment, inside the folders a line of
+`.github/merge-reviewers.txt` names and until the day it names, with no repository role: no push, no labels, no
+workflow approval. It is how someone reviews and merges for a month before the Team decides about them.
+
+After approving the current head commit, put `/merge` on the first line of a comment on the pull request.
+
+```text
+/merge
+```
+
+- **The line.** `<numeric GitHub ID> <login> until <YYYY-MM-DD> </folder/> ...`, folders written from the root:
+  `/crates/horizon-world/` is that folder and all below it, `/tools/test_*_parity.py` those files (`*` stays inside
+  one name; no `**`). It works through that day (UTC) and then stops by itself. The day can be at most 31 days away: a later
+  one grants nothing until it is that close (and fails `tests/test_merge_command.py` in the pull request that writes
+  it), so staying a merge reviewer takes a new date every month. Changing the date extends it. Removing the line or
+  adding a `paused` line stops new requests once the change reaches main. The council reviews every change to the
+  file under `.github/`.
+- **Client scope.** CODEOWNERS currently covers zero files inside `crates/horizon-client/`. A crate-wide grant
+  includes the mod API, native hooks, networking, LAN, anticheat, agent control and HDR. For gameplay reviews,
+  start with `/crates/horizon-world/` and the needed client folders, such as `/crates/horizon-client/src/game/blocks/`,
+  `/crates/horizon-client/src/game/mobs/` and `/crates/horizon-client/src/game/items/`.
+- **What it takes.** The pull request is open, to main, not a draft, not the reviewer's own and holds no commit of
+  theirs, co-written ones included. Every path in the contributed diff and in the diff that GitHub's test merge
+  applies to current main must be in the reviewer's folders and clear of CODEOWNERS. Both names of a rename count.
+  This also covers edits that apply to a new path because main moved a file after the pull request branched.
+  `/merge` refuses if GitHub's test merge is missing or its parents differ from current main and the head being
+  reviewed. The reviewer's own approving review is on the head commit. Nobody's
+  change request is open, `verify` and every other check of the head passed, and it carries neither `needs-proof`
+  nor `release-now` (those stay the Team's, as in a Team member's probation). At most 60 merges per reviewer in 24
+  hours, a soft cap counted from the workflow's own answers.
+- **What happens.** The workflow answers with one comment, `🤖 Merge: added to the merge queue at <commit>, on behalf
+  of @login`, or with the reason it refused. After reading the quota, the workflow checks that main still matches
+  the checked-out policy and that the head and test merge are still the ones whose paths it checked. After looking
+  up GitHub Actions' `verify` on that exact head, it reads main's tip again and checks the live grants against the
+  current UTC date. GitHub pins the approved head when enqueueing. The queue can apply the change on top of
+  newer commits and earlier queue entries. The merge group's `verify` uses GitHub's queue entries to identify
+  each `/merge` squash commit, then checks the paths that commit actually applies to its parent. The workflow's
+  reply identifies the reviewer, PR head and queue entry. The queue check retries while the reply becomes visible.
+  If posting the reply fails after retries, the command reports the failure. GitHub's dequeue API targets the
+  pull request, so automatic cleanup could remove a maintainer's replacement entry. The required `verify`
+  check fails a group containing a delegated entry without its matching receipt. The grant must still be live
+  and cover the paths under the policy at the group's base and the commit's parent. A `needs-proof` or
+  `release-now` label on a delegated entry at verification time fails the group's `verify`. This includes labels
+  added after enqueue. A maintainer's
+  own queue entries keep their usual checks. The rules of
+  [Merging](#merging) still bind the reviewer: read the whole diff, wait for `parity` on gameplay code, and a "don't
+  merge" from anyone holds it. A fork's workflow runs and `run-parity` still take a Team member.
+- **Where.** `.github/workflows/merge-command.yml`, `tools/ci/merge_command.py`. Main's copy of the workflow runs,
+  on GitHub's own runner; no pull request's code is checked out or run, and the comment reaches the script as env
+  vars.
+- **Security boundary.** GitHub loads the `merge_group` workflow from the merge-group ref in this repository.
+  The verifier script comes from the group's base commit. For the rename race to bypass the workflow step itself,
+  a council-approved commit on `main` would have to rename a file covered by the grant directly onto
+  `.github/workflows/ci.yml` between enqueue and group build. Horizon accepts this GitHub Actions boundary.
+  An organization-level required workflow could move that check outside the group ref.
+- **Two tokens.** The workflow's own token reads and answers. A GitHub App's token enqueues the pull request. A pull
+  request queued by the workflow's own token gets no `merge_group` run, so `verify` would never start. The App
+  token is made only when the comment's author has a live line. Until the app exists, `/merge` answers that it
+  isn't switched on. An organisation owner sets it up once: a
+  GitHub App with **Contents** and **Pull requests** read and write and no webhook, installed on this repository
+  only; then an environment `merge-command`, deployable from `main` only, holding the app's client ID as the
+  variable `MERGE_APP_CLIENT_ID` and its private key as the secret `MERGE_APP_PRIVATE_KEY`. Once the workflow
+  reaches `main`, set the repository variable `MERGE_APP_BOT_ID` to the app bot's numeric account ID from
+  `gh api 'users/<app-slug>%5Bbot%5D' --jq .id`. `/merge` verifies the token's bot account before using it, and
+  `verify` uses that ID to identify the app's queue entries. With the ID unset, delegation checks are off and
+  other bots keep their usual checks. Let the app's entries leave the queue before removing or replacing the ID.
+
 ### Stale pull requests
 
 `.github/workflows/stale-prs.yml` (`tools/ci/stale_prs.py`, daily) closes pull requests left waiting on their author.
-An open, non-draft pull request to main gets the `stale` label and one comment naming the reason when it conflicts
-with main and saw no push, reopen, or person's comment, review or review-thread reply for 4 days, or when its head is
-still the commit a changes-requested review looked at 7 days later and that reviewer hasn't been asked to look again.
-Any push or person's comment takes the label off; unchanged 3 days after the notice, it is closed with a comment (its
-unfinished checks are cancelled, as `cancel-on-close.yml` would), and reopening it starts again. Drafts, the merge
+An open pull request to main gets the `stale` label and one comment naming the reason when it conflicts with main
+and saw no activity from its author for 4 days, or when its head is still the commit a changes-requested review
+looked at 7 days later and that reviewer hasn't been asked to look again, or when it is a draft and its author has
+done nothing on it for 7 days. A draft is only ever swept for that last reason, however long it has also conflicted
+or waited on a review: the longer window replaces the other two for drafts. Any push or person's comment takes
+the label off, as does marking a draft ready for review; unchanged 3 days after the notice, it is closed with a
+comment (its unfinished checks are cancelled, as `cancel-on-close.yml` would), and reopening it starts again. The merge
 queue, other bases and the labels `keep-open`, `pinned`, `proposal`, `tracker` and `release-now` are never touched, nor
 is a pull request whose mergeable state GitHub hasn't worked out yet; each one is read again right before it is
 labelled or closed. At most 30 actions a run. A dry run by hand: `gh workflow run stale-prs.yml` (its `dry_run` box is
@@ -881,18 +995,16 @@ comment on any issue or pull request (`.github/workflows/nightly-command.yml`, `
   previous `nightly` pre-release to `nightly-<its date>`, publishes the new one as the `nightly` pre-release (never
   GitHub's latest), and deletes the `nightly-<date>` pre-releases and tags older than 7 days, nothing else.
 - **The signing key never meets the pull requests' code.** Every workflow file and script runs from main's copy (a
-  schedule and `issue_comment` run the default branch; `uses: ./…` takes the caller's commit), never a pull
+  schedule and `issue_comment` run the default branch; `uses: ./…` takes the caller's commit), never a merge
   request's `.github/`, and a pull request that changes `.github/` or `tools/ci/` is refused. `build` compiles the
-  merge with a read-only token that isn't kept in the checkout and no secrets; the runner's Developer ID keychain
-  stays locked. `sign` is the only job with the key, and checks out only main's `tools/ci/sign_release.sh`, which
+  merge with a read-only token that isn't kept in the checkout and no signing key or Developer ID. Its `exporters` and
+  `smoke` jobs alone get the vanilla data's two secrets, by hosted parity's rules, and only when the build is main's
+  commit or an off-main dry run's (below). `sign` is the only job with the key, and checks out only main's `tools/ci/sign_release.sh`, which
   hashes the archives with the runner's `sha256sum` and signs with its OpenSSL: it never runs what `build` made.
   `publish` runs main's `horizon-release-sign`, never the archives.
 - **Where it builds.** `release.yml` starts `nightly-build.yml`, which calls `game-build.yml` with `trusted: false`
-  and `developer_id: false`, so releases build as Nightlies do. The macOS jobs run on the Mac mini's nightly runner
-  (`horizon-nightly`), never the release runner (`MAC_RUNNER`), and the Rust cache has its own key and is never
-  saved. They don't read machine-shared caches: no sccache (`HORIZON_NO_SCCACHE`, `tools/ci/runner-env.sh`) and no
-  cargo configuration from outside the checkout (`tools/ci/cargo_isolation.py` fails the job and names it), and
-  each run starts from a fresh cargo home.
+  and `developer_id: false`, so releases build as Nightlies do. Every job runs on GitHub's own runners, the macOS
+  builds on `macos-15`, and the Rust cache has its own key and is never saved.
 - **Players.** Every launcher and `horizon-server update` install the `nightly` pre-release
   ([Nightly only](#nightly-only)). It is never GitHub's latest: the last `vX.Y.Z` stays that, for launchers,
   servers and `install.sh` from before the switch.
@@ -917,21 +1029,24 @@ git push origin --delete dry-run/<name>          # once the run is over
 holds it. Any other branch doesn't count (some hold outside code nobody reviewed: fork snapshots, Dependabot's
 bumps), nor does a pull request's `refs/pull/*` head: GitHub hands out a fork's commits by SHA here too, so having
 the commit proves nothing. `off_main` with a base on main stops too, so the run's name (`(off main)`) and summary
-never say it wrongly. Such a run gets no repository secrets (the signing keys reach `sign` jobs on a real run only),
-and nothing publishes. Every dry run's own `nightly/dry-run-<run id>-<attempt>` branch is deleted when it ends,
+never say it wrongly. Such a run gets no signing key (those reach `sign` jobs on a real run only), and nothing
+publishes. It does get the vanilla data for its `exporters` and `smoke` jobs, as main's commit does: a dry-run/*
+branch is pushed only by people with push rights, who can read those secrets anyway. Every dry run's own `nightly/dry-run-<run id>-<attempt>` branch is deleted when it ends,
 failed or cancelled too (`dry-run-cleanup`, by that exact name).
 
 What it proves: the candidate's build, smoke test and SDK indexing. It still runs main's `nightly-build.yml`, the
 reusable workflows and `nightly.py pick`, so a fix to those can't be proven this way.
 
-An off-main dry run builds with `trusted: false` on the Mac mini's nightly runner (`ludovics-mac-mini-nightly`):
-it never uses the release runner, never saves the GitHub Actions Rust cache, doesn't read machine-shared caches
-(no sccache: `HORIZON_NO_SCCACHE`, `tools/ci/runner-env.sh`) and starts from a fresh cargo home.
+An off-main dry run builds with `trusted: false` on GitHub's own runners, as every Nightly does, and never saves
+the Rust cache.
 
 ## Nightly audit
 
-`.github/workflows/nightly.yml` runs every harness from scratch (`tools/parity.py --all`) on main at 03:00 Paris
-time, on the Mac mini's runner, after preparing the resources again if the preparer or its exporters changed.
+`.github/workflows/nightly.yml` runs every harness from scratch (`tools/parity.py --all`) on main, on a registered
+self-hosted `horizon-game` runner, after preparing the resources again if the preparer or its exporters changed. The
+Mac mini route left in 2026-12, so it has no schedule now and runs only by hand where such a runner exists. Hosted
+parity's runs of main ([ci-runners.md](ci-runners.md#hosted-parity))
+run every harness hosted runners can run, but file no `parity-regression` issues.
 `tools/ci/parity_issues.py` then compares the results with the previous audit
 (`.local/parity-runner/audit.json` in the runner's checkout):
 
@@ -951,7 +1066,8 @@ Releases ship often, so nothing they leave behind may grow without bound.
 - **Artifacts:** every upload keeps 3 days (nightly parity logs 7); a release's assets live on the release itself.
 - **Mac runners:** `tools/ci/runner-gc.sh` runs every 30 minutes from launchd (`StartInterval` 1800) on the Mac mini, as a copy taken from main
   (`~/.actions-runners/runner-gc.sh`, plist `dev.horizon.runner-gc`), never from a pull request's checkout. It skips a
-  runner in a job, removes a checkout's cargo build folders past 12 GB (`MAX_TARGET_GB`) and harness work folders
+  runner in a job, removes a checkout's cargo build folders past 25 GB (`MAX_TARGET_GB`, set from parity-main's
+  measured 18.9 GB prebuild folder in runs 49132486978 and 49104579449 on 2026-12-13) and harness work folders
   under `.local/` untouched for 3 days (`STALE_DAYS`), and keeps the 2 newest shared preparations (`KEEP_PREPARED`)
   while no runner works. It also stops harness JVMs (vanilla servers, oracles) left orphaned for 3 hours
   (`ORPHAN_HOURS`): parent gone, command line under a runner's checkout or a worktree's `.local/`. `tools/parity.py`

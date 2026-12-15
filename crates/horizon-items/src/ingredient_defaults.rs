@@ -8,14 +8,11 @@ impl Items {
         let enchantments = Arc::new(crate::enchant::Enchantments::load_with(
             root, overlay, defaults,
         )?);
+        let entity_type_tags = load_tags(root, "entity_type", overlay)?;
         let mut items = Self {
-            items: HashMap::new(),
+            items: Default::default(),
             block_items: Default::default(),
-            component_registry: component_registry(
-                root,
-                &enchantments,
-                &load_tags(root, "entity_type", overlay)?,
-            )?,
+            component_registry: component_registry(root, &enchantments, &entity_type_tags)?,
             component_defaults: component_defaults(defaults)?,
             mob_visibility: HashMap::new(),
             order: Vec::new(),
@@ -26,6 +23,9 @@ impl Items {
             item_tag_order: load_tag_lists(root, "item", overlay)?,
             block_tag_order: load_tag_lists(root, "block", overlay)?,
             fluid_tag_order: load_tag_lists(root, "fluid", overlay)?,
+            biome_tag_order: load_tag_lists(root, "worldgen/biome", overlay)?,
+            structure_tag_order: load_tag_lists(root, "worldgen/structure", overlay)?,
+            entity_type_tags: Arc::new(entity_type_tags),
             loot: Default::default(),
             predicates: Default::default(),
             songs: HashMap::new(),
@@ -154,11 +154,13 @@ pub(super) fn component_registry(
                 .ids = entries.keys().cloned().collect();
         }
     }
-    registry.enchantments = enchantments
-        .list
-        .iter()
-        .map(|entry| entry.id.to_string())
-        .collect();
+    registry.set_enchantment_ids(
+        enchantments
+            .list
+            .iter()
+            .map(|entry| entry.id.to_string())
+            .collect(),
+    );
     // The prepared entity table includes content-mod types, unlike a vanilla-only
     // command export. Re-read it for each catalog/load, including pack reload.
     let path = root.join("entity-types.json");

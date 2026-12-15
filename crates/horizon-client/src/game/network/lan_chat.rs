@@ -107,9 +107,7 @@ impl Game<'_> {
             self.detect_rate_spam(conn, true);
             return;
         }
-        if self.chat_filter_command(i, command) {
-            self.guest_command(conn, command, None);
-        }
+        self.guest_command(conn, command, None);
         self.detect_rate_spam(conn, true);
     }
 
@@ -145,9 +143,7 @@ impl Game<'_> {
         for event in events {
             self.lan_log_event(event);
         }
-        if let Some(signed) = signed
-            && self.chat_filter_command(i, &p.command)
-        {
+        if let Some(signed) = signed {
             self.guest_command(conn, &p.command, Some(signed));
         }
         // The lambda counts the command even when its arguments failed to decode.
@@ -256,7 +252,29 @@ impl Game<'_> {
                     .collect(),
                 _ => return false,
             };
-            if targets.is_empty() {
+            // Players another hub holds (a region): a name, a UUID or `@a` reaches them too.
+            let remote: Vec<_> = match (raw, &selector.player_name, selector.uuid) {
+                (Some("@a"), ..) => host.hub.roster_others_list(),
+                (_, Some(name), _) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| {
+                        e.info
+                            .name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    })
+                    .collect(),
+                (_, None, Some(uuid)) if targets.is_empty() => host
+                    .hub
+                    .roster_others_list()
+                    .into_iter()
+                    .filter(|e| e.uuid == uuid)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if targets.is_empty() && remote.is_empty() {
                 let failure = Text::empty()
                     .append(Text::translate("argument.entity.notfound.player", &[]))
                     .with_color(text::RED);
@@ -267,6 +285,7 @@ impl Game<'_> {
                 return true;
             }
             host.hub.whisper(i, &targets, message, text);
+            host.hub.whisper_roster(i, &remote, text);
         } else {
             let chat_type = if id == "say" {
                 "say_command"

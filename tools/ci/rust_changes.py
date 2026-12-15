@@ -32,13 +32,16 @@ RUST_DECIDES = {"tools/ci/rust_changes.py", "tools/release_train.py"}
 # Rust files that embed it: a change to one selects what a change to those files would. Kept exact by
 # tests/test_ci_rust_changes.py, which finds every embed in the Rust sources.
 EMBEDDED = {
+    "crates/horizon-chunk-codec/format.md": ("crates/horizon-chunk-codec/src/lib.rs",),
+    "crates/horizon-chunk-native/README.md": ("crates/horizon-chunk-native/src/lib.rs",),
     "crates/horizon-mod-api-gen/coverage-notes.md": ("crates/horizon-mod-api-gen/src/wire/host.rs",),
+    "docs/anticheat.md": ("crates/horizon-anticheat/src/recorder.rs",),
     "docs/media/nether.webp": ("launcher/src/glass_server_dialog.rs",),
     "docs/media/underwater.webp": ("launcher/src/glass_server_dialog.rs",),
     "docs/media/village.webp": ("launcher/src/glass_server_dialog.rs",),
     "docs/modpacks/atm10-mods.csv": ("crates/horizon-port-pack/src/classify.rs",),
     "docs/parity/random-chance-seeded.jsonl": (
-        "crates/horizon-client/src/advancements.rs",
+        "crates/horizon-client/src/advancements/tests.rs",
         "crates/horizon-client/src/game/interface/advancements/mod.rs",
     ),
 }
@@ -85,7 +88,8 @@ WINDOWS_WASM_CHECK = {".github/workflows/ci.yml", "tools/ci/rust_changes.py", "t
 
 
 def needs_windows_wasm_cache(paths):
-    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/", ".cargo/"))
+    return any(path in WINDOWS_WASM_CHECK or path.startswith(("crates/horizon-mod-wasm/",
+                                                             "crates/horizon-chunk-store/", ".cargo/"))
                for path in paths)
 
 
@@ -114,7 +118,8 @@ MOD_API_PREFIXES = ("crates/horizon-client/src/game/", "crates/horizon-mod-", "c
 # The network NBT's tag ids and limits are in the core hash every wasm mod is checked by; the other core inputs live in
 # crates/horizon-mod-*.
 MOD_API_FILES = {"crates/horizon-client/src/game.rs", "crates/horizon-client/src/entry.rs",
-                 "tools/check_mod_api_unchanged.py", "tools/mod_api_removed_internals.txt", "Cargo.lock",
+                 "tools/check_mod_api_unchanged.py", "tools/mod_api_removed_internals.txt",
+                 "tools/mod_api_hook_notes_updates.txt", "Cargo.lock",
                  ".github/workflows/ci.yml", "tools/ci/rust_changes.py", "tools/ci/surface_report.py",
                  "tools/ci/surface.toml", "crates/horizon-core/src/nbt.rs",
                  # The toolchain the generator parses with and the layouts are compiled by.

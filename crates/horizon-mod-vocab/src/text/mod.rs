@@ -220,13 +220,28 @@ impl Text {
     pub fn literal(value: impl Into<String>) -> Self {
         Self::new(TextContent::Literal(value.into()))
     }
-    /// A translatable component. The key and arguments remain unresolved data.
-    pub fn translate(key: impl Into<String>, arguments: Vec<Text>) -> Self {
+    fn translatable(
+        key: impl Into<String>,
+        fallback: Option<String>,
+        arguments: Vec<Text>,
+    ) -> Self {
         Self::new(TextContent::Translatable {
             key: key.into(),
-            fallback: None,
+            fallback,
             arguments,
         })
+    }
+    /// A translatable component. The key and arguments remain unresolved data.
+    pub fn translate(key: impl Into<String>, arguments: Vec<Text>) -> Self {
+        Self::translatable(key, None, arguments)
+    }
+    /// A translatable component with a fallback template used when the key is absent.
+    pub fn translate_with_fallback(
+        key: impl Into<String>,
+        fallback: impl Into<String>,
+        arguments: Vec<Text>,
+    ) -> Self {
+        Self::translatable(key, Some(fallback.into()), arguments)
     }
     /// Append a child without flattening its style or translation.
     pub fn append(mut self, child: Text) -> Self {
@@ -237,6 +252,67 @@ impl Text {
     pub fn with_style(mut self, style: TextStyle) -> Self {
         self.style = style;
         self
+    }
+
+    /// The characters of this component and its children, with no styling, as Adventure's
+    /// `PlainTextComponentSerializer` writes them, apart from translation placeholders (below). A component's own content comes first, then
+    /// its children in order.
+    ///
+    /// A translation has no language file here: its `fallback` template is used with each `%s`
+    /// replaced by the plain text of the next argument, and without a fallback the key is used. Only a
+    /// plain `%s` is replaced: `%1$s` and `%%` stay as written, unlike `render`, so for those forms
+    /// the result is not what Adventure's serializer gives.
+    /// A selector gives its pattern (it is not resolved), a keybind its key name; a score, an NBT
+    /// path and an inline object give nothing, as they need the game's context to resolve.
+    /// Styles, click and hover events are left out.
+    pub fn plain(&self) -> String {
+        // Translation arguments and children share one explicit work stack, so nesting depth
+        // never grows the call stack.
+        enum Work<'a> {
+            Text(&'a Text),
+            Str(&'a str),
+        }
+        let mut out = String::new();
+        let mut pending = vec![Work::Text(self)];
+        while let Some(work) = pending.pop() {
+            let text = match work {
+                Work::Str(piece) => {
+                    out.push_str(piece);
+                    continue;
+                }
+                Work::Text(text) => text,
+            };
+            // Pushed last-first: the content's own parts, then the children, pop in order.
+            let mut ahead = Vec::new();
+            match &text.content {
+                TextContent::Literal(value) => out.push_str(value),
+                TextContent::Translatable {
+                    key,
+                    fallback,
+                    arguments,
+                } => match fallback {
+                    Some(template) => {
+                        let mut arguments = arguments.iter();
+                        let mut rest = template.as_str();
+                        while let Some(at) = rest.find("%s") {
+                            ahead.push(Work::Str(&rest[..at]));
+                            if let Some(argument) = arguments.next() {
+                                ahead.push(Work::Text(argument));
+                            }
+                            rest = &rest[at + 2..];
+                        }
+                        ahead.push(Work::Str(rest));
+                    }
+                    None => out.push_str(key),
+                },
+                TextContent::Keybind(name) => out.push_str(name),
+                TextContent::Selector { pattern, .. } => out.push_str(pattern),
+                TextContent::Score { .. } | TextContent::Nbt { .. } | TextContent::Object(_) => {}
+            }
+            pending.extend(text.children.iter().rev().map(Work::Text));
+            pending.extend(ahead.into_iter().rev());
+        }
+        out
     }
 }
 
@@ -508,6 +584,179 @@ impl std::error::Error for TextFormError {}
 impl crate::NoBackend for TextFormError {
     fn no_backend() -> Self {
         Self::Unavailable
+    }
+}
+
+impl Text {
+    /// The component as plain text on a server, styles dropped: a translation takes its
+    /// template from [`ServerHost::translate`](crate::ServerHost) (else its `fallback`, else
+    /// its key) and fills `%s`, `%1$s` and `%%` from the arguments, as Java's
+    /// `TranslatableContents` does; children follow. A keybind renders as its name and a
+    /// selector as its pattern. A score, NBT value or inline object has nothing to show
+    /// without the game's component context and renders as nothing. The result stops at
+    /// 1 MiB and the walk at 32 levels.
+    pub fn render(&self, host: &dyn crate::ServerHost) -> String {
+        let mut out = String::new();
+        render_into(self, host, &mut out, 0);
+        out
+    }
+}
+
+const RENDER_MAX_BYTES: usize = 1 << 20;
+const RENDER_MAX_DEPTH: usize = 32;
+
+fn render_push(out: &mut String, s: &str) {
+    let room = RENDER_MAX_BYTES.saturating_sub(out.len());
+    let mut end = s.len().min(room);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.push_str(&s[..end]);
+}
+
+fn render_into(text: &Text, host: &dyn crate::ServerHost, out: &mut String, depth: usize) {
+    if depth > RENDER_MAX_DEPTH || out.len() >= RENDER_MAX_BYTES {
+        return;
+    }
+    match &text.content {
+        TextContent::Literal(value) => render_push(out, value),
+        TextContent::Translatable {
+            key,
+            fallback,
+            arguments,
+        } => {
+            let template = host
+                .translate(key)
+                .or_else(|| fallback.clone())
+                .unwrap_or_else(|| key.clone());
+            let args: Vec<String> = arguments
+                .iter()
+                .map(|argument| {
+                    let mut rendered = String::new();
+                    render_into(argument, host, &mut rendered, depth + 1);
+                    rendered
+                })
+                .collect();
+            render_template(&template, &args, out);
+        }
+        TextContent::Keybind(name) => render_push(out, name),
+        TextContent::Selector { pattern, .. } => render_push(out, pattern),
+        TextContent::Score { .. } | TextContent::Nbt { .. } | TextContent::Object(_) => {}
+    }
+    for child in &text.children {
+        render_into(child, host, out, depth + 1);
+    }
+}
+
+/// `TranslatableContents.decomposeTemplate`: `%s`, `%n$s` and `%%`; any other `%` stays.
+fn render_template(template: &str, args: &[String], out: &mut String) {
+    let mut next = 0usize;
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            let mut buf = [0u8; 4];
+            render_push(out, c.encode_utf8(&mut buf));
+            continue;
+        }
+        let mut digits = String::new();
+        while let Some(d) = chars.peek().copied().filter(char::is_ascii_digit) {
+            digits.push(d);
+            chars.next();
+        }
+        match chars.next() {
+            Some('%') if digits.is_empty() => render_push(out, "%"),
+            Some('$') if !digits.is_empty() => {
+                if chars.next() == Some('s') {
+                    let index = digits.parse::<usize>().unwrap_or(1).saturating_sub(1);
+                    render_push(out, args.get(index).map_or("", String::as_str));
+                }
+            }
+            Some('s') if digits.is_empty() => {
+                render_push(out, args.get(next).map_or("", String::as_str));
+                next += 1;
+            }
+            Some(other) => {
+                render_push(out, "%");
+                render_push(out, &digits);
+                let mut buf = [0u8; 4];
+                render_push(out, other.encode_utf8(&mut buf));
+            }
+            None => render_push(out, "%"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use crate::ServerHost;
+    use crate::prelude::ConfigServerHost;
+
+    struct Lang;
+    impl crate::Host for Lang {}
+    mod_api::impl_host_areas!(Lang);
+    impl ServerHost for Lang {}
+    mod_api::impl_server_host_areas!(Lang, except(config));
+    impl ConfigServerHost for Lang {
+        fn translate(&self, key: &str) -> Option<String> {
+            match key {
+                "t.death" => Some("%1$s fell from %2$s".into()),
+                "t.plain" => Some("%s and %s, 100%%".into()),
+                _ => None,
+            }
+        }
+    }
+
+    fn render(text: &Text) -> String {
+        text.render(&Lang)
+    }
+
+    #[test]
+    fn positional_and_sequential_arguments_fill_in() {
+        let death = Text::translate("t.death", vec![Text::literal("A"), Text::literal("B")]);
+        assert_eq!(render(&death), "A fell from B");
+        let plain = Text::translate("t.plain", vec![Text::literal("x"), Text::literal("y")]);
+        assert_eq!(render(&plain), "x and y, 100%");
+    }
+
+    #[test]
+    fn unknown_key_uses_the_fallback_then_the_key() {
+        let with_fallback =
+            Text::translate_with_fallback("t.missing", "fb %s", vec![Text::literal("A")]);
+        assert_eq!(render(&with_fallback), "fb A");
+        assert_eq!(render(&Text::translate("t.missing", vec![])), "t.missing");
+    }
+
+    #[test]
+    fn known_key_beats_fallback_while_missing_key_formats_fallback() {
+        let known = Text::translate_with_fallback(
+            "t.death",
+            "ignored %1$s %2$s",
+            vec![Text::literal("A"), Text::literal("B")],
+        );
+        assert_eq!(render(&known), "A fell from B");
+        let missing = Text::translate_with_fallback(
+            "t.missing",
+            "%2$s before %1$s",
+            vec![Text::literal("A"), Text::literal("B")],
+        );
+        assert_eq!(render(&missing), "B before A");
+    }
+
+    #[test]
+    fn nested_translations_and_children_render_in_order() {
+        let inner = Text::translate("t.death", vec![Text::literal("1"), Text::literal("2")]);
+        let outer =
+            Text::translate("t.plain", vec![inner, Text::literal("z")]).append(Text::literal("!"));
+        assert_eq!(render(&outer), "1 fell from 2 and z, 100%!");
+    }
+
+    #[test]
+    fn missing_argument_is_empty_and_stray_percent_stays() {
+        let short = Text::translate("t.death", vec![Text::literal("A")]);
+        assert_eq!(render(&short), "A fell from ");
+        let stray = Text::translate_with_fallback("t.none", "50% done %d", vec![]);
+        assert_eq!(render(&stray), "50% done %d");
     }
 }
 
@@ -1037,6 +1286,44 @@ impl TryFrom<TextForm> for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_text_joins_content_then_children_without_style() {
+        let text = Text::literal("Hi ")
+            .append(Text::literal("there"))
+            .append(Text::translate("missing.key", vec![Text::literal("x")]));
+        assert_eq!(text.plain(), "Hi theremissing.key");
+        let filled = Text::translate_with_fallback(
+            "greet",
+            "Hello %s, you have %s.",
+            vec![Text::literal("Ada"), Text::literal("3")],
+        );
+        assert_eq!(filled.plain(), "Hello Ada, you have 3.");
+        assert_eq!(Text::literal("a").append(Text::literal("b")).plain(), "ab");
+    }
+
+    #[test]
+    fn plain_text_of_deeply_nested_arguments_does_not_recurse() {
+        let mut inner = Text::literal("core");
+        for _ in 0..100_000 {
+            inner = Text::translate_with_fallback("wrap", "<%s>", vec![inner]);
+        }
+        let plain = inner.plain();
+        assert_eq!(plain.len(), 4 + 2 * 100_000);
+        assert!(plain.starts_with("<<") && plain.ends_with(">>"));
+        // Drop iteratively: a recursive drop of this depth would overflow the test's own stack.
+        std::mem::forget(inner);
+        let mixed = Text::translate_with_fallback(
+            "k",
+            "a%sb%sc",
+            vec![
+                Text::literal("1").append(Text::literal("2")),
+                Text::literal("3"),
+            ],
+        )
+        .append(Text::literal("!"));
+        assert_eq!(mixed.plain(), "a12b3c!");
+    }
+
     fn named(name: &str) -> TextProfile {
         TextProfile {
             name: Some(name.into()),

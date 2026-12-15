@@ -350,7 +350,8 @@ fn frame_events_move_the_epochs_they_reset() {
     let hud = crate::hud::HudBatch::scratch([4, 4]);
     let mut frame = crate::gfx::pack_uniforms::initial_history_tests::frame(&hud);
     let mut native =
-        super::super::NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+        super::super::NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false)
+            .unwrap();
     native.epochs = Some(Epochs::new(Some(64)));
     let mut next = |frame: &crate::gfx::Frame, size, hdr| epochs_of(&mut native, frame, size, hdr);
     assert_eq!(next(&frame, [4, 4], false), [1, 1, REASON_LOAD]);
@@ -375,6 +376,7 @@ fn frame_events_move_the_epochs_they_reset() {
     // teleport across it still resets.
     let new = || {
         super::super::NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false)
+            .unwrap()
     };
     let mut rebuilt = new();
     rebuilt.carry(&mut native);
@@ -571,7 +573,8 @@ impl Chain {
             Default::default(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let inputs = horizon_shader_api::Frame {
             headroom: 1.0,
             ..Default::default()
@@ -654,6 +657,81 @@ impl Chain {
         let surface = &self.frame.surface_view;
         (self.screen).show((device, queue), &mut self.post, surface, size)
     }
+}
+
+#[test]
+fn post_view_direction_ignores_bob_translation_and_keeps_view_rotation() {
+    use glam::{Mat4, Vec3};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let frame = Chain::frame(&device, &queue);
+    // An existing pack's unprefixed view_direction can coexist with the new helper.
+    let shader = "
+        fn view_direction() -> vec3<f32> { return normalize(vec3<f32>(-1.0, 0.5, -0.5)); }
+        fn post(input: PostInput) -> vec4<f32> {
+            let uv = vec2<f32>(0.75, 0.25);
+            let expected = view_direction();
+            let ray_ok = distance(horizon_view_direction(uv), expected) < 0.001;
+            let point_ok = distance(normalize(view_position(uv, 1.0)), expected) < 0.001;
+            return vec4<f32>(f32(ray_ok), f32(point_ok), 0.0, 1.0);
+        }
+    ";
+    let post = Chain::post(
+        &device,
+        &frame,
+        "[[post]]\nfile = \"ray.wgsl\"\n",
+        &[("ray.wgsl", shader)],
+    );
+    let mut chain = Chain::new(&device, frame, post);
+    let view_inverse = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+    for projection in [
+        crate::gfx::world_projection(90.0, 1.0, 16.0),
+        Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 1.0, 0.05),
+    ] {
+        for (translation, legacy) in [(Vec3::ZERO, 255), (Vec3::new(0.03, -0.04, 0.02), 0)] {
+            let inputs = horizon_shader_api::Frame {
+                headroom: 1.0,
+                resolution: [4.0; 2],
+                projection_inverse: (projection * Mat4::from_translation(translation))
+                    .inverse()
+                    .to_cols_array_2d(),
+                view_inverse: view_inverse.to_cols_array_2d(),
+                ..Default::default()
+            };
+            queue.write_buffer(&chain.frame.buffer, 0, bytemuck::bytes_of(&inputs));
+            let got = chain.run(&device, &queue, [4, 4]);
+            assert_eq!(got, [255, legacy, 0, 255], "translation {translation:?}");
+        }
+    }
+    eprintln!("post ray direction and legacy near-point control pixels checked");
+}
+
+/// A chain whose targets find no video memory at a new size drops them and
+/// its groups, so no later frame binds a group left invalid; the next frame makes them again.
+#[test]
+fn a_chain_without_room_for_its_targets_makes_them_again_next_frame() {
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let frame = Chain::frame(&device, &queue);
+    let two = "fn post(input: PostInput) -> vec4<f32> { return vec4<f32>(0.5, 0.25, 1.0, 1.0); }\n";
+    let post = Chain::post(
+        &device,
+        &frame,
+        "[[post]]\nfile = \"a.wgsl\"\n[[post]]\nfile = \"b.wgsl\"\n",
+        &[("a.wgsl", two), ("b.wgsl", two)],
+    );
+    let mut chain = Chain::new(&device, frame, post);
+    let drawn = chain.run(&device, &queue, [4, 4]);
+    crate::gfx::frame_targets::NO_ROOM.set(1);
+    chain.run(&device, &queue, [2, 2]);
+    let p = &chain.post;
+    assert!(p.groups.is_none() && p.targets.is_none() && p.display.scene.is_none());
+    crate::gfx::frame_targets::begin_frame();
+    assert_eq!(chain.run(&device, &queue, [2, 2]), drawn);
+    assert!(chain.post.groups.is_some());
 }
 
 /// A pass writing `hist` (R-relative, adding a quarter to last frame's), one writing the
@@ -1476,7 +1554,8 @@ fn a_reload_never_holds_two_stores() {
         return;
     }
     let frame =
-        super::super::NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false);
+        super::super::NativeFrame::new(&device, None, Vec::new(), Default::default(), None, false)
+            .unwrap();
     let build = |resources: &str, colour: &str| {
         let pass = format!("fn post(input: PostInput) -> vec4<f32> {{ return {colour}; }}\n");
         let report = report(

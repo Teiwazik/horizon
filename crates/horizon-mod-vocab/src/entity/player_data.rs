@@ -115,6 +115,9 @@ pub enum PlayerInventoryError {
     InvalidStack,
     /// A transaction is active and the file write cannot be rolled back.
     Transaction,
+    /// The player is on another region's game (regions on): only that region can read or change
+    /// their live inventory. Ask it with `schedule_entity_task` and make the call in the task.
+    Elsewhere,
     /// The player file cannot keep the moved stack: it nests past the save's
     /// depth limit, so writing it would drop it.
     Unsaveable,
@@ -139,10 +142,17 @@ impl std::fmt::Display for PlayerInventoryError {
             Self::NoRoom => "no room",
             Self::InvalidStack => "the stack cannot be represented",
             Self::Transaction => "inside an open transaction",
+            Self::Elsewhere => "the player is on another region",
             Self::Unsaveable => "the player's file cannot keep that stack",
             Self::BackupOnly => "only the player's backup file is readable",
             Self::File(error) => return write!(f, "the player's file: {error}"),
         })
+    }
+}
+impl From<crate::StackWriteError> for PlayerInventoryError {
+    /// A stack the game's item boundary refuses (an unknown item, a count it does not allow) cannot be kept.
+    fn from(_: crate::StackWriteError) -> Self {
+        Self::InvalidStack
     }
 }
 impl std::error::Error for PlayerInventoryError {}
@@ -150,4 +160,22 @@ impl crate::NoBackend for PlayerInventoryError {
     fn no_backend() -> Self {
         Self::NoServer
     }
+}
+
+/// Why a whole saved player file could not be read or written by `offline_player_data` or
+/// `set_offline_player_data`. Nothing was written when one comes back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum OfflinePlayerDataRefusal {
+    /// No authoritative server is open, or this is a client or a remote world.
+    NoServer,
+    /// The player is online: their live state is written with the player writes
+    /// (`player_set_inventory_slot` and the others), not with their file.
+    Online,
+    /// The file could not be written; the saved file stays as it was.
+    Write,
+    /// `create_offline_player_data` found a player file for the UUID already, or the UUID
+    /// is the world's own player: nothing was written.
+    Exists,
 }

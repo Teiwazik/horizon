@@ -561,6 +561,7 @@ class CompileLockTests(unittest.TestCase):
                 self.assertEqual(target.read_text(), "keep")
 
     @needs_flock
+    @unittest.skipIf(os.name == "posix" and os.geteuid() == 0, "root creates files in a 0555 folder anyway")
     def test_a_folder_and_lock_files_the_job_cannot_replace(self):
         # Made beforehand (by another user, say): the folder 0555, the lock files 0666. The job opens them as they
         # are; it can't create or replace anything there, and needs not.
@@ -572,7 +573,7 @@ class CompileLockTests(unittest.TestCase):
         self.addCleanup(os.chmod, self.folder, 0o755)
         with self.turn("pr") as turn:
             self.assertTrue(turn.held)
-            self.assertEqual(self.turn("main").holder(), "", "no `holder` could be made: nothing to show")
+            self.assertEqual(turn.holder(), "", "no `holder` could be made: nothing to show")
         self.assertEqual(sorted(os.listdir(self.folder)), ["priority", "turn"])
         # Nor `waiting`: said once, and the turn works as before.
         self.assertTrue(self.lines[0].startswith("  compile lock: the waiting lock file can't be used "
@@ -582,12 +583,25 @@ class CompileLockTests(unittest.TestCase):
         os.chmod(self.folder, 0o755)
         os.unlink(os.path.join(self.folder, "priority"))
         os.chmod(self.folder, 0o555)
-        if os.geteuid() != 0:  # root creates files anyway
-            self.lines.clear()
-            with self.turn("pr") as turn:
-                self.assertFalse(turn.held)
-            self.assertEqual(len(self.lines), 1)
-            self.assertTrue(self.lines[0].endswith("compiling without it"))
+        self.lines.clear()
+        with self.turn("pr") as turn:
+            self.assertFalse(turn.held)
+        self.assertEqual(len(self.lines), 1)
+        self.assertTrue(self.lines[0].endswith("compiling without it"))
+
+    def test_a_turn_not_yet_open_touches_no_file(self):
+        # Without its folder open, the display file has nowhere to be: nothing is read, made or written, least of all
+        # in the current directory (a checkout's root, when tests run).
+        here = os.path.join(self.temp.name, "cwd")
+        os.mkdir(here)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(here)
+        turn = self.turn("pr")
+        self.assertEqual(turn.holder(), "")
+        turn.write_holder()
+        turn.clear_holder()
+        self.assertEqual(os.listdir(here), [])
+        self.assertFalse(os.path.exists(self.folder))
 
     @needs_flock
     def test_a_priority_job_that_could_not_announce_itself_says_so(self):
@@ -844,30 +858,7 @@ class CompileLockTests(unittest.TestCase):
 
         def load(name):
             return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
-        game = load("game-build.yml")
-        self.assertEqual(game["env"]["HORIZON_COMPILE_LOCK_ROLE"], "build")  # vanilla-data.sh's preparer build too
-        jobs = game["jobs"]
-        # Each Mac cargo compile is its step's entry process (exec), in the turn: the preparer, the game, xtask.
-        wrapped = "exec bash tools/ci/compile-lock.sh build -- cargo build --release --locked -p horizon-prepare"
-        steps = [step.get("run", "") for step in jobs["exporters"]["steps"]]
-        self.assertTrue(any(run.rstrip().endswith(wrapped) for run in steps))
-        compiles = [run for run in steps if "cargo build" in run]
-        self.assertEqual(len(compiles), 1, "no other cargo build in exporters")
-        build = {step.get("name"): step for step in jobs["build"]["steps"]}
-        game_build = build["Build the official game, horizon-ctl, horizon-prepare and horizon-server"]["run"]
-        self.assertIn('if [ -f tools/ci/compile-lock.sh ]; then lock="bash tools/ci/compile-lock.sh build --"',
-                      game_build)
-        self.assertIn('if [ "${{ matrix.mac }}" = true ]; then', game_build)
-        self.assertIn("exec $lock cargo build --release --locked", game_build)
-        xtask = build["The packaging tool, compiled in its turn"]
-        self.assertEqual(xtask["if"], "matrix.mac")
-        self.assertTrue(xtask["run"].rstrip().endswith("exec bash tools/ci/compile-lock.sh build -- cargo build "
-                                                       "--locked -p xtask"))
-        names = list(build)
-        self.assertLess(names.index("The packaging tool, compiled in its turn"), names.index("Package"))
-        # Room for the job's 60 min of waiting: 150 min for exporters, 180 for the Mac build legs.
-        self.assertEqual(jobs["exporters"]["timeout-minutes"], 150)
-        self.assertTrue(jobs["build"]["timeout-minutes"].startswith("${{ matrix.mac && 180 ||"))
+        # The game's builds run on GitHub's runners since the Mac mini left (2026-12), where no turn is taken.
         main = load("parity-main.yml")["jobs"]["parity-main"]
         # 20 min of waiting and the 240 min prebuild limit (tools/parity.py) leave setup and the harnesses 100.
         self.assertEqual(main["timeout-minutes"], 360)
@@ -878,12 +869,14 @@ class CompileLockTests(unittest.TestCase):
         self.assertEqual(verdict["env"]["HORIZON_COMPILE_LOCK_ROLE"], "off")
         parity = [step.get("run", "") for step in load("parity.yml")["jobs"]["parity"]["steps"]]
         self.assertEqual(len([run for run in parity if run.startswith("exec python3 tools/parity.py")]), 2)
-        # The launcher's Mac leg on main: tests and launcher in one turn, before the steps that run them; branch
-        # builds (GitHub's Macs) never run it.
+        # The launcher builds both targets in one turn on the Mac mini, before running the tests.
+        # GitHub-hosted Mac jobs use separate build and test steps.
         launcher = load("launcher.yml")["jobs"]["build"]
         names = [step.get("name") for step in launcher["steps"]]
         turn = launcher["steps"][names.index("The launcher and its tests, compiled in their turn")]
-        self.assertEqual(turn["if"], "matrix.mac && needs.decide.outputs.main == 'true'")
+        self.assertEqual(turn["if"],
+                         "matrix.mac && needs.decide.outputs.main == 'true'"
+                         " && needs.decide.outputs.hosted_macos != 'true'")
         self.assertIn("exec bash ../tools/ci/compile-lock.sh build -- bash -c \"$compile\"", turn["run"])
         self.assertIn("cargo test --release --locked --no-run", turn["run"])
         self.assertLess(names.index("The launcher and its tests, compiled in their turn"),

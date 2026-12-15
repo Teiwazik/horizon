@@ -4,7 +4,7 @@
 use super::Game;
 use super::level_sounds::LevelSound;
 use horizon_client::actions::Action;
-use horizon_client::mobs::{Mob, MobEvent, Species, happy_ghast};
+use horizon_client::mobs::{Mob, Species, happy_ghast};
 use horizon_core::geometry::{Aabb, Vec3};
 use horizon_world::registry::BlockStateId;
 use mod_api::SoundSource;
@@ -65,6 +65,22 @@ impl Game<'_> {
             .chain(self.boats.iter().map(super::boats::Boat::bounds))
             .collect()
     }
+    /// Server `EntityGetter.getEntityCollisions` for a guest's move
+    /// (`ServerGamePacketListenerImpl.handlePlayerPositionChange`), written into the hub
+    /// before it drains the guests' packets. On the server `HappyGhast.canBeCollidedWith`
+    /// is the still timeout for a player too, so a guest collides with what an item does
+    /// ([`Self::item_entity_collisions`]). A passenger's move replays no collision, so no
+    /// vehicle is left out (`isPassengerOfSameVehicle`).
+    pub(in crate::game) fn guest_entity_collisions(&self, into: &mut Vec<Aabb>) {
+        into.clear();
+        into.extend(
+            self.mobs
+                .iter()
+                .filter(|m| stops_movers(m))
+                .map(|m| m.bounds())
+                .chain(self.boats.iter().map(super::boats::Boat::bounds)),
+        );
+    }
     /// [`Self::item_entity_collisions`] for an armor stand, which mobs can ride
     /// (`/ride`): each mob's box comes with the vehicle at the bottom of what it rides,
     /// so the stand leaves its own riders out (`isPassengerOfSameVehicle`, through the
@@ -99,32 +115,37 @@ impl Game<'_> {
         let harnessed = m.extra.body_id().is_some();
         // Equippable.equipOnInteract: a harness goes on a bare adult.
         if item.ends_with("_harness") && item.starts_with("minecraft:") && !harnessed {
-            let held = self.inventory[self.selected].clone().map(|mut stack| {
+            let held = self.held().cloned().map(|mut stack| {
                 stack.count = 1;
                 stack
             });
             self.mobs[index].extra.set_body_stack(held);
+            horizon_client::mobs::finalize::guarantee_equipped_drop(
+                &mut self.mobs[index],
+                horizon_items::equipment::BODY,
+            );
             self.audio
                 .play("minecraft:entity.happy_ghast.equip", Some(at), 1.0, 1.0);
-            self.consume_held();
+            self.consume_held_for_transfer();
             let id = self.mobs[index].id;
             let pos = self.mobs[index].position;
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
             return true;
         }
-        // Equippable.canBeSheared: shears take the harness off again.
+        // Entity.interact: shears take the harness off again
+        // (`Equippable.canBeSheared`), not from a ridden ghast
+        // (`canShearEquipment`) nor by a sneaking player.
         if item == "minecraft:shears"
-            && harnessed
             && !sneaking
-            && let Some(harness) = self.mobs[index].take_body_equipment()
+            && self.mount_passenger_count(m.id) == 0
+            && let Some(harness) = m.extra.body_stack()
+            && !self.kept_on(harness)
         {
-            self.audio
-                .play("minecraft:entity.happy_ghast.unequip", Some(at), 1.0, 1.0);
-            self.spawn_item(harness, at, [0.0, 0.2, 0.0], 10);
-            self.damage_held_tool();
-            let id = self.mobs[index].id;
-            let pos = self.mobs[index].position;
-            self.mob_equip_event(id, [pos.x, pos.y, pos.z], false);
+            self.shear_equipment(
+                index,
+                horizon_items::equipment::BODY,
+                "minecraft:entity.happy_ghast.unequip",
+            );
             return true;
         }
         if harnessed && !sneaking {
@@ -139,14 +160,16 @@ impl Game<'_> {
                 return true;
             }
             self.break_leash(id, true, false);
-            let was_empty = self.mobs[index].rider.is_none();
+            // `addPassenger`: the goggles sound is for the first rider aboard
+            // (`!isVehicle` before it joins), whoever rides already.
+            let was_empty = self.mount_passenger_count(id) == 0;
             // addPassenger: the rider is not standing on top, so no still
             // timeout.
             self.mobs[index].extra.counter = 0;
             self.mount.reset_jump();
             if was_empty {
                 let down = happy_ghast::goggles(true, &self.mobs[index]);
-                let _ = self.handle_mob_events(vec![down]);
+                let _ = self.handle_mob_events(down.into_iter().collect());
             }
             self.start_riding(id);
             return true;
@@ -155,22 +178,117 @@ impl Game<'_> {
     }
     /// Getting off lands on top of it.
     pub(super) fn dismount_happy_ghast(&mut self, id: u32) {
-        // removePassenger: held still for half a second, and with no one
-        // aboard the ghast forgets its home.
+        // `HappyGhast.removePassenger`: held still for half a second either
+        // way, and with no one aboard (`!isVehicle` after the removal) the
+        // ghast forgets its home and the goggles go up.
+        let empty = self.mount_passenger_count(id) == 0;
         if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
             m.extra.counter = 10;
-            m.ai.clear_home();
+            if empty {
+                m.ai.clear_home();
+            }
         }
         let Some(m) = self.mobs.iter().find(|m| m.id == id) else {
             return;
         };
         let top = super::mounts::on_top(m);
-        let up: MobEvent = happy_ghast::goggles(false, m);
+        let up = empty.then(|| happy_ghast::goggles(false, m)).flatten();
         if let Some(p) = self.player.as_mut() {
             p.position = top;
             p.velocity = Vec3::ZERO;
         }
-        let _ = self.handle_mob_events(vec![up]);
+        let _ = self.handle_mob_events(up.into_iter().collect());
+    }
+    /// Every passenger aboard `vehicle`, whoever it is: mob riders, general
+    /// rows, armor stands, the riders only the saved-tree slots carry
+    /// (boats, carts, displays), every guest (the acting one included) and
+    /// the host. This is `Entity.isVehicle` for the goggles gates — unlike
+    /// `mount_passenger_count`, a boarding-capacity count that leaves the
+    /// acting player (and the host in its own turn) out and never sees a
+    /// general row, nobody aboard is left out here.
+    pub(in crate::game) fn aboard_passenger_count(&self, vehicle: u32) -> usize {
+        let mut aboard: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        // The stores that carry their riders' vehicle link directly. Their
+        // ids are kept whole so a live slot naming one of them is judged by
+        // the link, never by a slot a stopped ride left behind.
+        let mut direct: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for m in self.mob_objects() {
+            direct.insert(m.id);
+            if m.extra.mount == Some(vehicle) && !m.removed {
+                aboard.insert(m.id);
+            }
+        }
+        for row in &self.resident_entities.general.rows {
+            direct.insert(row.id);
+            if row.mount == Some(vehicle) {
+                aboard.insert(row.id);
+            }
+        }
+        for stand in &self.armor_stands {
+            direct.insert(stand.id);
+            if stand.vehicle == Some(vehicle) {
+                aboard.insert(stand.id);
+            }
+        }
+        // Riders only the slots carry (boats, carts, displays and the like).
+        if let Some(slots) = self.persist.passenger_slots.get(&vehicle) {
+            for slot in slots {
+                if let crate::game::persist::PassengerSlot::Live(id) = slot
+                    && !direct.contains(id)
+                    && self.passenger_present(*id)
+                {
+                    aboard.insert(*id);
+                }
+            }
+        }
+        // Every guest, the acting one included.
+        if let Some(host) = &self.lan {
+            for g in &host.hub.guests {
+                if self.guest_current_vehicle(g.conn) == Some(vehicle) {
+                    aboard.insert(g.entity_id as u32);
+                }
+            }
+        }
+        aboard.len() + usize::from(self.host_current_vehicle() == Some(vehicle))
+    }
+    /// `HappyGhast.addPassenger`: the goggles go down for the first passenger
+    /// aboard (`!isVehicle` before it joins), whoever rides — a player or a
+    /// mob, by click, `/ride` or a mod's `startRiding`. Call before the rider
+    /// is linked to `vehicle`; a click's own emission is in
+    /// [`Self::interact_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_goggles_down(&mut self, vehicle: u32) {
+        let Some(m) = self.mobs.iter().find(|m| m.id == vehicle) else {
+            return;
+        };
+        if m.species() != Species::HappyGhast || self.aboard_passenger_count(vehicle) > 0 {
+            return;
+        }
+        let down = happy_ghast::goggles(true, m);
+        let _ = self.handle_mob_events(down.into_iter().collect());
+    }
+    /// `HappyGhast.removePassenger` for a mob (or general-row) rider getting
+    /// off: held still for half a second either way, and with no one aboard
+    /// (`!isVehicle` after the removal) the ghast forgets its home and the
+    /// goggles go up. Call after the rider is unlinked from `vehicle`; a
+    /// player's own getting-off is [`Self::dismount_happy_ghast`].
+    pub(in crate::game) fn happy_ghast_passenger_left(&mut self, vehicle: u32) {
+        let empty = self.aboard_passenger_count(vehicle) == 0;
+        let up = {
+            let Some(m) = self.mobs.iter_mut().find(|m| m.id == vehicle) else {
+                return;
+            };
+            if m.species() != Species::HappyGhast {
+                return;
+            }
+            m.extra.counter = 10;
+            if empty {
+                m.ai.clear_home();
+                happy_ghast::goggles(false, m)
+            } else {
+                None
+            }
+        };
+        let _ = self.handle_mob_events(up.into_iter().collect());
     }
     /// `DriedGhastBlock.spawnGhastling`: a ghastling facing the way the block did.
     pub(super) fn spawn_ghastling(&mut self, pos: [i32; 3], state: BlockStateId) {
@@ -191,7 +309,7 @@ impl Game<'_> {
             Some("west") => 90.0,
             _ => 0.0,
         };
-        if let Some(id) = self.spawn_mob_raw("minecraft:happy_ghast", at, true)
+        if let Some(id) = self.spawn_mob_raw("minecraft:happy_ghast", at, false)
             && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id)
         {
             // DriedGhastBlock.spawnGhastling sets the baby age before
@@ -210,6 +328,36 @@ impl Game<'_> {
                 .in_source(SoundSource::Blocks);
             self.play_bound_sound(sound, id, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod ghastling_hatch_tests {
+    #[test]
+    #[ignore = "daily"]
+    fn hatched_ghastling_spawns_non_persistent() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let dried = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:dried_ghast")
+                .expect("minecraft:dried_ghast state");
+            game.spawn_ghastling([4, 64, 4], dried);
+            let hatched = game
+                .mobs
+                .iter()
+                .find(|m| m.kind.id == "minecraft:happy_ghast")
+                .expect("hatched ghastling should spawn");
+            assert!(
+                !hatched.persistent,
+                "DriedGhastBlock.spawnGhastling must not mark hatched ghastlings persistent"
+            );
+            assert!(
+                hatched.is_baby(),
+                "hatched ghastling should start as a baby"
+            );
+        });
     }
 }
 

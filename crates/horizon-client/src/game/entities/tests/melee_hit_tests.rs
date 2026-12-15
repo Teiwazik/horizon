@@ -7,41 +7,19 @@ use horizon_client::motion::PlayerMotion;
 use std::sync::Arc;
 
 /// A world with one player standing at (0.5, 64, 0.5) and nothing else.
-fn game(creative: bool) -> Game<'static> {
+fn game<'a>(
+    creative: bool,
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> Game<'a> {
     let root = std::path::PathBuf::from(
         std::env::var_os("HORIZON_TEST_RESOURCES")
             .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
     );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap());
     game.creative = creative;
     game.mode = if creative {
@@ -98,7 +76,8 @@ fn aim_at_mob(game: &mut Game<'_>) {
 #[test]
 #[ignore = "daily"]
 fn a_hit_that_deals_no_damage_has_no_knockback_anger_or_exhaustion() {
-    let mut game = game(false);
+    let mut resources = None;
+    let mut game = game(false, &mut resources);
     summon_pig(&mut game, "");
     set_base(
         game.player.as_mut().unwrap(),
@@ -132,13 +111,113 @@ fn a_hit_that_deals_no_damage_has_no_knockback_anger_or_exhaustion() {
     );
 }
 
+/// Look at the center of `area`.
+fn aim_at_box(game: &mut Game<'_>, area: horizon_core::geometry::Aabb) {
+    let (lo, hi) = (area.min_position(), area.max_position());
+    let center = [
+        (lo.x + hi.x) / 2.0,
+        (lo.y + hi.y) / 2.0,
+        (lo.z + hi.z) / 2.0,
+    ];
+    let eye = game.eye_position().expect("player");
+    let (dx, dy, dz) = (center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]);
+    game.yaw = (-dx).atan2(dz).to_degrees() as f32;
+    game.pitch = (-dy).atan2((dx * dx + dz * dz).sqrt()).to_degrees() as f32;
+}
+
+/// A bare hand under Weakness (`ATTACK_DAMAGE` 1 - 4, clamped to 0): `Player.attack`'s
+/// `baseDamage > 0.0F || magicBoost > 0.0F` gate holds for every target, not only mobs. A
+/// creative player's punch leaves a boat and a minecart standing (`VehicleEntity.hurtServer`
+/// is never reached), a shulker bullet keeps flying (`ShulkerBullet.hurtServer` is skipped),
+/// and a blow on another player never reaches `Player.hurtServer`. `Player.onAttack` still
+/// starts the attack strength again each time.
+#[test]
+#[ignore = "daily"]
+fn a_hit_that_deals_no_damage_leaves_vehicles_bullets_and_players_alone() {
+    let mut resources = None;
+    let mut game = game(true, &mut resources);
+    set_base(
+        game.player.as_mut().unwrap(),
+        "minecraft:attack_damage",
+        0.0,
+    );
+    assert!(game.run_command("summon minecraft:oak_boat 0.5 64.0 2.5 {NoGravity:1b}"));
+    assert_eq!(game.boats.len(), 1, "the boat was summoned");
+    let area = game.boats[0].bounds();
+    aim_at_box(&mut game, area);
+    assert!(game.attack(), "the attack reached the boat");
+    assert_eq!(
+        game.boats.len(),
+        1,
+        "a creative punch with no damage broke the boat"
+    );
+    assert_eq!(
+        game.attack_ticks, 0,
+        "Player.onAttack did not reset the charge"
+    );
+
+    game.run_command("kill @e[type=minecraft:oak_boat]");
+    game.attack_ticks = 20;
+    assert!(game.run_command("summon minecraft:minecart 0.5 64.0 2.5 {NoGravity:1b}"));
+    assert_eq!(game.carts.len(), 1, "the minecart was summoned");
+    let area = game.carts[0].bounds();
+    aim_at_box(&mut game, area);
+    assert!(game.attack(), "the attack reached the minecart");
+    assert_eq!(
+        game.carts.len(),
+        1,
+        "a creative punch with no damage broke the minecart"
+    );
+    assert_eq!(
+        game.attack_ticks, 0,
+        "Player.onAttack did not reset the charge"
+    );
+
+    game.attack_ticks = 20;
+    let mut bullet = horizon_client::projectiles::Projectile::new(
+        horizon_client::projectiles::ProjectileKind::ShulkerBullet {
+            target: None,
+            dir: None,
+            steps: 0,
+            delta: [0.0; 3],
+            seed: 0,
+        },
+        Vec3::new(0.5, 65.0, 2.5),
+        None,
+    );
+    bullet.id = game.take_entity_id();
+    let id = bullet.id;
+    game.creatures.projectiles.push(bullet);
+    let i = game.creatures.projectiles.len() - 1;
+    game.hit_shulker_bullet(i);
+    assert!(
+        game.creatures.projectiles.iter().any(|p| p.id == id),
+        "a punch with no damage destroyed the shulker bullet"
+    );
+    assert_eq!(
+        game.attack_ticks, 0,
+        "Player.onAttack did not reset the charge"
+    );
+
+    game.attack_ticks = 20;
+    assert!(
+        game.pvp_strike(13).is_none(),
+        "a blow with no damage went on to hurt the other player"
+    );
+    assert_eq!(
+        game.attack_ticks, 0,
+        "Player.onAttack did not reset the charge"
+    );
+}
+
 /// `LivingEntity.getKnockback` halves the attacker's `ATTACK_KNOCKBACK` attribute:
 /// `causeExtraKnockback` adds it on top of the 0.4 `dealDefaultKnockback` already applied,
 /// halving what the default left.
 #[test]
 #[ignore = "daily"]
 fn the_melee_knockback_scales_with_the_attackers_attack_knockback() {
-    let mut game = game(false);
+    let mut resources = None;
+    let mut game = game(false, &mut resources);
     summon_pig(&mut game, "");
     // A held item, so `getKnockback` runs `EnchantmentHelper.modifyKnockback` over the
     // attribute value (no Knockback enchantment: it returns that value unchanged).
@@ -175,7 +254,8 @@ fn the_melee_knockback_scales_with_the_attackers_attack_knockback() {
 #[test]
 #[ignore = "daily"]
 fn a_creative_player_hurts_an_invulnerable_mob() {
-    let mut game = game(false);
+    let mut resources = None;
+    let mut game = game(false, &mut resources);
     summon_pig(&mut game, ",Invulnerable:1b");
     assert!(game.mobs[0].invulnerable_flag, "the pig is Invulnerable");
     aim_at_mob(&mut game);

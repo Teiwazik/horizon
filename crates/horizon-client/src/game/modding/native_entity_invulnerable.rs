@@ -46,7 +46,7 @@ impl Game<'_> {
             _ => None,
         }
     }
-    fn native_player_body_mut(
+    pub(super) fn native_player_body_mut(
         &mut self,
         t: Target,
     ) -> Option<&mut horizon_client::motion::PlayerMotion> {
@@ -59,87 +59,39 @@ impl Game<'_> {
 
     /// `Entity.isPermanentlyInvulnerable`: the `Invulnerable` flag, which
     /// only damage that bypasses invulnerability (the void, `/kill`) or a
-    /// creative player gets past. Mobs keep it on themselves (saved with
-    /// them), players on their body (arismoko/horizon#916, not saved: Horizon's player save
-    /// keeps no such field yet), the other kinds in the saved `Invulnerable`
-    /// tag of their entity data (arismoko/horizon#916) — the tag the item damage path
-    /// already refuses by.
+    /// creative player gets past. Answers for every entity kind on a server.
     pub(super) fn entity_permanently_invulnerable(&self, entity: EntityRef) -> Option<bool> {
-        match self.native_entity_target(entity)? {
-            Target::Mob(id) => Some(self.mobs.iter().find(|m| m.id == id)?.invulnerable_flag),
-            t @ (Target::Player | Target::Guest(_)) => {
-                Some(self.native_player_body(t)?.health.permanently_invulnerable)
-            }
-            t => Some(self.saved_invulnerable_flag(t)?),
-        }
+        let target = self.native_entity_target(entity)?;
+        Some(self.read_entity_base(target)?.state.invulnerable)
     }
     /// `Entity.setInvulnerable`: the write side of
-    /// [`entity_permanently_invulnerable`](Self::entity_permanently_invulnerable):
-    /// a mob's flag (saved with it), a player's body, the saved tag for the
-    /// other kinds. False where the entity is gone.
+    /// [`entity_permanently_invulnerable`](Self::entity_permanently_invulnerable).
+    /// False where the entity is gone or is a dragon part.
     pub(super) fn entity_set_invulnerable(
         &mut self,
         entity: EntityRef,
         invulnerable: bool,
     ) -> bool {
-        match self.native_entity_target(entity) {
-            Some(Target::Mob(id)) => match self.mobs.iter_mut().find(|m| m.id == id) {
-                Some(m) => {
-                    m.invulnerable_flag = invulnerable;
-                    true
-                }
-                None => false,
-            },
-            Some(t @ (Target::Player | Target::Guest(_))) => {
-                self.native_player_body_mut(t).is_some_and(|p| {
-                    p.health.permanently_invulnerable = invulnerable;
-                    true
-                })
-            }
-            Some(t) => self.set_saved_invulnerable_flag(t, invulnerable),
-            None => false,
-        }
-    }
-
-    /// The saved `Invulnerable` tag of a non-mob entity's data (arismoko/horizon#916):
-    /// `false` where its entity data has none. None for a kind that keeps
-    /// none (a frame, a painting, a fang).
-    fn saved_invulnerable_flag(&self, t: Target) -> Option<bool> {
-        let id = match t {
-            Target::Stand(id) | Target::Dragon(id) | Target::Item(id) => id,
-            _ => return None,
+        let Some(target) = self.native_entity_target(entity) else {
+            return false;
         };
-        Some(self.saved_invulnerability(id).0)
-    }
-    /// Writes the `Invulnerable` tag into a non-mob entity's saved data
-    /// (arismoko/horizon#916), the compound its own save builds on.
-    fn set_saved_invulnerable_flag(&mut self, t: Target, invulnerable: bool) -> bool {
-        use horizon_core::nbt::Tag;
-        let id = match t {
-            Target::Stand(id) | Target::Dragon(id) | Target::Item(id) => id,
-            _ => return false,
-        };
-        let mut compound = match self.persist.raw.get(&id) {
-            Some(Tag::Compound(map)) => map.clone(),
-            _ => std::collections::BTreeMap::new(),
-        };
-        compound.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
-        self.persist.raw.insert(id, Tag::Compound(compound));
-        true
+        self.update_entity_base(target, |state| state.invulnerable = invulnerable)
     }
 
     /// `Entity.invulnerableTime` (arismoko/horizon#916): the entity-level invulnerability
     /// window, its own field on a mob and a player — never the living damage
-    /// cooldown — and the saved `invulnerable_time` tag for the other kinds.
-    /// Counted down by the base tick; `isTemporarilyInvulnerable` is it above
-    /// zero. None for a stale handle or a kind that keeps none.
+    /// cooldown — and the saved `invulnerable_time` tag for the other kinds on
+    /// a server. Counted down by the base tick; `isTemporarilyInvulnerable` is
+    /// it above zero. On a client, reads the local player or a tracked mob;
+    /// None for a stale, untracked, or unsupported handle.
     pub(super) fn entity_invulnerable_time(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_target(entity)? {
+        match self.native_entity_read_target(entity)? {
             Target::Mob(id) => Some(self.mobs.iter().find(|m| m.id == id)?.invulnerable_time),
             t @ (Target::Player | Target::Guest(_)) => {
                 Some(self.native_player_body(t)?.health.invulnerable_time)
             }
-            t => self.saved_invulnerable_time(t),
+            t if self.is_logical_server() => self.saved_invulnerable_time(t),
+            _ => None,
         }
     }
     /// `Entity.setInvulnerableTime` (arismoko/horizon#916): the write side of
@@ -169,7 +121,7 @@ impl Game<'_> {
     /// A non-mob kind's saved invulnerability (arismoko/horizon#916), the one parse of its
     /// entity data: the `Invulnerable` flag and the `invulnerable_time`
     /// window. `(false, 0)` where its data has neither.
-    fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
+    pub(in crate::game) fn saved_invulnerability(&self, id: u32) -> (bool, i32) {
         use horizon_core::nbt::{JavaString, Tag};
         use std::sync::LazyLock;
         // The two keys, built once: a `JavaString` is UTF-16 in a `Vec`, and building one per
@@ -318,7 +270,15 @@ impl Game<'_> {
             &self.health_resources.damage,
             damage_type,
         ));
-        let vanilla = mob.refuses_damage(&source);
+        // LivingEntity.isInvulnerableTo's EnchantmentHelper.isImmuneToDamage. A query only
+        // reads the level, so a requirement's draw comes from a copy of its random.
+        let vanilla = mob.refuses_damage(&source)
+            || mob.immune_by_enchantment(
+                world_items!(self),
+                &source,
+                &horizon_client::health::NO_ATTACK,
+                &mut self.world.random.clone(),
+            );
         horizon_client::health::query_invulnerability(
             &self.world,
             self.pack.assets.registry,
@@ -400,9 +360,10 @@ impl Game<'_> {
 
     /// `LivingEntity.damageCooldownTime`: 20 after a hit, counting down;
     /// while it is above 10 a hit does only what it deals beyond the last
-    /// one. Mobs and players.
+    /// one. Mobs and players; on a client, reads the local player or a tracked
+    /// mob.
     pub(super) fn entity_damage_cooldown_time(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_target(entity)? {
+        match self.native_entity_read_target(entity)? {
             Target::Mob(id) => Some(self.mobs.iter().find(|m| m.id == id)?.invulnerable),
             t => Some(self.native_player_body(t)?.health.hurt.cooldown),
         }
@@ -956,9 +917,23 @@ mod tests {
         use horizon_core::nbt::Tag;
         super::super::native_entity_refs::tests::with_game(|game| {
             let shapes: Vec<Option<Tag>> = {
-                let mut v = vec![None, Some(Tag::Int(3)), Some(Tag::Compound(Default::default()))];
-                for flag in [None, Some(Tag::Byte(1)), Some(Tag::Byte(0)), Some(Tag::Int(1))] {
-                    for window in [None, Some(Tag::Int(7)), Some(Tag::Int(-2)), Some(Tag::Byte(5))] {
+                let mut v = vec![
+                    None,
+                    Some(Tag::Int(3)),
+                    Some(Tag::Compound(Default::default())),
+                ];
+                for flag in [
+                    None,
+                    Some(Tag::Byte(1)),
+                    Some(Tag::Byte(0)),
+                    Some(Tag::Int(1)),
+                ] {
+                    for window in [
+                        None,
+                        Some(Tag::Int(7)),
+                        Some(Tag::Int(-2)),
+                        Some(Tag::Byte(5)),
+                    ] {
                         let mut map = std::collections::BTreeMap::new();
                         if let Some(f) = &flag {
                             map.insert("Invulnerable".into(), f.clone());
@@ -1036,6 +1011,7 @@ mod tests {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             game.update_chunk_tickets();
             let stack = || ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:stone".into(),
                 count: 1,
                 damage: 0,
@@ -1156,6 +1132,22 @@ mod tests {
         });
     }
 
+    /// `ArmorStand.hurtServer` refuses an invisible stand's hit outright: even
+    /// a creative player's punch, which would break a visible one, leaves it.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invisible_stand_refuses_even_a_creative_punch() {
+        use horizon_client::entities::ArmorStand;
+        with_game(|game| {
+            let mut stand = ArmorStand::new(15, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            stand.invisible = true;
+            game.armor_stands.push(stand);
+            game.creative = true;
+            assert!(!game.punch_armor_stand(0));
+            assert_eq!(game.armor_stands.len(), 1, "still standing");
+        });
+    }
+
     /// arismoko/horizon#916, review round 2: the player's flag and window ride the save —
     /// `sync_level` writes them, `load_saved_state_once` reads them back.
     #[test]
@@ -1249,6 +1241,71 @@ mod tests {
                 DamageKind::OutOfWorld,
                 source,
             ));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_reads_damage_timers_for_local_player_and_tracked_mobs() {
+        use super::super::execution_role::ExecutionRole;
+        use horizon_client::motion::PlayerMotion;
+        use horizon_protocol::connection::Pipe;
+
+        with_game(|game| {
+            game.options.execution_role = ExecutionRole::Client;
+            game.options.dedicated = None;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "DamageTimerClient").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+
+            let mut player_motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+            player_motion.health.invulnerable_time = 11;
+            player_motion.health.hurt.cooldown = 16;
+            game.player = Some(player_motion);
+
+            // Tracked mob on client.
+            game.spawn_entity(15, 15, "minecraft:pig", [2.0, 0.0, 0.0], [0.0; 3]);
+            let mob_entry = game.mobs.iter_mut().find(|m| m.id == 15).unwrap();
+            mob_entry.invulnerable_time = 9;
+            mob_entry.invulnerable = 18;
+
+            // Untracked mob in local list (not known to remote tracker).
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            let mut untracked_mob = Mob::new(16, pig, Vec3::ZERO, 0.0);
+            untracked_mob.invulnerable_time = 5;
+            untracked_mob.invulnerable = 12;
+            game.mobs.push(untracked_mob);
+
+            // Tracked unsupported entity (armor stand): client keeps no invulnerable_time for it.
+            game.spawn_entity(17, 17, "minecraft:armor_stand", [3.0, 0.0, 0.0], [0.0; 3]);
+
+            let player = game.entity(7).unwrap();
+            let mob = game.entity(15).unwrap();
+            let stand = game.entity(17).unwrap();
+            let untracked = EntityRef::new(player.epoch(), 16);
+            let stale = EntityRef::new(WorldEpoch::new(player.epoch().get() + 1), 7);
+
+            // Verify reads through the ClientHost trait (what client HUD mods receive).
+            let client_host: &dyn mod_api::ClientHost = &*game;
+            assert_eq!(player.invulnerable_time(client_host), Some(11));
+            assert_eq!(player.damage_cooldown_time(client_host), Some(16));
+            assert_eq!(mob.invulnerable_time(client_host), Some(9));
+            assert_eq!(mob.damage_cooldown_time(client_host), Some(18));
+            assert_eq!(stand.invulnerable_time(client_host), None);
+            assert_eq!(stand.damage_cooldown_time(client_host), None);
+            assert_eq!(untracked.invulnerable_time(client_host), None);
+            assert_eq!(untracked.damage_cooldown_time(client_host), None);
+            assert_eq!(stale.invulnerable_time(client_host), None);
+            assert_eq!(stale.damage_cooldown_time(client_host), None);
+
+            // Writes remain refused on a client.
+            assert!(!game.entity_set_invulnerable_time(player, 0));
+            assert!(!game.entity_set_damage_cooldown_time(player, 0));
+            assert!(!game.entity_set_invulnerable_time(mob, 0));
+            assert!(!game.entity_set_damage_cooldown_time(mob, 0));
         });
     }
 }

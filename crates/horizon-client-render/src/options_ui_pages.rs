@@ -5,7 +5,7 @@ use super::*;
 use horizon_hooks::pages as added;
 
 /// `selected_key` while a registered page's key waits (`selected_page_key`: page, row).
-pub(super) const PAGE_KEY: &str = "horizon.pageKey";
+pub(crate) const PAGE_KEY: &str = "horizon.pageKey";
 
 #[cfg(test)]
 thread_local! {
@@ -14,8 +14,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_pages(pages: Option<&'static [&'static dyn added::Page]>) {
+    TEST_PAGES.set(pages);
+}
+
 /// The pages crates registered.
-fn registered() -> &'static [&'static dyn added::Page] {
+pub(crate) fn registered() -> &'static [&'static dyn added::Page] {
     #[cfg(test)]
     if let Some(pages) = TEST_PAGES.get() {
         return pages;
@@ -108,6 +113,15 @@ impl OptionsUi {
         // registry's mod browser is Horizon's own and opens from here, not from the
         // two-button Mods footer.
         let open = |key: &str, page: Page| button(0.0, 0.0, 150.0, tr(key), Act::Push(page));
+        // No AI keeps AI Agent... in its place but greyed out, as vanilla's Options screen
+        // does with a Difficulty it can't change: a row that changed shape moved the switch
+        // away from the cursor that had just clicked it (#18635).
+        let agent = open("horizon.pages.open.agent", Page::Agent);
+        let agent = if s.extras.no_ai {
+            inactive(agent)
+        } else {
+            agent
+        };
         let mut rows: Vec<Row> = vec![
             Row::Buttons(
                 open("horizon.pages.open.extras", Page::Extras),
@@ -124,15 +138,7 @@ impl OptionsUi {
                 ),
                 Some(open("horizon.pages.open.studio", Page::Studio)),
             ),
-            // No AI hides the AI Agent page and everything AI.
-            if s.extras.no_ai {
-                Row::Buttons(self.extra_button(s, crate::extras::Item::NoAi), None)
-            } else {
-                Row::Buttons(
-                    open("horizon.pages.open.agent", Page::Agent),
-                    Some(self.extra_button(s, crate::extras::Item::NoAi)),
-                )
-            },
+            Row::Buttons(agent, Some(self.extra_button(s, crate::extras::Item::NoAi))),
             Row::Buttons(open("horizon.mods.browse", Page::ModBrowser), None),
         ];
         self.added_entries(&mut rows);
@@ -252,7 +258,9 @@ impl OptionsUi {
     }
 
     pub(super) fn bind_page_key(&mut self, value: String) -> Vec<Event> {
-        let (i, k) = self.selected_page_key.take().unwrap_or_default();
+        let Some((i, k)) = self.selected_page_key.take() else {
+            return Vec::new();
+        };
         if let Some(page) = registered().get(i) {
             page.act(k, added::Act::Bind(value));
         }

@@ -50,6 +50,19 @@ pub enum GuiDraw {
         tex: [i32; 2],
         color: u32,
     },
+    /// `blit(RenderPipelines.GUI_TEXTURED, id, x, y, uv[0], uv[1], w, h, src[0], src[1], tex[0], tex[1], color)`
+    /// for a standalone texture outside the GUI atlas (`assets/<namespace>/<path>`).
+    Texture {
+        id: mod_api::Identifier,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        uv: [f32; 2],
+        src: [i32; 2],
+        tex: [i32; 2],
+        color: u32,
+    },
     /// `fill(x0, y0, x1, y1, color)` with the corners sorted.
     Fill {
         x0: i32,
@@ -98,7 +111,7 @@ pub enum GuiDraw {
 pub type Pose = [f32; 6];
 pub const IDENTITY: Pose = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-/// Applies `op` like JOML's `translate` / `scale` (same float order).
+/// Applies `op` like JOML's `translate` / `scale` / `rotate` (same float order).
 pub fn pose_apply(m: &mut Pose, op: PoseOp) {
     match op {
         PoseOp::Translate(x, y) => {
@@ -110,6 +123,14 @@ pub fn pose_apply(m: &mut Pose, op: PoseOp) {
             m[1] *= x;
             m[2] *= y;
             m[3] *= y;
+        }
+        PoseOp::Rotate(angle) => {
+            let (sin, cos) = angle.sin_cos();
+            let (m00, m01, m10, m11) = (m[0], m[1], m[2], m[3]);
+            m[0] = m00 * cos + m10 * sin;
+            m[1] = m01 * cos + m11 * sin;
+            m[2] = m10 * cos - m00 * sin;
+            m[3] = m11 * cos - m01 * sin;
         }
     }
 }
@@ -125,6 +146,7 @@ pub fn draws_top(draws: &[GuiDraw]) -> Option<i32> {
             GuiDraw::Sprite { y, .. }
             | GuiDraw::AtlasSprite { y, .. }
             | GuiDraw::Blit { y, .. }
+            | GuiDraw::Texture { y, .. }
             | GuiDraw::Text { y, .. }
             | GuiDraw::Item { y, .. } => Some(y),
             GuiDraw::Fill { y0, .. } | GuiDraw::FillGradient { y0, .. } => Some(y0),
@@ -259,6 +281,11 @@ pub struct HotbarInputs {
     pub attack: Option<f32>,
 }
 
+/// The origin of the stock item hotbar panel in absolute GUI pixels.
+pub fn hotbar_origin(w: i32, h: i32) -> [i32; 2] {
+    [w / 2 - 91, h - 22]
+}
+
 /// `Hud.extractItemHotbar`.
 pub fn hotbar(w: i32, h: i32, i: &HotbarInputs) -> Vec<GuiDraw> {
     let mut out = Vec::new();
@@ -269,11 +296,12 @@ pub fn hotbar(w: i32, h: i32, i: &HotbarInputs) -> Vec<GuiDraw> {
 /// Appends [`hotbar`] draws to `out` without allocating a new buffer.
 pub fn hotbar_into(w: i32, h: i32, i: &HotbarInputs, out: &mut Vec<GuiDraw>) {
     let center = w / 2;
-    out.push(sprite("hud/hotbar", center - 91, h - 22, 182, 22));
+    let [x, y] = hotbar_origin(w, h);
+    out.push(sprite("hud/hotbar", x, y, 182, 22));
     out.push(sprite(
         "hud/hotbar_selection",
-        center - 91 - 1 + i.selected * 20,
-        h - 22 - 1,
+        x - 1 + i.selected * 20,
+        y - 1,
         24,
         23,
     ));
@@ -320,14 +348,7 @@ pub fn hotbar_into(w: i32, h: i32, i: &HotbarInputs, out: &mut Vec<GuiDraw>) {
     let mut seed = 1;
     for (n, pop) in i.slots.iter().enumerate() {
         if let Some(pop) = pop {
-            slot(
-                n as u32,
-                center - 90 + n as i32 * 20 + 2,
-                h - 16 - 3,
-                seed,
-                *pop,
-                out,
-            );
+            slot(n as u32, x + 3 + n as i32 * 20, y + 3, seed, *pop, out);
         }
         seed += 1;
     }
@@ -649,18 +670,46 @@ fn heart(
 }
 
 impl HealthHud {
+    /// The blink `Hud.extractPlayerHealth` computes before updating health history for this frame.
+    pub fn heart_blink(&self, tick: i32) -> bool {
+        let tick = i64::from(tick);
+        self.health_blink_time > tick && (self.health_blink_time - tick) / 3 % 2 == 1
+    }
+
     /// `Hud.extractPlayerHealth` for a screen of `w` x `h` GUI pixels.
     pub fn layout(&mut self, i: &HealthInputs, w: i32, h: i32) -> Vec<GuiDraw> {
+        self.layout_with_heart_blink(i, w, h, self.heart_blink(i.tick))
+    }
+
+    /// The vanilla layout with an explicit blink argument for `Hud.extractHearts`.
+    pub fn layout_with_heart_blink(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+    ) -> Vec<GuiDraw> {
         let mut out = Vec::new();
-        self.layout_into(i, w, h, &mut out);
+        self.layout_into_with_heart_blink(i, w, h, blink, &mut out);
         out
     }
 
     /// Appends [`HealthHud::layout`] draws to `out` without allocating a new buffer.
     pub fn layout_into(&mut self, i: &HealthInputs, w: i32, h: i32, out: &mut Vec<GuiDraw>) {
+        self.layout_into_with_heart_blink(i, w, h, self.heart_blink(i.tick), out);
+    }
+
+    /// [`HealthHud::layout_into`] with an explicit blink argument for `Hud.extractHearts`.
+    pub fn layout_into_with_heart_blink(
+        &mut self,
+        i: &HealthInputs,
+        w: i32,
+        h: i32,
+        blink: bool,
+        out: &mut Vec<GuiDraw>,
+    ) {
         let tick = i64::from(i.tick);
         let current = ceil(i.health);
-        let blink = self.health_blink_time > tick && (self.health_blink_time - tick) / 3 % 2 == 1;
         if current < self.last_health && i.damage_cooldown {
             self.last_health_time = i.millis;
             self.health_blink_time = tick + 20;
@@ -821,11 +870,7 @@ impl HealthHud {
 /// the caller (they need the item renderer) and so are the vignette and
 /// nausea blits (their blending needs the screen-effect pipeline).
 pub fn paint(batch: &mut crate::hud::HudBatch, atlas: &crate::hud::HudAtlas, draws: &[GuiDraw]) {
-    if draws.is_empty() {
-        return;
-    }
-    let mut scratch = crate::hud::HudGlyphScratch::new();
-    paint_with_scratch(batch, atlas, draws, &mut scratch);
+    paint_translated(batch, atlas, draws, [0.0; 2]);
 }
 
 /// [`paint`], reusing `scratch` for staged glyphs across any [`GuiDraw::Text`] calls.
@@ -835,11 +880,36 @@ pub fn paint_with_scratch(
     draws: &[GuiDraw],
     scratch: &mut crate::hud::HudGlyphScratch,
 ) {
+    paint_translated_with_scratch(batch, atlas, draws, [0.0; 2], scratch);
+}
+
+/// Paints the same calls starting at `translation` instead of the origin.
+pub fn paint_translated(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    draws: &[GuiDraw],
+    translation: [f32; 2],
+) {
+    if draws.is_empty() {
+        return;
+    }
+    let mut scratch = crate::hud::HudGlyphScratch::new();
+    paint_translated_with_scratch(batch, atlas, draws, translation, &mut scratch);
+}
+
+/// [`paint_translated`], reusing `scratch` for staged glyphs.
+fn paint_translated_with_scratch(
+    batch: &mut crate::hud::HudBatch,
+    atlas: &crate::hud::HudAtlas,
+    draws: &[GuiDraw],
+    [dx, dy]: [f32; 2],
+    scratch: &mut crate::hud::HudGlyphScratch,
+) {
     if draws.is_empty() {
         return;
     }
     const GUI_SPRITE_PREFIX: &str = "gui/sprites/";
-    let mut stack: SmallVec<[Pose; 4]> = smallvec![IDENTITY];
+    let mut stack: SmallVec<[Pose; 4]> = smallvec![[1.0, 0.0, 0.0, 1.0, dx, dy]];
     // Stack buffer for typical `gui/sprites/<name>` keys; spills only on >116-byte sprite names.
     let mut name_buf = [0u8; 128];
     name_buf[..GUI_SPRITE_PREFIX.len()].copy_from_slice(GUI_SPRITE_PREFIX.as_bytes());
@@ -868,15 +938,37 @@ pub fn paint_with_scratch(
                         .is_some_and(|(_, path)| path.starts_with("mob_effect/"));
                 let key: &str = if effect {
                     sprite
-                } else if GUI_SPRITE_PREFIX.len() + sprite.len() <= name_buf.len() {
-                    let end = GUI_SPRITE_PREFIX.len() + sprite.len();
-                    name_buf[GUI_SPRITE_PREFIX.len()..end].copy_from_slice(sprite.as_bytes());
-                    std::str::from_utf8(&name_buf[..end]).expect("valid utf-8 sprite key")
                 } else {
-                    name_overflow.clear();
-                    name_overflow.push_str(GUI_SPRITE_PREFIX);
-                    name_overflow.push_str(sprite);
-                    name_overflow.as_str()
+                    let (ns, path) = match sprite.split_once(':') {
+                        Some(("minecraft", path)) => ("", path),
+                        Some((ns, path)) => (ns, path),
+                        None => ("", sprite),
+                    };
+                    let ns_len = if ns.is_empty() { 0 } else { ns.len() + 1 };
+                    let end = ns_len + GUI_SPRITE_PREFIX.len() + path.len();
+                    if end <= name_buf.len() {
+                        let mut pos = 0;
+                        if !ns.is_empty() {
+                            name_buf[..ns.len()].copy_from_slice(ns.as_bytes());
+                            pos += ns.len();
+                            name_buf[pos] = b':';
+                            pos += 1;
+                        }
+                        name_buf[pos..pos + GUI_SPRITE_PREFIX.len()]
+                            .copy_from_slice(GUI_SPRITE_PREFIX.as_bytes());
+                        pos += GUI_SPRITE_PREFIX.len();
+                        name_buf[pos..pos + path.len()].copy_from_slice(path.as_bytes());
+                        std::str::from_utf8(&name_buf[..end]).expect("valid utf-8 sprite key")
+                    } else {
+                        name_overflow.clear();
+                        if !ns.is_empty() {
+                            name_overflow.push_str(ns);
+                            name_overflow.push(':');
+                        }
+                        name_overflow.push_str(GUI_SPRITE_PREFIX);
+                        name_overflow.push_str(path);
+                        name_overflow.as_str()
+                    }
                 };
                 let found = match effect {
                     true => atlas.sprite_or_missing(key),
@@ -916,15 +1008,12 @@ pub fn paint_with_scratch(
                 h,
                 color,
             } => {
-                batch.sprite_scaled(
-                    atlas,
-                    sprite,
-                    *x as f32,
-                    *y as f32,
-                    *w as f32,
-                    *h as f32,
-                    abgr(*color),
-                );
+                // A sprite the atlas lacks (a pack's portal particle
+                // texture that does not exist) draws as the missing
+                // sprite, as a stitched atlas answers, not nothing.
+                if let Some(r) = atlas.sprite_or_missing(sprite) {
+                    batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
+                }
             }
             GuiDraw::Blit {
                 texture,
@@ -951,6 +1040,27 @@ pub fn paint_with_scratch(
                 batch.rect_uv(*x as f32, *y as f32, *w as f32, *h as f32, r, abgr(*color));
             }
             GuiDraw::Blit { .. } | GuiDraw::Item { .. } => {}
+            GuiDraw::Texture {
+                id,
+                x,
+                y,
+                w,
+                h,
+                uv,
+                src,
+                tex,
+                color,
+            } => {
+                batch.standalone_texture(
+                    atlas,
+                    id,
+                    [*x as f32, *y as f32, *w as f32, *h as f32],
+                    *uv,
+                    [src[0] as f32, src[1] as f32],
+                    [tex[0] as f32, tex[1] as f32],
+                    abgr(*color),
+                );
+            }
             GuiDraw::Fill {
                 x0,
                 y0,
@@ -1046,6 +1156,103 @@ fn opaque(color: u32) -> u32 {
 #[cfg(test)]
 #[path = "hud_layout_gradient_tests.rs"]
 mod gradient_tests;
+
+#[cfg(test)]
+mod pose_tests {
+    use super::*;
+
+    /// A quarter turn about a pivot (`translate`, then `rotate`, as a mod's compass needle
+    /// would push it) lays a fill's corners clockwise round that pivot on the screen.
+    #[test]
+    fn a_rotated_fill_turns_about_the_pivot() {
+        let atlas =
+            crate::hud::HudAtlas::build(&crate::resource_source::ResourceSource::directory(
+                "/nonexistent/horizon-test-assets".into(),
+            ))
+            .unwrap();
+        let mut batch = crate::hud::HudBatch::scratch([854, 480]);
+        let draws = [
+            GuiDraw::Push(vec![
+                PoseOp::Translate(100.0, 50.0),
+                PoseOp::Rotate(std::f32::consts::FRAC_PI_2),
+            ]),
+            GuiDraw::Fill {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 4,
+                color: WHITE,
+            },
+            GuiDraw::Pop,
+        ];
+        paint(&mut batch, &atlas, &draws);
+        let mut corners: Vec<[i32; 2]> = batch
+            .vertices
+            .iter()
+            .map(|v| [v.pos[0].round() as i32, v.pos[1].round() as i32])
+            .collect();
+        corners.sort();
+        corners.dedup();
+        // (0,0) stays at the pivot, (10,0) goes 10 down, (0,4) 4 to the left.
+        assert_eq!(corners, [[96, 50], [96, 60], [100, 50], [100, 60]]);
+    }
+}
+
+#[cfg(test)]
+mod heart_blink_tests {
+    use super::*;
+
+    #[test]
+    fn overriding_blink_changes_only_heart_sprites_and_keeps_damage_history() {
+        let mut vanilla = HealthHud {
+            last_health: 20,
+            display_health: 20,
+            last_health_time: 1_950,
+            health_blink_time: 19,
+            ..HealthHud::default()
+        };
+        let mut suppressed = vanilla.clone();
+        let inputs = HealthInputs {
+            tick: 10,
+            millis: 2_000,
+            health: 15.0,
+            max_health: 20.0,
+            absorption: 0.0,
+            armor: 6,
+            food: 18,
+            saturation: 5.0,
+            kind: HeartKind::Normal,
+            regeneration: false,
+            hunger: false,
+            hardcore: false,
+            damage_cooldown: true,
+            air: 300,
+            max_air: 300,
+            under_water: false,
+            vehicle_hearts: 0,
+        };
+        // A new hit updates the timer, but the frame uses the blink from before the update.
+        assert!(vanilla.heart_blink(inputs.tick));
+        let expected = vanilla.layout(&inputs, 320, 240);
+        let actual = suppressed.layout_with_heart_blink(&inputs, 320, 240, false);
+
+        let is_heart = |draw: &&GuiDraw| matches!(draw, GuiDraw::Sprite { sprite, .. } if sprite.starts_with("hud/heart/"));
+        let is_blink = |draw: &GuiDraw| matches!(draw, GuiDraw::Sprite { sprite, .. } if sprite.starts_with("hud/heart/") && sprite.ends_with("_blinking"));
+        assert!(expected.iter().any(is_blink));
+        assert!(!actual.iter().any(is_blink));
+        assert!(
+            expected
+                .iter()
+                .filter(|draw| !is_heart(draw))
+                .eq(actual.iter().filter(|draw| !is_heart(draw)))
+        );
+        assert_eq!(suppressed.last_health, 15);
+        assert_eq!(suppressed.display_health, 20);
+        assert_eq!(suppressed.last_health_time, 2_000);
+        assert_eq!(suppressed.health_blink_time, 30);
+        assert!(suppressed.heart_blink(15));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1581,6 +1788,44 @@ mod tests {
     }
 
     #[test]
+    fn an_atlas_sprite_the_atlas_lacks_draws_as_missing() {
+        let mut atlas = test_atlas();
+        let rect = |u0: f32| crate::hud::Rect {
+            u0,
+            v0: 0.0,
+            u1: u0 + 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        atlas
+            .sprites
+            .insert("block/portal_known".into(), rect(0.25));
+        atlas
+            .sprites
+            .insert(crate::hud::MISSING_SPRITE.into(), rect(0.5));
+        let draw = |name: &str| GuiDraw::AtlasSprite {
+            sprite: Cow::Owned(name.to_owned()),
+            x: 0,
+            y: 0,
+            w: 8,
+            h: 8,
+            color: 0xFFFF_FFFF,
+        };
+        // A sprite the atlas has draws unchanged.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/portal_known")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.25, 0.0]);
+        // One it lacks (a pack's portal particle texture that does not
+        // exist) draws as the missing sprite, not nothing.
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &[draw("block/does_not_exist")]);
+        assert_eq!(batch.vertices.len(), 6);
+        assert_eq!(batch.vertices[0].uv, [0.5, 0.0]);
+    }
+
+    #[test]
     fn paint_with_scratch_matches_paint_and_reuses_glyph_scratch() {
         let atlas = test_atlas();
         let width = |s: &str| HudBatch::text_width(&atlas, s) as i32;
@@ -1620,5 +1865,43 @@ mod tests {
             bytemuck::cast_slice::<HudVertex, u8>(&with_scratch.vertices),
             bytemuck::cast_slice::<HudVertex, u8>(&plain_short.vertices),
         );
+    }
+
+    #[test]
+    fn custom_namespace_sprite_paints_from_gui_sprites_key() {
+        let mut atlas = test_atlas();
+        let rect = atlas.white;
+        atlas
+            .sprites
+            .insert("rina:gui/sprites/hud/locator_bar_dot/wild".to_owned(), rect);
+        atlas
+            .sprites
+            .insert("gui/sprites/hud/locator_bar_dot/default".to_owned(), rect);
+
+        let draws = [
+            GuiDraw::Sprite {
+                sprite: Cow::Borrowed("rina:hud/locator_bar_dot/wild"),
+                x: 10,
+                y: 20,
+                w: 9,
+                h: 9,
+                region: None,
+                color: 0xFFFF_FFFF,
+                blend: Blend::Textured,
+            },
+            GuiDraw::Sprite {
+                sprite: Cow::Borrowed("minecraft:hud/locator_bar_dot/default"),
+                x: 20,
+                y: 20,
+                w: 9,
+                h: 9,
+                region: None,
+                color: 0xFFFF_FFFF,
+                blend: Blend::Textured,
+            },
+        ];
+        let mut batch = HudBatch::scratch([854, 480]);
+        paint(&mut batch, &atlas, &draws);
+        assert_eq!(batch.vertices.len(), 12);
     }
 }

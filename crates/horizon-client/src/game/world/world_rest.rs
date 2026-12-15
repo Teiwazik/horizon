@@ -17,8 +17,7 @@ pub(super) fn load_world_rest(
     resource_root: &horizon_assets::resource_source::ResourceRoot,
     resources: &Resources,
     assets: &Assets,
-    behaviour_json: &serde_json::Value,
-    gameplay_projection: &[horizon_client::blocks::GameplayProjection],
+    behaviour_sources: Option<&resource_load::BehaviourSources>,
     entity_models: Option<&horizon_client::mobs::EntityModelDocument>,
     item_defaults: &horizon_world::item_defaults::ItemDefaults,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -41,6 +40,7 @@ pub(super) fn load_world_rest(
     let overlay = &horizon_world::loot::PackOverlay {
         conditions: &conditions,
         files: &files,
+        hidden: &[],
     };
     progress.set(6);
     // Independent tables load together, within the worker budget the settings
@@ -62,7 +62,7 @@ pub(super) fn load_world_rest(
         let recipes = startup::time("rest.recipes", || {
             Recipes::from_resolved(root, &items, overlay, &sources)
         })?;
-        let stations = startup::time("rest.stations", || {
+        let mut stations = startup::time("rest.stations", || {
             horizon_client::stations::StationData::from_sources(
                 root,
                 &items,
@@ -71,11 +71,27 @@ pub(super) fn load_world_rest(
                 (&sources, &recipes),
             )
         });
-        Ok((items, recipes, stations))
+        stations.trades.professions = stations.professions.clone();
+        Ok((
+            items,
+            recipes,
+            stations,
+            class_tags::used_by_recipes(&sources),
+        ))
     };
     let load_behaviours = || {
         startup::time("rest.behaviours", || {
-            Behaviours::load_with_gameplay(registry, root, behaviour_json, gameplay_projection)
+            match behaviour_sources {
+                Some((behaviour_json, gameplay_projection)) => Behaviours::load_with_gameplay(
+                    registry,
+                    root,
+                    behaviour_json,
+                    gameplay_projection,
+                ),
+                // The block facts came from their snapshot: the behaviours
+                // take theirs, or read the sources themselves.
+                None => Behaviours::load(registry, root),
+            }
         })
     };
     let load_block_entity_render = || -> Result<_> {
@@ -167,6 +183,17 @@ pub(super) fn load_world_rest(
     let load_transformers = || -> Result<_> {
         let _step = startup::step("rest.transformers_models");
         let transformers = horizon_client::block_transform::Transformers::load(root, registry)?;
+        // A dedicated server draws no player, arm or riptide model: without the
+        // client's parsed document each of them read `entity-models.json` anew.
+        if !draws {
+            let models = (
+                Some(perspective::server_player_type()),
+                [None, None],
+                [None, None],
+                None,
+            );
+            return Ok((transformers, models));
+        }
         let player_type = match entity_models {
             Some(document) => perspective::player_type_with_document(root, document),
             None => perspective::player_type(root),
@@ -286,7 +313,7 @@ pub(super) fn load_world_rest(
             }),
         )
     };
-    let (items, recipes, stations) = items?;
+    let (items, recipes, stations, recipes_use_class_tags) = items?;
     let (animate, fog) = animate?;
     let (mob_types, mob_data) = mobs?;
     let (transformers, (player_type, player_arm, player_arm_slim, spin_attack)) = transformers?;
@@ -302,9 +329,16 @@ pub(super) fn load_world_rest(
     );
     progress.set(8);
     Ok(WorldRest {
-        stations,
-        items,
-        recipes,
+        table_inputs: WorldTableInputs {
+            root: root.to_owned(),
+            content: resource_root.data_changes().clone(),
+            conditions,
+            registry,
+            recipes_use_class_tags,
+        },
+        stations: Arc::new(stations),
+        items: Arc::new(items),
+        recipes: Arc::new(recipes),
         transformers,
         providers,
         block_entity_render: block_entity_render?,

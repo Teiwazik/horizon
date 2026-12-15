@@ -25,10 +25,13 @@ pub(super) fn take_passengers(tag: &mut Tag) -> Option<Tag> {
 impl Game<'_> {
     pub(in crate::game) fn passenger_present(&self, id: u32) -> bool {
         self.level_entity(id as i32).is_some_and(|t| match t {
-            Target::Mob(id) => self
-                .mobs
-                .iter()
-                .any(|m| m.id == id && m.alive() && !m.removed),
+            Target::Mob(id) => match self.save_index() {
+                Some(index) => index.has_live_mob(id),
+                None => self
+                    .mobs
+                    .iter()
+                    .any(|m| m.id == id && m.alive() && !m.removed),
+            },
             _ => true,
         })
     }
@@ -40,7 +43,7 @@ impl Game<'_> {
             || self.passenger_present(id)
     }
 
-    pub(super) fn passenger_object_vehicle(&self, id: u32) -> Option<u32> {
+    pub(in crate::game) fn passenger_object_vehicle(&self, id: u32) -> Option<u32> {
         if let Some(mob) = self.mob_object(id) {
             return (!mob.removed)
                 .then_some(mob.extra.mount)
@@ -49,6 +52,13 @@ impl Game<'_> {
         }
         if !self.passenger_object_present(id) {
             return None;
+        }
+        if let Some(index) = self.save_index() {
+            return index
+                .slot_vehicles(id)
+                .iter()
+                .copied()
+                .find(|&vehicle| self.passenger_object_present(vehicle));
         }
         // The slot test first: presence walks the level's mobs, boats and carts, so asking it of
         // every vehicle with riders made each lookup cost all vehicles times all entities.
@@ -129,14 +139,14 @@ impl Game<'_> {
 
     /// Pinned EntityType: player has a null factory; FishingHook has a real
     /// factory, but its type cannot serialize. Registry authority stays shared.
-    pub(super) fn passenger_creatable(&self, tag: &Tag) -> bool {
+    pub(in crate::game) fn passenger_creatable(&self, tag: &Tag) -> bool {
         entity_nbt::kind(tag).is_some_and(|kind| {
             kind != "minecraft:player"
                 && (self.entity_type_exists(&kind) || self.res.mob_types().contains_key(&kind))
         })
     }
 
-    pub(super) fn saved_vehicle_accepts(&self, tag: &Tag) -> bool {
+    pub(in crate::game) fn saved_vehicle_accepts(&self, tag: &Tag) -> bool {
         entity_nbt::kind(tag).is_some_and(|kind| {
             kind != "minecraft:marker" && crate::game::spawner::entity_type_saves(&kind)
         })
@@ -165,13 +175,15 @@ impl Game<'_> {
             if !self.passenger_creatable(&tag) {
                 continue;
             }
-            let is_mob = entity_nbt::kind(&tag)
-                .is_some_and(|kind| self.res.mob_types().contains_key(&kind));
-            if !is_mob
-                && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
+            let is_mob =
+                entity_nbt::kind(&tag).is_some_and(|kind| self.res.mob_types().contains_key(&kind));
+            if !is_mob && entity_nbt::uuid(&tag).is_some_and(|u| self.target_with_uuid(u).is_some())
             {
                 // Non-mob disk duplicates retain their saved slot, not a new resident.
-                self.persist.passenger_slots.entry(vehicle).or_default()
+                self.persist
+                    .passenger_slots
+                    .entry(vehicle)
+                    .or_default()
                     .push(PassengerSlot::Saved(tag));
                 continue;
             }
@@ -200,8 +212,8 @@ impl Game<'_> {
             {
                 self.load_other(tag, &kind);
             }
-            let Some(id) = ((before + 1)..=self.next_entity)
-                .find(|id| self.passenger_object_present(*id))
+            let Some(id) =
+                ((before + 1)..=self.next_entity).find(|id| self.passenger_object_present(*id))
             else {
                 if let Some(unknown) = self.persist.unknown.get_mut(&key) {
                     unknown.truncate(unknown_before);
@@ -251,8 +263,15 @@ impl Game<'_> {
             .collect();
         riders.sort_unstable();
         riders.dedup();
+        // The same freeze as `position_riders`, for the saved tree: a mob
+        // passenger of a lazy vehicle (or below one) keeps its place until
+        // the vehicle ticks again.
+        let lazy = self.lazy_vehicle_passengers(&self.creatures.ticked);
         let mut depths = std::collections::HashMap::new();
         riders.retain(|id| {
+            if lazy.contains(id) {
+                return false;
+            }
             let mut path = vec![*id];
             let mut next = self.passenger_vehicle(*id);
             while let Some(parent) = next {
@@ -262,7 +281,7 @@ impl Game<'_> {
                 // ServerLevel.tickPassenger: only a ticked vehicle's riders
                 // ride-tick, and a retained off-level root never ticks, so
                 // nothing below it is seated again.
-                if self.persist.off_level.contains_key(&parent) {
+                if self.persist.off_level.contains_key(&parent) || lazy.contains(&parent) {
                     return false;
                 }
                 path.push(parent);

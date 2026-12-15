@@ -577,6 +577,8 @@ fn tab_after(packet: &RecipeBookAdd, category: Category) -> Vec<String> {
             item: &item_name,
             category: &category_name,
             tag: &tags,
+            dye: None,
+            stack: None,
         },
     );
     let mut client = ClientBook::default();
@@ -622,6 +624,8 @@ fn names<'a>(tags: &'a dyn Fn(&str) -> Vec<String>) -> PacketNames<'a> {
         item: &item_name,
         category: &category_name,
         tag: tags,
+        dye: None,
+        stack: None,
     }
 }
 #[test]
@@ -864,6 +868,8 @@ fn an_entry_of_a_category_this_client_lacks_changes_nothing() {
             item: &item_name,
             category: &no_category,
             tag: &tags,
+            dye: None,
+            stack: None,
         },
     );
     assert_eq!(book.entries.len(), 3);
@@ -1060,4 +1066,261 @@ fn custom_server_crafting_recipe_is_shown_and_searchable() {
     assert!(!book.collection_matches(&[custom_index], "rod", &lines));
     assert!(book.collection_matches(&[custom_index], "minecraft:blaze", &lines));
     assert!(!book.collection_matches(&[custom_index], "iron", &lines));
+}
+
+/// A server's stonecutter choices (#21322): every choice stays, in the
+/// server's order, with its input named and its result resolved; one whose
+/// result this client has no name for keeps its place as air.
+#[test]
+fn a_servers_stonecutter_choices_keep_their_order_and_results() {
+    use horizon_protocol::item::Stack;
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [
+        (
+            HolderSet::Items(vec![3]),
+            SlotDisplay::ItemStack(Stack::new(2, 4)),
+        ),
+        (HolderSet::Items(vec![0]), SlotDisplay::Item(99)),
+        (
+            HolderSet::Tag("minecraft:explosives".into()),
+            SlotDisplay::Item(1),
+        ),
+    ];
+    let stack = |sent: &horizon_protocol::item::Stack| {
+        item_name(sent.item).map(|n| ItemStack::new(&n, sent.count as u32))
+    };
+    let table = names(&tags).stonecutting(&choices, true, &stack);
+    let shown: Vec<_> = table
+        .iter()
+        .map(|r| {
+            (
+                r.input.order.clone(),
+                r.result.item.to_string(),
+                r.result.count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                vec!["minecraft:diamond".to_owned()],
+                "minecraft:stick".into(),
+                4
+            ),
+            (vec!["minecraft:tnt".to_owned()], "minecraft:air".into(), 0),
+            (
+                vec!["minecraft:tnt".to_owned()],
+                "minecraft:piston".into(),
+                1
+            ),
+        ]
+    );
+}
+
+/// An older Horizon server names a data pack's `#explosives` by its bare
+/// path: the client reads it as `minecraft:explosives`, as an id (#21322).
+#[test]
+fn a_bare_stonecutter_tag_name_is_minecrafts() {
+    let tags = |tag: &str| match tag {
+        "minecraft:explosives" => vec!["minecraft:tnt".to_owned()],
+        _ => Vec::new(),
+    };
+    let choices = [(HolderSet::Tag("explosives".into()), SlotDisplay::Item(1))];
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
+    assert_eq!(table[0].input.order, ["minecraft:tnt"]);
+}
+
+/// A result sent as a whole stack keeps its components for the grid's icon
+/// (#21322): the connection decodes it, not just its item and count.
+#[test]
+fn a_stonecutter_result_stack_keeps_what_the_connection_decodes() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 1)),
+    )];
+    let decoded = |sent: &Stack| {
+        let mut stack = ItemStack::new(&item_name(sent.item)?, sent.count as u32);
+        stack.damage = 5;
+        Some(stack)
+    };
+    let table = names(&tags).stonecutting(&choices, true, &decoded);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.damage),
+        ("minecraft:stick", 5)
+    );
+}
+
+/// A result stack the connection cannot decode still shows its item and
+/// count, not air (#21322).
+#[test]
+fn an_undecodable_stonecutter_result_shows_its_item() {
+    use horizon_protocol::item::Stack;
+    let tags = |_: &str| Vec::new();
+    let choices = [(
+        HolderSet::Items(vec![3]),
+        SlotDisplay::ItemStack(Stack::new(2, 3)),
+    )];
+    let table = names(&tags).stonecutting(&choices, true, &|_| None);
+    assert_eq!(
+        (&*table[0].result.item, table[0].result.count),
+        ("minecraft:stick", 3)
+    );
+}
+
+#[test]
+fn dyed_slot_display_colours_preview_from_effective_dye_component() {
+    use horizon_protocol::item::Stack;
+    let item = |id: i32| match id {
+        0 => Some("minecraft:leather_helmet".to_owned()),
+        1 => Some("test:crimson_pigment".to_owned()),
+        2 => Some("minecraft:stick".to_owned()),
+        3 => Some("minecraft:red_dye".to_owned()),
+        _ => None,
+    };
+    let dye = |id: &str| match id {
+        "test:crimson_pigment" | "minecraft:red_dye" => Some("red"),
+        _ => None,
+    };
+    // Stack 10: stick patched with minecraft:dye = "blue";
+    // Stack 11: red_dye with !minecraft:dye removal patch.
+    let stack = |sent: &Stack| match sent.item {
+        10 => {
+            let mut s = ItemStack::new("minecraft:stick", 1);
+            s.data_mut()
+                .set_other("minecraft:dye", Some(Tag::String("blue".into())));
+            Some(s)
+        }
+        11 => {
+            let mut s = ItemStack::new("minecraft:red_dye", 1);
+            s.data_mut()
+                .set_other("!minecraft:dye", Some(Tag::Compound(Default::default())));
+            Some(s)
+        }
+        _ => None,
+    };
+    let tags = |_: &str| Vec::new();
+    let packet_names = PacketNames {
+        item: &item,
+        category: &category_name,
+        tag: &tags,
+        dye: Some(&dye),
+        stack: Some(&stack),
+    };
+    let dye_display = SlotDisplay::Composite(vec![
+        SlotDisplay::Item(1),                      // unusually named dye -> red
+        SlotDisplay::ItemStack(Stack::new(10, 1)), // patched dye -> blue
+        SlotDisplay::ItemStack(Stack::new(11, 1)), // removed dye -> white
+        SlotDisplay::Item(2),                      // no dye component -> white
+    ]);
+    let entry = RecipeBookEntry {
+        id: 42,
+        display: RecipeDisplay::Shapeless {
+            ingredients: vec![SlotDisplay::Item(0), dye_display.clone()],
+            result: SlotDisplay::Dyed {
+                dye: Box::new(dye_display),
+                target: Box::new(SlotDisplay::Item(0)),
+            },
+            station: SlotDisplay::Item(0),
+        },
+        group: 0,
+        category: 1,
+        requirements: None,
+        flags: 0,
+    };
+    let FromPacket::Shown(shown, _) = entry_from_packet(&entry, &packet_names) else {
+        panic!("expected dyed entry to be shown");
+    };
+    let colors: Vec<Option<i32>> = shown
+        .results()
+        .iter()
+        .map(|s| s.data().and_then(|d| d.dyed_color))
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            Some(0xB02E26), // red (from default component on unusually named item)
+            Some(0x3C44AA), // blue (from minecraft:dye patch)
+            Some(0xF9FFFE), // white (!minecraft:dye removal patch)
+            Some(0xF9FFFE), // white (absent minecraft:dye component)
+        ]
+    );
+}
+
+#[test]
+fn special_dye_book_display_reads_effective_dye_component() {
+    use crate::crafting::{Special, Template};
+    use crate::items::ItemInfo;
+
+    let mut items = Items::empty();
+    let infos = std::sync::Arc::make_mut(&mut items.items);
+    infos.insert(
+        "test:crimson_pigment".into(),
+        ItemInfo {
+            dye: Some("red".into()),
+            ..ItemInfo::default()
+        },
+    );
+    infos.insert(
+        "minecraft:red_dye".into(),
+        ItemInfo {
+            dye: Some("red".into()),
+            ..ItemInfo::default()
+        },
+    );
+
+    let mut patched_blue = ItemStack::new("minecraft:stick", 1);
+    patched_blue
+        .data_mut()
+        .set_other("minecraft:dye", Some(Tag::String("blue".into())));
+    let mut removed_dye = ItemStack::new("minecraft:red_dye", 1);
+    removed_dye
+        .data_mut()
+        .set_other("!minecraft:dye", Some(Tag::Compound(Default::default())));
+
+    let mut dye_ingredient = Ingredient::of(vec![
+        "test:crimson_pigment".into(),
+        "minecraft:stick".into(),
+        "minecraft:red_dye".into(),
+        "minecraft:feather".into(),
+    ]);
+    dye_ingredient.shown = Some(vec![
+        ItemStack::new("test:crimson_pigment", 1),
+        patched_blue,
+        removed_dye,
+        ItemStack::new("minecraft:feather", 1),
+    ]);
+
+    let special = Special::Dye {
+        target: Ingredient::of(vec!["minecraft:leather_helmet".into()]),
+        dye: dye_ingredient,
+        result: Template {
+            item: Some("minecraft:leather_helmet".into()),
+            count: 1,
+            damage: 0,
+            extra: None,
+            components: None,
+        },
+    };
+    let displays = special.book_displays(&items);
+    assert_eq!(displays.len(), 1);
+    let colors: Vec<Option<i32>> = displays[0]
+        .variants
+        .iter()
+        .map(|s| s.data().and_then(|d| d.dyed_color))
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            Some(0xB02E26), // red (unusually named dye item)
+            Some(0x3C44AA), // blue (minecraft:dye patch)
+            Some(0xF9FFFE), // white (!minecraft:dye removal patch)
+            Some(0xF9FFFE), // white (no minecraft:dye component)
+        ]
+    );
 }

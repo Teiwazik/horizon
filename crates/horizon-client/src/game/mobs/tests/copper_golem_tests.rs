@@ -20,7 +20,8 @@ fn block_name(game: &Game<'_>, p: [i32; 3]) -> String {
 #[test]
 #[ignore = "daily"]
 fn copper_above_below_or_beside_the_pumpkin_builds_the_golem() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     let air = game.world.air;
     let head = [8, 64, 8];
     let (carved, copper) = {
@@ -79,7 +80,8 @@ fn copper_above_below_or_beside_the_pumpkin_builds_the_golem() {
 #[test]
 #[ignore = "daily"]
 fn carving_with_off_hand_shears_breaks_the_off_hand() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.options.dedicated = None;
     game.set_mode_id(0);
     game.player = Some(PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 8.5)).unwrap());
@@ -104,10 +106,7 @@ fn carving_with_off_hand_shears_breaks_the_off_hand() {
     assert!(game.use_pumpkin(pos, [0, 1, 0], Some(&shears)).unwrap());
     // Entity event 48 is OFFHAND's break (47 is the main hand's): the shears
     // that carved wear out, and the main hand keeps its stack.
-    assert_eq!(
-        game.guest_equipment_breaks.last().copied(),
-        Some(48)
-    );
+    assert_eq!(game.guest_equipment_breaks.last().copied(), Some(48));
     assert!(game.offhand.is_none(), "the shears broke");
     assert_eq!(game.inventory[game.selected], Some(stick));
 }

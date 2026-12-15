@@ -536,7 +536,7 @@ impl Game<'_> {
                 // DedicatedServer.setDifficulty stores the property and then forces the world
                 // difficulty, including hardcore's always-hard rule and the player broadcast.
                 self.store_property("difficulty", value.to_owned());
-                self.set_difficulty_forced(if self.level.hardcore { 3 } else { index as u8 });
+                self.set_difficulty_forced(index as u8);
                 return json!({ "value": DIFFICULTIES[self.level.difficulty_id() as usize] });
             }
             "allowlist/add" => {
@@ -772,6 +772,8 @@ impl Game<'_> {
         rpc(format!("Add ip '{}' to ban list", ban.user));
         let ip = ban.user.clone();
         state.lists.lock().unwrap().ip_bans.add(ban);
+        // The players from that address in other regions are sent away by their regions.
+        self.server_lists_changed();
         let banned = self.ip_ban_players(&ip);
         for uuid in banned {
             self.kick_uuid(uuid, translatable("multiplayer.disconnect.ip_banned", &[]));
@@ -889,7 +891,8 @@ mod tests {
     fn a_management_distance_change_moves_the_servers_tickets_too() {
         use crate::game::lan::LanSettings;
         use horizon_client::lan::{NetConfig, hub::HubConfig};
-        let mut game = crate::game::native_machines::tests::server_game();
+        let mut resources = None;
+        let mut game = crate::game::native_machines::tests::server_game(&mut resources);
         game.build_registries();
         game.lan_host(
             LanSettings {
@@ -935,6 +938,25 @@ mod tests {
             (6, 4),
             "the server's tickets follow"
         );
+        // DistanceManager.getPlayerTicketLevel: 31 - 1 at the player, with no floor of 2 on the
+        // distance. Entities tick 1 chunk out, block ticks 2 (#20706).
+        game.management_simulation_distance(1);
+        game.player = Some(
+            horizon_client::motion::PlayerMotion::new(
+                game.motion,
+                horizon_core::geometry::Vec3::new(8.5, 70.0, 8.5),
+            )
+            .unwrap(),
+        );
+        game.update_chunk_tickets();
+        let tickets = game.tickets.levels();
+        assert!(tickets.in_entity_ticking_range(1, 0));
+        assert!(
+            !tickets.in_entity_ticking_range(2, 0),
+            "a pig 2 chunks out stays still"
+        );
+        assert!(tickets.block_ticking(2, 0));
+        assert!(!tickets.block_ticking(3, 0));
     }
 
     #[test]

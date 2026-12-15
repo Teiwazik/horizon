@@ -75,6 +75,41 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         )))
     }
+    /// Run the window's direct player-state tools on the integrated server's saved owner.
+    /// `selected` is the window's hotbar slot: a `hotbar` in the same control poll has not
+    /// reached the server yet.
+    pub(in crate::game) fn owner_station_command(
+        &mut self,
+        words: &[&str],
+        selected: usize,
+    ) -> Result<Option<Value>> {
+        let owner = self.serving.as_ref().ok_or("no integrated server")?.owner;
+        let guest = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == owner && g.placed))
+            .ok_or("the world's owner is not in the world yet")?;
+        let conn = guest.conn;
+        let dimension = super::Dim::from_name(guest.dimension);
+        let result = self.in_owner_level(|game| {
+            if game.dim != dimension {
+                return Err("could not enter the owner's level".into());
+            }
+            game.as_guest(conn, |game| {
+                game.selected = selected;
+                game.station_command(words)
+            })
+            .ok_or("could not enter the owner's player state")?
+        });
+        if result.is_ok()
+            && words[0] == "effect"
+            && let Some(host) = self.lan.as_mut()
+        {
+            host.hub.sync_all_effects();
+        }
+        result
+    }
+
     /// Commands not known to control.rs; None when unknown here too.
     pub(in crate::game) fn station_command(&mut self, words: &[&str]) -> Result<Option<Value>> {
         let arg = |i: usize| {
@@ -102,7 +137,7 @@ impl Game<'_> {
                         .block_entities
                         .insert((pos[0], pos[1], pos[2]), entity);
                 }
-                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
                 ok()
             }
             "use" => {
@@ -235,6 +270,10 @@ impl Game<'_> {
                 ok()
             }
             "close" => {
+                // `DeathScreen.shouldCloseOnEsc` is false: only Respawn (or Title screen) leaves it.
+                if self.screen == Screen::Dead {
+                    return Err("the death screen can't be closed; use: respawn".into());
+                }
                 // The sign editor is an overlay, not a container: its own close sends the text.
                 if self.sign_edit.is_some() {
                     self.close_sign_editor();
@@ -247,5 +286,27 @@ impl Game<'_> {
             }
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::Screen;
+
+    /// The control tool's `close` leaves the death screen open, as vanilla's
+    /// `DeathScreen.shouldCloseOnEsc` (false) does, and says how to leave it, rather than
+    /// showing a dead player the playing screen.
+    #[test]
+    #[ignore = "daily"]
+    fn the_control_close_keeps_the_death_screen() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.set_screen(Screen::Dead);
+            let refused = game.station_command(&["close"]);
+            assert!(
+                refused.is_err_and(|e| e.to_string().contains("respawn")),
+                "close on the death screen must refuse and point at respawn"
+            );
+            assert_eq!(game.screen, Screen::Dead);
+        });
     }
 }

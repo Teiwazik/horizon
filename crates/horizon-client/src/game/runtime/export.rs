@@ -180,7 +180,9 @@ fn allowed_while_running(words: &[&str]) -> bool {
                 | "record-status"
                 | "record-list",
             ..
-        ] | ["container", _, _, _]
+        ] | ["audio", "status"]
+            | ["audio", "record", "status"]
+            | ["container", _, _, _]
             | ["studio", "replay" | "record", "status"]
             | ["profile", "status"]
             | ["profile", "client" | "server", "status"]
@@ -192,6 +194,17 @@ fn allowed_while_running(words: &[&str]) -> bool {
             | ["stats"]
             | ["stats", "raw"]
     )
+}
+
+#[cfg(test)]
+#[test]
+fn running_export_allows_audio_queries_but_not_writes() {
+    assert!(allowed_while_running(&["audio", "status"]));
+    assert!(allowed_while_running(&["audio", "record", "status"]));
+    assert!(!allowed_while_running(&["audio", "record", "stop"]));
+    assert!(!allowed_while_running(&[
+        "audio", "record", "start", "take.wav"
+    ]));
 }
 
 pub(super) struct Session {
@@ -1357,12 +1370,16 @@ fn check_export_server_command(blocked: bool, words: &[&str]) -> Result<()> {
     let local_query = allowed_while_running(words)
         && !matches!(
             words,
-            ["simulation" | "mobs" | "memory" | "getblock" | "container", ..] | ["lan", "status"]
+            [
+                "simulation" | "mobs" | "memory" | "getblock" | "container",
+                ..
+            ] | ["lan", "status"]
         );
     if local_query
         || matches!(
             words,
-            ["look" | "turn" | "tp" | "fly" | "disconnect", ..] | ["server-hold", "on" | "off"]
+            ["look" | "turn" | "tp" | "fly" | "camera" | "disconnect", ..]
+                | ["server-hold", "on" | "off"]
         )
     {
         Ok(())
@@ -1464,7 +1481,7 @@ mod tests {
     use horizon_protocol::{buf::Reader, packets::play};
 
     #[test]
-    fn outstanding_export_turn_rejects_server_queries_but_accepts_stop_and_status() {
+    fn outstanding_export_turn_rejects_server_queries_but_accepts_camera_stop_and_status() {
         for query in [
             &["getblock", "0", "64", "0"][..],
             &["container", "0", "64", "0"],
@@ -1478,11 +1495,12 @@ mod tests {
             assert!(check_export_server_command(false, query).is_ok());
         }
         for command in [
-            ["export", "stop"],
-            ["export", "status"],
-            ["server-hold", "off"],
+            &["export", "stop"][..],
+            &["export", "status"],
+            &["server-hold", "off"],
+            &["camera", "pose", "0", "64", "0", "0", "0"],
         ] {
-            assert!(check_export_server_command(true, &command).is_ok());
+            assert!(check_export_server_command(true, command).is_ok());
         }
     }
 

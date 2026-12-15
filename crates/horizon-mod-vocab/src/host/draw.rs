@@ -21,6 +21,17 @@ pub trait DrawClientHost {
     /// @API:model_layers@.
     #[access(ClientSetup)]
     fn bake_layer(&self, layer: &str) -> Option<ModelPart>;
+    /// Side: client.
+    /// The local player's first-person arm appearance: `(sprite, slim)`.
+    /// Pass `sprite` directly to [`BlockEntityDrawContext::model_part`]; use
+    /// `minecraft:player_slim#main` when `slim` is true, `minecraft:player#main`
+    /// otherwise. Both hands use the same appearance.
+    /// The sprite falls back to Steve when the player's skin is not in the atlas;
+    /// that fallback does not change the arm width. `None` with no local player
+    /// or if neither sprite is available. Read it when drawing, since a skin
+    /// download or resource reload can change the answer.
+    #[access(ClientSetup)]
+    fn local_player_arm_skin(&self) -> Option<(&str, bool)>;
 }
 /// What the HUD, screen and tooltip hooks draw with, in GUI pixels: one per hook call.
 pub trait DrawContext {
@@ -70,6 +81,15 @@ pub trait DrawContext {
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
         unimplemented!("DrawContext::text")
     }
+    /// [`text`](Self::text) scaled by `scale` about `at`, so a text-size setting
+    /// scales the glyphs (and the shadow) as vanilla's pose scale does: `scale`
+    /// 2.0 draws them twice as wide and tall, with `at` still the line's top
+    /// left. A scale of 1.0 draws exactly as `text` does. A scale that is not
+    /// finite, zero or negative draws nothing. The drawn width is
+    /// `text_width(text) * scale`.
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        unimplemented!("DrawContext::text_scaled")
+    }
     /// Stack drawing does not enforce resident count or damage maxima. Unknown
     /// item identities or unrepresentable component payloads still refuse drawing.
     /// Draw a stack and its slot decorations, except the count, at `at`,
@@ -82,6 +102,14 @@ pub trait DrawContext {
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn gui_paint(&mut self, draws: &[GuiDraw]) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::gui_paint")
+    }
+    /// [`gui_paint`](Self::gui_paint) with the refusal spelled out: a texture draw with zero
+    /// texture size or a non-finite UV refuses the whole buffer
+    /// ([`GuiPaintError::TextureSize`](crate::GuiPaintError::TextureSize)) before applying any
+    /// changes, instead of folding into a [`TextFormError`]. The default keeps
+    /// [`gui_paint`](Self::gui_paint)'s refusal as [`GuiPaintError::Text`].
+    fn gui_paint_checked(&mut self, draws: &[GuiDraw]) -> Result<(), GuiPaintError> {
+        self.gui_paint(draws).map_err(GuiPaintError::from)
     }
     /// Vanilla's nine-slice widget rendering. `color` is ARGB, as `fill` uses.
     fn gui_nine_slice(&mut self, sprite: &str, rect: [f32; 4], color: u32) {
@@ -109,7 +137,8 @@ pub trait DrawContext {
     /// block is drawn with its model, full bright and shaded by face, a face
     /// against a solid neighbour in the scene left out; a block with an
     /// `entity` (a mod's) is drawn by `block_entity_submit` as in the
-    /// world too, its `spin` parts turning with the game time. What lies
+    /// world too. A clocked copy of a type with a native scene ticker animates on
+    /// the scene clock; otherwise it uses the client clock. What lies
     /// outside the box is cut off, and the scene has a depth of its own, so
     /// it never covers the screen's other drawing or is covered by it but in
     /// the order drawn. Draw it from a screen's drawing hook
@@ -132,15 +161,63 @@ pub trait DrawContext {
     ) -> Result<(), SceneError> {
         Err(SceneError::Unavailable)
     }
+    /// Draws the same scene as [`draw_scene`](Self::draw_scene), then draws `overlays`
+    /// in the order given, with the same view and clip. The overlays blend with the scene
+    /// according to their ARGB alpha and depth mode without occluding one another by depth.
+    /// A bad overlay or more than [`SCENE_MAX_OVERLAYS`] overlays refuses the whole draw,
+    /// without advancing the scene clock.
+    fn draw_scene_with_overlays(
+        &mut self,
+        rect: [f32; 4],
+        scene: &Scene,
+        view: SceneView,
+        overlays: &[SceneOverlay],
+    ) -> Result<(), SceneOverlayError> {
+        Err(SceneError::Unavailable.into())
+    }
+    /// Draw a [`Scene`] with additional textured faces in its own coordinates. They
+    /// use the scene's projection, scissor and depth along with its blocks, entities
+    /// and particles, and do not need or change its clock. Invalid faces refuse the
+    /// whole draw before it changes the scene's state.
+    fn draw_scene_with_quads(
+        &mut self,
+        rect: [f32; 4],
+        scene: &Scene,
+        view: SceneView,
+        quads: &[SceneTexturedQuad],
+    ) -> Result<(), SceneWithQuadsError> {
+        Err(SceneWithQuadsError::Scene(SceneError::Unavailable))
+    }
+    /// Draw one scene, with rigid poses on selected ranges of its blocks.
+    /// Pass sections in increasing block-index order, with nonempty,
+    /// nonoverlapping ranges. Blocks outside the ranges stay still. Model and
+    /// block-entity geometry move together. Culling against a solid neighbor
+    /// only applies within the same section (or among the still blocks), so
+    /// pulling a section away exposes both sides. All geometry shares one
+    /// depth pass, including untouched entities and particles.
+    ///
+    /// The poses change drawing only: the clock, block simulation, and
+    /// particles' collision grid still use the original cells. Use an empty
+    /// section slice for the same draw as [`draw_scene`](Self::draw_scene).
+    fn draw_scene_with_sections(
+        &mut self,
+        rect: [f32; 4],
+        scene: &Scene,
+        view: SceneView,
+        sections: &[SceneSection],
+    ) -> Result<(), SceneSectionError> {
+        Err(SceneError::Unavailable.into())
+    }
     /// `GuiGraphics.enableScissor`: what this hook call draws from now on, until the matching
     /// [`pop_clip`](Self::pop_clip), is cut to `rect` (`[x, y, w, h]` in GUI pixels, as
     /// [`fill`](Self::fill) takes it), the visible part of a sprite, glyph or item kept.
     /// Clips nest: an inner one is cut to the one around it, so it never shows more than that
     /// does. A negative width or height clips everything. What a scrolling list, a scrolling
     /// label or a viewport into a larger page draws through; a scene from
-    /// [`draw_scene`](Self::draw_scene) keeps its own box. A clip still open when the hook call
-    /// returns is closed then, so it also cuts what later listeners of the same call draw:
-    /// close what you open. Refuses a rectangle that is not finite and a 65th open clip,
+    /// [`draw_scene`](Self::draw_scene) keeps its own box. The rectangle follows the current
+    /// translation when opened and stays fixed on screen after that. A clip still open when
+    /// the hook call returns is closed then, so it also cuts what later listeners of the same
+    /// call draw: close what you open. Refuses a non-finite rectangle or a 65th open clip,
     /// leaving the clips as they were. A client's call; nothing is clipped on a server.
     fn push_clip(&mut self, rect: [f32; 4]) -> Result<(), GuiClipRefusal> {
         unimplemented!("DrawContext::push_clip")
@@ -171,6 +248,14 @@ pub trait DrawContext {
     fn draw_menu_background(&mut self, rect: [f32; 4], in_world: bool) {
         unimplemented!("DrawContext::draw_menu_background")
     }
+    /// `GuiGraphics.blurBeforeThisStratum` (`Screen.extractBlurredBackground`): what this frame's
+    /// GUI drew before the call, with the panorama or world under it, is blurred by the player's
+    /// menu background blur (`menuBackgroundBlurriness`; nothing at 0), and what is drawn after stays
+    /// sharp: a mod's modal over its own page or screen. One boundary a frame, the last call's.
+    /// API @API:screen_transparent_background@.
+    fn blur_behind(&mut self) {
+        unimplemented!("DrawContext::blur_behind")
+    }
     /// Repeats sprite `sprite` across `rect` (`[x, y, w, h]` in GUI pixels) with each tile
     /// sized `size` GUI pixels square, tinted by `argb`. False when the sprite is not in the HUD atlas.
     /// API @API:screen_transparent_background@.
@@ -186,7 +271,9 @@ pub trait DrawContext {
     /// `widget/button` sprite (`button_highlighted` when `highlighted`, `button_disabled` and
     /// grey when not `active`), scrolling when it doesn't fit, and recorded for the narrator and
     /// a controller's focus. `rect` is `[x, y, w, h]` in GUI pixels. What
-    /// [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// [`crate::client::widgets::Widgets`] draws its buttons with when they carry no custom
+    /// sprites ([`widget_button_with_sprites`](Self::widget_button_with_sprites) is that same
+    /// draw with sprites).
     /// Refuses text deeper than 512 component nodes before applying any changes.
     fn widget_button(
         &mut self,
@@ -197,6 +284,22 @@ pub trait DrawContext {
     ) -> Result<(), TextFormError> {
         unimplemented!("DrawContext::widget_button")
     }
+    /// [`widget_button`](Self::widget_button) with custom per-state GUI atlas sprites: when
+    /// `sprites` is `Some`, draws the sprite for the button's state (falling back to `normal`,
+    /// then to the vanilla nine-slice sprite if absent or unknown) stretched across `rect`, and
+    /// shifts only the label by `sprites.label_offset` when finite; pass `None` for vanilla art.
+    /// What [`crate::client::widgets::Widgets`] draws its buttons with.
+    /// Refuses text deeper than 512 component nodes before applying any changes.
+    fn widget_button_with_sprites(
+        &mut self,
+        rect: [f32; 4],
+        label: &Text,
+        active: bool,
+        highlighted: bool,
+        sprites: Option<&ButtonSprites>,
+    ) -> Result<(), TextFormError> {
+        unimplemented!("DrawContext::widget_button_with_sprites")
+    }
     /// A text field as the game's screens draw one (`EditBox`): its text from the first
     /// character `field.scroll` shows, scrolled on to keep the cursor in view, the selection
     /// highlighted, the caret, the suggestion, the `widget/text_field` sprite when bordered, and
@@ -205,6 +308,79 @@ pub trait DrawContext {
     /// [`crate::client::widgets::Widgets`] draws its fields with.
     fn widget_text_field(&mut self, field: &TextFieldView) -> TextFieldLayout {
         unimplemented!("DrawContext::widget_text_field")
+    }
+    /// Draw a [`InputGlyph`] at the top-left of its layout box, using its stock artwork or key
+    /// label. `argb` multiplies its colours (`0xFFFFFFFF` leaves them unchanged). Returns `false`
+    /// when the surface cannot draw the glyph or the position is not finite.
+    fn input_glyph(&mut self, glyph: &InputGlyph, at: [f32; 2], argb: u32) -> bool {
+        false
+    }
+
+    /// Save the current GUI translation. Returns false without changing it when eight
+    /// translations are already saved. Every listener of a hook call shares the translation,
+    /// so pop what you push: an unpopped one moves what later listeners of the same call draw,
+    /// and is discarded only when the hook call returns.
+    fn push_translation(&mut self) -> bool {
+        unimplemented!("DrawContext::push_translation")
+    }
+    /// Add `by` in GUI pixels to the translation for subsequent draws. Returns false and
+    /// leaves it unchanged if the result is not finite.
+    fn translate(&mut self, by: [f32; 2]) -> bool {
+        unimplemented!("DrawContext::translate")
+    }
+    /// The current GUI translation in pixels. Starts at `[0.0, 0.0]` in each hook call.
+    fn translation(&self) -> [f32; 2] {
+        unimplemented!("DrawContext::translation")
+    }
+    /// Restore the last saved translation. Returns false if this hook call has none saved.
+    fn pop_translation(&mut self) -> bool {
+        unimplemented!("DrawContext::pop_translation")
+    }
+    /// The frame's gameplay-time advance in ticks (`DeltaTracker.getGameTimeDeltaTicks`),
+    /// not the partial tick or the wall-clock GUI easing delta.
+    fn game_time_delta_ticks(&self) -> f32 {
+        unimplemented!("DrawContext::game_time_delta_ticks")
+    }
+    /// The stock HUD hotbar panel's top-left in absolute GUI pixels. Available while its
+    /// items are drawn and in `gui_layer_post` for `minecraft:hotbar`; not for inventory
+    /// slots, the spectator hotbar, or a hidden or cancelled hotbar.
+    fn hotbar_origin(&self) -> Option<[f32; 2]> {
+        unimplemented!("DrawContext::hotbar_origin")
+    }
+    /// Draw only the normal bar, cooldown shade and count for a non-empty stack at `at`
+    /// (its icon's top-left in GUI pixels). `None` uses the stack's count; `Some` overrides
+    /// it, including with an empty string. Unlike [`gui_draw_item_with`](Self::gui_draw_item_with),
+    /// this does not draw the icon or call `item_decorations` again.
+    fn gui_draw_item_decorations_with(
+        &mut self,
+        stack: &ItemStack,
+        at: [f32; 2],
+        text: Option<&str>,
+    ) {
+        unimplemented!("DrawContext::gui_draw_item_decorations_with")
+    }
+    /// Draws a player preview with the normal skin layers and the same lighting, look and
+    /// clipping as [`Self::entity`]. Works on the title screen once the player model is loaded,
+    /// with no player entity or world. `texture` must name a 64 by 64 dynamic RGBA texture created
+    /// by the calling mod. `model` selects the wide or slim arms.
+    fn player_skin(
+        &mut self,
+        texture: &Identifier,
+        model: PlayerModel,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerSkinError> {
+        Err(GuiPlayerSkinError::Unavailable)
+    }
+    /// Draws a Minecraft player profile without a world, with the skin and arm width chosen
+    /// by the profile. The client resolves names and UUIDs through its bounded profile cache.
+    /// Until resolution and upload finish, returns [`GuiPlayerProfileError::Pending`].
+    /// An offline local profile uses the launcher's local skin or its usual default model.
+    fn player_profile(
+        &mut self,
+        profile: &GuiPlayerProfile,
+        view: GuiEntityView,
+    ) -> Result<(), GuiPlayerProfileError> {
+        Err(GuiPlayerProfileError::Unavailable)
     }
 }
 /// What a block entity, mob or player submit hook draws with, in blocks under a pose stack (`PoseStack`): one per hook call.
@@ -232,11 +408,14 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_scale")
     }
     /// Keeps what this call drew, with neither `block_entity_submit` nor
-    /// `block_entity_render_bounding_box` called until its state, block entity,
-    /// light or resource packs change. Parts marked with `spin` keep turning on the
-    /// animation clock (`animation_time`); other geometry stays as submitted. Do not bake frame-dependent
-    /// values into kept vertices: item glint and time-dependent item models stop
-    /// where they were, and neighboring blocks do not invalidate the cache.
+    /// `block_entity_render_bounding_box` called until its dimension, state,
+    /// block entity, light, font glyph cache, or resource packs/renderer atlas
+    /// change, the world is left, or the block entity goes undrawn for 100 game
+    /// ticks (or game time jumps backwards) and is swept. Parts marked with
+    /// `spin` keep turning on the animation clock (`animation_time`); other
+    /// geometry stays as submitted. Do not bake frame-dependent values into kept
+    /// vertices: item glint and time-dependent item models stop where they were,
+    /// and neighboring blocks do not invalidate the cache.
     fn keep(&mut self) {
         unimplemented!("BlockEntityDrawContext::draw_keep")
     }
@@ -244,7 +423,7 @@ pub trait BlockEntityDrawContext {
     fn partial(&self) -> f32 {
         unimplemented!("BlockEntityDrawContext::draw_partial")
     }
-    /// The level's game time, for animations.
+    /// The level's game time, or the scene's tick for a ticking scene block entity.
     fn game_time(&self) -> i64 {
         unimplemented!("BlockEntityDrawContext::draw_game_time")
     }
@@ -253,6 +432,7 @@ pub trait BlockEntityDrawContext {
     /// `TextureManager.tick` count): pausing and `/tick freeze` hold it, and the server's
     /// time updates never set it back, unlike `game_time`. Each client counts from its
     /// own start, so it means nothing on the server or to another client.
+    /// A ticking scene block entity uses its scene's tick and partial tick instead.
     fn animation_time(&self) -> f64 {
         unimplemented!("BlockEntityDrawContext::draw_animation_time")
     }
@@ -265,6 +445,30 @@ pub trait BlockEntityDrawContext {
     /// Lights what is drawn next with `light` (as `native_draw_light` reads it).
     fn set_light(&mut self, light: u32) {
         unimplemented!("BlockEntityDrawContext::draw_set_light")
+    }
+    /// What is drawn next shows the enchanted armour glint, as an enchanted piece of armour
+    /// does (`RenderTypes.armorCutoutNoCullGlint`: `enchanted_glint_armor` scrolling over the
+    /// quads' own texture coordinates on their atlas), until `set_glint(false)`: what a mod's
+    /// worn armour drawn in an entity layer shows when its stack `has_foil`. It covers quads,
+    /// boxes, blocks, models and model parts; items keep their own foil, and text, terrain
+    /// models and fluids show none.
+    fn set_glint(&mut self, glint: bool) {
+        unimplemented!("BlockEntityDrawContext::draw_set_glint")
+    }
+    /// In an entity layer (`EntityRenderLayer::submit`), moves what is drawn next into vanilla's
+    /// model frame of the entity: the pose `LivingEntityRenderer` draws the model and its layers
+    /// in, after the bed offset, the entity's scale, `setupRotations` (lying in a bed, the swim
+    /// and elytra tilt as they ease in and out, death, a riptide spin, upside down, the frozen
+    /// shake), `scale(-1, -1, 1)`, the renderer's own scale (15/16 for a player) and
+    /// `translate(0, -1.501, 0)`. There +y is down, the front is towards -z and the origin is the
+    /// model's root, 24 texels above the feet, in blocks: the frame a Java `RenderLayer` gets.
+    /// A humanoid's posed parts are in it, so a tree posed from them and drawn with `model_part`
+    /// lies on the body with no more steps. It multiplies the current pose by the step from the
+    /// layer's first pose (at the feet, turned with the body) to that frame, so call it once, at
+    /// the start. True when it did; false, with the pose unchanged, in any other draw (a block
+    /// entity, a render hook, an entity renderer).
+    fn model_frame(&mut self) -> bool {
+        unimplemented!("BlockEntityDrawContext::draw_model_frame")
     }
     /// Draws a quad with `corners` in blocks under `draw`'s pose, in a model
     /// face's order (top left, bottom left, bottom right, top right as seen
@@ -293,8 +497,11 @@ pub trait BlockEntityDrawContext {
     /// Draws block `block`'s model (`mymod:cog`, any block with a model) in
     /// the state with `properties` (`[("axis", "x")]`, the rest default)
     /// under `draw`'s pose, as vanilla's `submitBlockModel` draws a block in
-    /// an entity's place: a block's baked model, with its default tints. A
-    /// moving part that is no block is a standalone model
+    /// an entity's place: a block's baked model, with its default tints, plus
+    /// its default special-renderer geometry (chests, shulker boxes, banners,
+    /// heads, bells, conduits, decorated pots, enchanting table books, copper
+    /// golem statues, end portals, and end gateways) with no block entity
+    /// data. A moving part that is no block is a standalone model
     /// (`native_draw_model`). False for an unknown block or property.
     fn block(&mut self, block: BlockKey, properties: &[(&str, &str)]) -> bool {
         unimplemented!("BlockEntityDrawContext::draw_block")
@@ -347,11 +554,11 @@ pub trait BlockEntityDrawContext {
         unimplemented!("BlockEntityDrawContext::draw_model")
     }
     /// Draws the resolved standalone model under `draw`'s pose, as [`Self::model`] places it,
-    /// with the terrain's own materials: the block sprites (animated, mipmapped as the options
-    /// set), back faces culled, colour and depth written as opaque terrain, lit by
-    /// `draw.light` raised by each quad's own emission. `options` picks the material
+    /// with the terrain's own materials: the block sprites (animated, mipmapped with vanilla's
+    /// moving-block sampler), back faces culled, colour and depth written as opaque terrain, lit
+    /// by `draw.light` raised by each quad's own emission. `options` picks the material
     /// (each quad's `solid`, `cutout` or `cutout_mipped`, or one for all: cutout discards
-    /// under alpha 0.1 without mipmaps, cutout-mipped under 0.5 with them), the directional
+    /// under alpha 0.1, cutout-mipped under 0.5), the directional
     /// shading (independent of light), one sprite drawn as another with moved UVs, a UV
     /// shrink, and a `0xRRGGBB` tint on quads with a tint index. What a machine's belts,
     /// shafts and casings draw with. A refusal draws nothing.
@@ -464,6 +671,20 @@ pub trait WorldDrawContext {
     /// Submit unlit, alpha-blended world quads atomically, using the white atlas texel.
     fn quads(&mut self, quads: &[WorldQuad]) -> Result<(), DrawError> {
         unimplemented!("WorldDrawContext::world_draw_quads")
+    }
+    /// Submit a beacon's beam atomically, textured and scrolling as a beacon's at this view's
+    /// game time, alpha-blended without writing depth. A taller beam than 2048 blocks is cut
+    /// there. Its quads count against the same per-view capacity as [`quads`](Self::quads).
+    fn beam(&mut self, beam: &WorldBeam) -> Result<(), DrawError> {
+        unimplemented!("WorldDrawContext::world_draw_beam")
+    }
+    /// Submit a line of text atomically, facing the camera as a name tag does, in the game's
+    /// font, alpha-blended without writing depth. Its glyph and background quads count against
+    /// the same per-view capacity as [`quads`](Self::quads). A scale that is not finite is
+    /// refused with [`DrawError::NonFinite`], one that is zero or negative with
+    /// [`DrawError::InvalidWidth`].
+    fn text(&mut self, text: &WorldText) -> Result<(), DrawError> {
+        unimplemented!("WorldDrawContext::world_draw_text")
     }
     /// Submit world quads drawn by the mod pipeline `pipeline`, atomically: its shader gets each
     /// quad's texture coordinate and colour, and its blend and depth modes apply. The quads

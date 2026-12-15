@@ -121,6 +121,9 @@ impl TryIntoEngine<()> for mod_api::Block {
             }),
             id: self.id.clone(),
             template: self.template.clone(),
+            // A native mod opens a container through `block_entity_container`, not a menu file.
+            menu: None,
+            growing_plant: None,
             pick_item: self.pick_item.clone(),
             properties: self.properties.try_into_engine(&())?,
             shapes: self
@@ -167,6 +170,7 @@ impl TryIntoEngine<()> for mod_api::Block {
                 .collect(),
             default_state: self.default_state.clone(),
             item: self.item,
+            own_item_name: !self.use_block_description_prefix,
             open_sound: self.open_sound.clone(),
             close_sound: self.close_sound.clone(),
             block_item: self.block_item.clone(),
@@ -175,9 +179,11 @@ impl TryIntoEngine<()> for mod_api::Block {
             thickness: self.thickness,
             wood_type: self.wood_type.clone(),
             wall_block: self.wall_block.clone(),
+            attachment_direction: self.attachment_direction.clone(),
             sign_text_color: self.sign_text_color.clone(),
             sign_text_glow: self.sign_text_glow,
             base_block: self.base_block.clone(),
+            scaffolding_collision: self.scaffolding_collision,
         })
     }
 }

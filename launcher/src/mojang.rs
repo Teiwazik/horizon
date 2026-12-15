@@ -88,8 +88,8 @@ fn download_with(
     let v = &pins.version;
     let versions = dir.join("versions").join(v);
     let manifest = versions.join(format!("{v}.json"));
-    fetch_manifest(pins, &manifest, fetch, log)?;
-    let manifest = read_json(&manifest)?;
+    let manifest: Value = serde_json::from_slice(&fetch_manifest(pins, &manifest, fetch, log)?)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
     let client = &manifest["downloads"]["client"];
     // A version Horizon doesn't pin takes its client's sha1 from its version file, itself
     // checked against the sha1 Mojang's version list gives (`Pins::for_version`).
@@ -446,7 +446,7 @@ fn fetch_file(fetch: Fetch, file: &File) -> Result<Vec<u8>, String> {
 
 /// Downloads the files not already there, `jobs` at a time, with a line every second; stops at
 /// the first error, or between files once `cancel` is set.
-fn fetch_all(
+pub(crate) fn fetch_all(
     files: &[File],
     jobs: usize,
     fetch: Fetch,
@@ -477,11 +477,16 @@ fn fetch_each(
             .map(|_| {
                 scope.spawn(|| {
                     while let Some(file) = files.get(next.fetch_add(1, Relaxed)) {
-                        if stop_on_error && failed.lock().unwrap().is_some() {
+                        if stop_on_error
+                            && failed.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
                             break;
                         }
                         if cancel.load(Relaxed) {
-                            failed.lock().unwrap().get_or_insert(CANCELLED.to_string());
+                            failed
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert(CANCELLED.to_string());
                             break;
                         }
                         if sha1_file(&file.path).as_ref() != Some(&file.sha1) {
@@ -490,7 +495,10 @@ fn fetch_each(
                                 .and_then(|body| write_file(&file.path, &body));
                             if let Err(e) = got {
                                 errors.fetch_add(1, Relaxed);
-                                failed.lock().unwrap().get_or_insert(e);
+                                failed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(e);
                             }
                         }
                         DONE.store(done.fetch_add(1, Relaxed) + 1, Relaxed);
@@ -508,7 +516,7 @@ fn fetch_each(
         }
     });
     TOTAL.store(0, Relaxed);
-    match failed.into_inner().unwrap() {
+    match failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
         Some(e) if !stop_on_error && e != CANCELLED => Err(format!(
             "{} of {} files failed, the first: {e}",
             errors.load(Relaxed),
