@@ -2,6 +2,9 @@
 //! takes over (`App`), and the checks a start makes first: missing or damaged prepared files,
 //! an unclean last exit, a fullscreen the window system could not show.
 use super::*;
+#[path = "loading_screen/app_hook.rs"]
+pub(in crate::game) mod app_hook;
+use app_hook::GameApp;
 
 /// The window system ended the event loop with a failure (on Linux, a compositor dropping the
 /// connection after a protocol error) while fullscreen was on: the next start opens windowed, so a
@@ -25,22 +28,23 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         game.run_headless();
         // narrator::start ran for it too (options.txt's narrator setting).
         narrator::stop();
-        let result = write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), Err));
+        let result =
+            write_report(&game).and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
         if game.options.is_client_start() {
             game.native_client_stopped();
             game.native_game_shutting_down();
         }
         return result;
     }
-    let mut split = split::Split::new(game);
-    let result = EventLoop::new()?.run_app(&mut split);
-    game = split.host;
+    let mut app = app_hook::app_for(game);
+    let result = EventLoop::new()?.run_app(&mut app);
+    game = app.into_game();
     narrator::stop();
     leave_fullscreen_after(&result, &mut game.settings);
     let result = result
         .map_err(Into::into)
         .and_then(|()| write_report(&game))
-        .and_then(|()| game.error.take().map_or(Ok(()), Err));
+        .and_then(|()| game.error.take().map_or(Ok(()), |e| Err(e.boxed())));
     if game.options.is_client_start() {
         game.native_client_stopped();
         game.native_game_shutting_down();
@@ -89,6 +93,18 @@ impl Loading {
         self.title_drawn
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
+    }
+    /// `start_game` joins the world resources before the mods hear `client_setup`, and that join
+    /// blocks the event loop. The game takes over only once their worker is done, so the title
+    /// keeps answering meanwhile (#21696). A failed worker is done as well: the join reports it.
+    fn world_resources_done(&self) -> bool {
+        match &self.loaded {
+            Some(Ok(loaded)) => loaded
+                .rest_loader
+                .as_ref()
+                .is_none_or(|loader| loader.handle.is_finished()),
+            _ => true,
+        }
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -166,6 +182,7 @@ impl Loading {
             None,
             self.settings.horizon.effective_api(),
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+            self.settings.horizon.ray_tracing,
         ) {
             Ok(r) => self.renderer = Some(r),
             Err(e) => {
@@ -214,6 +231,7 @@ impl Loading {
             .options
             .as_ref()
             .map_or_else(Vec::new, |options| pack_finders::data_packs(&options.mods));
+        super::startup_menu::list_menu_mods(&mut self.settings.mods);
         self.menu
             .set_root(root, &self.settings, additional.into(), &gui.splashes);
         self.gui = Some(gui);
@@ -237,6 +255,7 @@ impl Loading {
             self.renderer.as_ref(),
             self.settings.horizon.effective_api(),
             shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+            self.settings.horizon.ray_tracing,
         ) {
             Ok(r) => {
                 self.renderer = Some(r);
@@ -269,6 +288,21 @@ impl Loading {
             return;
         }
         self.poll_menu_realms(event_loop);
+        if self.title_drawn
+            && self
+                .options
+                .as_ref()
+                .is_some_and(|o| o.benchmark.is_none() && !o.offscreen)
+        {
+            super::graphics_tuning::ready_at_title(&self.vanilla_root, &self.settings);
+        }
+        if let Some((redraw, next)) = super::graphics_tuning::title_redraw() {
+            if redraw && let Some(w) = &self.window {
+                w.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            return;
+        }
         if let Some(w) = &self.window {
             if self.options.as_ref().is_some_and(|o| o.offscreen) {
                 self.draw();
@@ -312,7 +346,10 @@ impl Loading {
             );
         }
     }
-    pub(super) fn finish(&mut self, mut loaded: Loaded) -> Result<Option<split::Split<'static>>> {
+    pub(super) fn finish(
+        &mut self,
+        mut loaded: Loaded,
+    ) -> Result<Option<Box<dyn GameApp<'static>>>> {
         let handoff_at = Instant::now();
         let mut options = self.options.take().ok_or("loading already finished")?;
         options.resources = loaded.root.clone();
@@ -400,12 +437,16 @@ impl Loading {
         drop(game_step);
         let game_ms = game_at.elapsed().as_millis();
         game.renderer = Some(renderer);
+        game.apply_first_launch_preset();
         game.resize_state = Some(game.resize_state_of(window.inner_size()));
         game.window = Some(window);
         game.world_renderer_ready = true;
         game.fullscreen = self.fullscreen;
         game.panorama_rotation = self.panorama_rotation;
         self.menu.handoff(&mut game);
+        if game.title.is_some() && game.options.benchmark.is_none() && !game.options.offscreen {
+            super::graphics_tuning::ready_at_title(&self.vanilla_root, &game.settings);
+        }
         game.apply_settings();
         game.previous = Instant::now();
         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
@@ -420,7 +461,7 @@ impl Loading {
             renderer_ms,
             game_ms
         );
-        Ok(Some(split::Split::new(game)))
+        Ok(Some(app_hook::app_for(game)))
     }
 }
 
@@ -428,7 +469,7 @@ impl Loading {
 /// the game itself, on the same event loop and window.
 pub(super) enum App {
     Loading(Box<Loading>),
-    Ready(Box<split::Split<'static>>),
+    Ready(Box<dyn GameApp<'static>>),
 }
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -451,7 +492,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         enum Step {
             Waiting,
-            Ready(Box<split::Split<'static>>),
+            Ready(Box<dyn GameApp<'static>>),
             Done,
             Failed(Box<dyn std::error::Error>),
         }
@@ -466,7 +507,10 @@ impl ApplicationHandler for App {
                     event_loop.exit();
                     return;
                 }
-                match if loading.menu.reload_packs || !loading.ready_for_handoff() {
+                match if loading.menu.reload_packs
+                    || !loading.ready_for_handoff()
+                    || !loading.world_resources_done()
+                {
                     None
                 } else {
                     loading.loaded.take()
@@ -474,7 +518,7 @@ impl ApplicationHandler for App {
                     None => Step::Waiting,
                     Some(Err(e)) => Step::Failed(e.into()),
                     Some(Ok(loaded)) => match loading.finish(loaded) {
-                        Ok(Some(game)) => Step::Ready(Box::new(game)),
+                        Ok(Some(game)) => Step::Ready(game),
                         Ok(None) => Step::Done,
                         Err(e) => Step::Failed(e),
                     },
@@ -572,6 +616,29 @@ pub(super) fn unclean_start_recovery(settings: &mut Settings) -> bool {
     if unclean {
         settings.fullscreen = false;
         settings.file.fullscreen_resolution = None;
+        settings.horizon.msaa4x = false;
     }
     unclean
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unclean_start_recovery_resets_msaa4x() {
+        let mut settings = Settings::default();
+        settings.horizon.msaa4x = true;
+        // Clean start leaves msaa4x untouched.
+        assert!(!unclean_start_recovery(&mut settings));
+        assert!(settings.horizon.msaa4x);
+
+        // Unclean start resets msaa4x to false.
+        settings.file.set(
+            "startedCleanly",
+            horizon_client::options_file::V::Bool(false),
+        );
+        assert!(unclean_start_recovery(&mut settings));
+        assert!(!settings.horizon.msaa4x);
+    }
 }

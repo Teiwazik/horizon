@@ -64,13 +64,22 @@ pub fn startup_root(
     let mut enabled = packs::enabled(&all, selected);
     enabled.extend_from_slice(server);
     let base = super::mods::content_root(vanilla, mod_sources)?;
-    let source = packs::resources(base.source().clone(), &enabled)?;
+    compose_root(base, &enabled)
+}
+
+fn compose_root(
+    base: horizon_assets::resource_source::ResourceRoot,
+    enabled: &[Pack],
+) -> horizon_client::Result<horizon_assets::resource_source::ResourceRoot> {
+    let overrides_leaves = packs::packs_override_leaves(enabled);
+    let source = packs::resources(base.source().clone(), enabled)?;
     Ok(horizon_assets::resource_source::ResourceRoot::new(
         base.prepared().to_path_buf(),
         cache_dir(),
         source,
     )
-    .with_data(base.data().clone(), base.data_changes().clone()))
+    .with_data(base.data().clone(), base.data_changes().clone())
+    .with_packs_override_leaves(overrides_leaves))
 }
 fn info(p: &Pack) -> PackInfo {
     if let Some(info) = &p.selection {
@@ -170,25 +179,13 @@ pub(super) fn import_resource_packs(
     paths: &[PathBuf],
     additional: &[Pack],
 ) {
-    let dir = packs_dir();
-    let mut failed = false;
-    for path in paths {
-        match packs::copy_pack(path, &dir) {
-            Ok(()) => log::info!("Horizon: added resource pack {}", path.display()),
-            Err(error) => {
-                log::warn!(
-                    "Horizon: could not copy resource pack {}: {error}",
-                    path.display()
-                );
-                failed = true;
-            }
-        }
+    let outcome = packs::import_dropped(paths, &packs_dir(), &packs::DirectoryValidator::game());
+    // `onFilesDrop` reloads only when it copied something.
+    if outcome.copied {
+        ui.update_pack_infos(pack_infos(vanilla, server, additional));
+        ui.pack_configs = pack_configs(vanilla);
     }
-    ui.update_pack_infos(pack_infos(vanilla, server, additional));
-    ui.pack_configs = pack_configs(vanilla);
-    if failed {
-        ui.resource_error = Some(Text::translate("pack.copyFailure", &[]).plain());
-    }
+    ui.show_drop_outcome(&outcome);
 }
 /// The player changed Pack Options: `chosen` replaces their choices for `entries`, kept in
 /// `polytone-configs.json`.
@@ -206,17 +203,15 @@ pub(super) fn save_pack_options(
 }
 impl Game<'_> {
     pub(super) fn drop_pack_file(&mut self, path: &Path) {
+        // `MouseHandler.onDrop` logs the input with the framerate tracker, so
+        // a drop resets the inactivity limit like any other input.
+        self.last_input = std::time::Instant::now();
         let size = self.gui_size();
-        let handled = self.screen == super::Screen::Options
-            && self
-                .ui
+        // `Screen.onFilesDrop` does nothing but on a pack screen.
+        if self.screen == super::Screen::Options {
+            self.ui
                 .options
-                .drop_resource_pack(path.to_path_buf(), &self.gui.atlas, size);
-        if !handled
-            && self.title_input_active()
-            && let Some(title) = &mut self.title
-        {
-            title.drop_file(path.to_path_buf());
+                .drop_pack(path.to_path_buf(), &self.gui.atlas, size);
         }
     }
     pub(super) fn resource_pack_infos(&mut self) -> Vec<PackInfo> {
@@ -242,10 +237,7 @@ impl Game<'_> {
     pub(super) fn effective_leaf_culling(&self) -> horizon_client::graphics::LeafCullingMode {
         self.settings
             .horizon
-            .leaf_culling_effective_with_server_packs(
-                self.settings.resource_packs.iter().map(String::as_str),
-                self.server_packs.active.iter().map(|pack| pack.id.as_str()),
-            )
+            .leaf_culling_effective(self.pack.packs_override_leaves)
     }
     /// The packs the pack screen offers and the current selection
     /// (`PackSelectionScreen` makes its `PackSelectionModel` from them).
@@ -329,7 +321,9 @@ impl Game<'_> {
         if packs::able_to_clear_any_pack(&all, &self.settings.resource_packs) {
             // clearResourcePacksOnError.
             log::info!("Caught error loading resourcepacks, removing all selected resourcepacks");
-            self.settings.resource_packs.clear();
+            // The High Contrast option follows the list (render::Settings::
+            // set_resource_packs): a cleared selection turns it off too.
+            self.settings.set_resource_packs(Vec::new());
             self.settings.save(&Self::options_path());
             if self.spawn_pack_reload(ReloadKind::Selection).is_ok() {
                 // addResourcePackLoadFailToast(null), SystemToast.addOrUpdate.
@@ -367,6 +361,7 @@ impl Game<'_> {
             self.ui.vanilla_root = vanilla.clone();
         }
         let enabled = self.applied_mods();
+        self.mods.startup_packages = None;
         // Only content-only packages are selectable on reload. Keep code packages' validated
         // startup manifests: changing their content must not install code or registries live.
         let content = horizon_mod_package::selection::content_packages(
@@ -388,14 +383,7 @@ impl Game<'_> {
             .selected
             .iter()
             .filter(|p| p.package.manifest.wasm.is_some())
-            .map(|p| horizon_mod_package::selection::SelectedPackage {
-                path: p.path.clone(),
-                package: horizon_mod_package::Package {
-                    manifest: p.package.manifest.clone(),
-                    icon: p.package.icon.clone(),
-                    layouts: p.package.layouts.clone(),
-                },
-            });
+            .cloned();
         self.mods.selected = content.chain(code).collect();
         self.mods.refused = Default::default();
         let mod_sources = self.mods.clone();
@@ -469,6 +457,7 @@ impl Game<'_> {
     pub(super) fn apply_staged_pack(&mut self, staged: StagedPack) -> horizon_client::Result<()> {
         let StagedPack {
             root,
+            root_feature_flags,
             client_applies,
             gui,
             pack,
@@ -543,19 +532,26 @@ impl Game<'_> {
         self.armor_stand_assets.apply_resources(armor_stand_assets);
         self.random_tick_sections.clear();
         self.portals.sections.clear();
+        self.portals.travel_sections.clear();
         self.forget_stand_rests();
         // Each level keeps its own portal answers: the parked ones are stale too.
         for level in self.levels.parked.values_mut() {
             level.portal_sections.clear();
+            level.travel_sections.clear();
         }
         self.options.resources = root.clone();
+        self.mods.root_feature_flags = root_feature_flags;
         self.falling_vertices.get_mut().clear();
         self.pack = pack;
+        self.settings.packs_override_leaves = Some(self.pack.packs_override_leaves);
         let skip = self
             .settings
             .extras
             .skip_modded_splashes_if_vanilla_modified;
         self.gui = gui.with_splashes(&self.pack.source, &self.vanilla_root(), skip);
+        // Client mods' dynamic textures keep their names and places in the new atlas's page,
+        // and their kept pixels upload with the next frame: no mod uploads them again.
+        self.dynamic_textures.rebind(&mut self.gui.atlas);
         self.standalone_geometry = standalone_geometry;
         self.instance_groups.borrow_mut().clear();
         // The new atlas's skin and map slots are blank: players and maps
@@ -765,6 +761,7 @@ pub(super) fn stage_pack(
     progress.set(3);
     Ok(StagedPack {
         root,
+        root_feature_flags: mod_sources.candidate_feature_flags(),
         client_applies,
         gui,
         pack,
@@ -784,6 +781,7 @@ pub(super) fn stage_pack(
 /// it on the render thread).
 pub(super) struct StagedPack {
     pub root: PathBuf,
+    root_feature_flags: Option<Arc<[String]>>,
     pub waypoint_styles: horizon_client::locator_bar::WaypointStyles,
     pub armor_stand_assets: super::armor_stands::ArmorStandAssets,
     pub frame_models: [super::frames::FrameModel; 4],
@@ -898,6 +896,13 @@ pub(super) fn reload_files(
 ) -> ReloadFiles {
     let mut selected = std::collections::BTreeMap::new();
     for pack in packs {
+        // `FallbackResourceManager.listResources`: a pack's filter drops the
+        // lower packs' files it matches.
+        if top == "data"
+            && let Some(filter) = pack.filter()
+        {
+            selected.retain(|_, (_, file): &mut (&DataPack, String)| !filter.hides_file(file));
+        }
         for file in pack.list_under(top, &[converter.directory()]) {
             if let Some(id) = file
                 .strip_prefix(&format!("{top}/"))
@@ -1104,6 +1109,69 @@ mod tests {
             Some(b"pack".as_slice())
         );
         assert!(!pack_dir.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compose_root_tracks_leaf_overrides_for_server_packs() {
+        use std::{fs, io::Write};
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-compose-root-leaves-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vanilla = dir.join("vanilla");
+        fs::create_dir_all(&vanilla).unwrap();
+        let mcmeta = br#"{"pack":{"description":"test","pack_format":97}}"#;
+        let make_zip = |name: &str, asset: &str, data: &[u8]| -> Pack {
+            let path = dir.join(name);
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("pack.mcmeta", opts).unwrap();
+            zip.write_all(mcmeta).unwrap();
+            zip.start_file(asset, opts).unwrap();
+            zip.write_all(data).unwrap();
+            zip.finish().unwrap();
+            packs::server_pack(1, &path).unwrap()
+        };
+        let grass = make_zip(
+            "grass.zip",
+            "assets/minecraft/textures/block/grass_block_top.png",
+            b"g",
+        );
+        let leaves = make_zip(
+            "leaves.zip",
+            "assets/minecraft/blockstates/oak_leaves.json",
+            b"{}",
+        );
+        let base = horizon_assets::resource_source::ResourceRoot::directory(vanilla);
+        let g = horizon_client::graphics::Graphics {
+            leaf_culling: horizon_client::graphics::LeafCullingMode::Hollow,
+            ..Default::default()
+        };
+
+        let with_grass = compose_root(base.clone(), std::slice::from_ref(&grass)).unwrap();
+        assert!(!with_grass.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_grass.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
+        let with_leaves = compose_root(base.clone(), &[grass.clone(), leaves]).unwrap();
+        assert!(with_leaves.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(with_leaves.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Off
+        );
+
+        let removed = compose_root(base, &[grass]).unwrap();
+        assert!(!removed.packs_override_leaves());
+        assert_eq!(
+            g.leaf_culling_effective(removed.packs_override_leaves()),
+            horizon_client::graphics::LeafCullingMode::Hollow
+        );
+
         fs::remove_dir_all(dir).unwrap();
     }
 

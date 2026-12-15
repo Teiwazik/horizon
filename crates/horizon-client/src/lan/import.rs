@@ -381,7 +381,7 @@ struct Kept {
         Vec<String>,
         horizon_mod_runtime::attachments::Attachments,
     )>,
-    dimension: String,
+    dimension: horizon_core::LevelName,
 }
 
 impl Kept {
@@ -439,7 +439,7 @@ impl Kept {
                     horizon_mod_runtime::attachments::Attachments::clone(&g.attachments),
                 )
             }),
-            dimension: g.dimension.clone(),
+            dimension: g.dimension,
         }
     }
 
@@ -492,6 +492,8 @@ impl Kept {
                 if !has("position") {
                     imported.fall_distance = mine.fall_distance;
                     imported.velocity = mine.velocity;
+                    imported.impulse = mine.impulse;
+                    imported.spawn_extra_particles_on_fall = mine.spawn_extra_particles_on_fall;
                 }
                 if !has("health") {
                     imported.fire_ticks = mine.fire_ticks;
@@ -521,10 +523,12 @@ impl Kept {
 /// guest is touched only once everything is known to be well. It refuses everything once
 /// the server has begun to stop.
 /// `attributes`: the game's attribute catalog, whose bounds the record's values are checked
-/// against.
+/// against. `prototypes`: the game's item prototypes, which the record's stacks are
+/// built against (`playerdata::apply`).
 pub fn import_player(
     hub: &mut Hub,
     attributes: &Catalog,
+    prototypes: &crate::item_data::ItemPrototypes,
     uuid: u128,
     request: &Value,
 ) -> Result<Imported, String> {
@@ -578,6 +582,11 @@ pub fn import_player(
             ));
         }
     }
+    // Without a position the record's dimension is discarded (`Kept` puts the held one back
+    // below), so it must not reach `apply`, which would intern its name for the process's life.
+    if !request.parts.contains(&"position") {
+        level.dimension.clear();
+    }
     let kept = Kept::of(&hub.guests[i], &request.parts);
     // `apply` fills the slots a record holds and leaves the others as they are, which is right
     // for a player loaded into an empty guest and wrong here: the held player holds what its
@@ -593,7 +602,7 @@ pub fn import_player(
         if request.parts.contains(&"ender_chest") {
             g.ender_items.iter_mut().for_each(|slot| *slot = None);
         }
-        playerdata::apply(g, &level);
+        playerdata::apply(g, &level, prototypes);
         kept.restore(g, &request.parts);
         // What the request says of where the player stands wins over the record.
         let a = &request.arrival;

@@ -1,4 +1,5 @@
 use super::*;
+use horizon_client::lan::guest::AfterArrival;
 
 impl Game<'_> {
     pub(in crate::game) fn guest_respawn(&mut self, conn: u32) {
@@ -12,6 +13,44 @@ impl Game<'_> {
         let world = self.world_spawn_position();
         let spawn = host.hub.guests[i].spawn.unwrap_or(world);
         if !host.hub.guests[i].dead {
+            return;
+        }
+        // A player of a resident region respawns in it, when the respawn point is in the region's level: the
+        // chunks round the world spawn are theirs to load (the split, merge or hand-off that follows takes the
+        // player to the region that has them). A respawn point in another level is a trip between levels: the
+        // dead player is handed to the server thread's game, which respawns them there at the start of this
+        // level's next pass (`Game::deliver_respawn_handoffs`); no region comes home for it.
+        if self.regions.link.is_some()
+            && self.options.dedicated.is_some()
+            && host.hub.guests[i]
+                .respawn_elsewhere
+                .as_ref()
+                .is_some_and(|saved| {
+                    RespawnConfig::from_saved(saved).dim != self.dim
+                        || host.hub.guests[i].dimension != self.dim.id()
+                })
+        {
+            let dim = self.dim;
+            let position = host.hub.guests[i].position;
+            let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+                return;
+            };
+            self.bind_lan_residents();
+            self.regions.conns_dirty = true;
+            self.regions
+                .tasks
+                .hand_off(crate::game::region_tasks::HandOff {
+                    kit,
+                    from: dim,
+                    arrival: crate::game::region_tasks::Arrival {
+                        dim,
+                        position,
+                        rotation: None,
+                        keep_motion: false,
+                    },
+                    trip: None,
+                    respawn: true,
+                });
             return;
         }
         let (uuid, entity_id) = (host.hub.guests[i].uuid, host.hub.guests[i].entity_id);
@@ -31,7 +70,21 @@ impl Game<'_> {
         // The new `ServerPlayer` is filed where it is placed, untold.
         self.entity_section_forget(entity_id as u32);
         // PlayerList.respawn removes the dead player (Player.remove).
-        self.guest_drop_carried(i);
+        // `LivingEntity.remove` rechecks the combat tracker, so a fight
+        // death ended leaves combat here, before the Respawn packet.
+        let combat_duration = self
+            .guest_combat
+            .get_mut(&conn)
+            .and_then(|tracker| tracker.take_death_leave());
+        if let Some(duration) = combat_duration
+            && let Some(host) = self.lan.as_ref()
+        {
+            host.hub.send_to(
+                conn,
+                &C::PlayerCombatEnd(play::PlayerCombatEnd { duration }),
+            );
+        }
+        self.guest_body_removed(i);
         // AbstractContainerScreen.tick / ServerPlayer.closeContainer: the dead
         // player's open container goes with it, so a chest's lid (its opener
         // count) falls instead of staying up for a player who is gone.
@@ -41,32 +94,21 @@ impl Game<'_> {
         };
         // PlayerList.respawn builds a new `ServerPlayer`, whose `lastEquipmentItems` starts
         // empty: the mods hear each worn item again from empty (`native_players_equipment`).
+        // Its item cooldowns (an ender pearl's, a disabled shield's) start empty too.
         if let Some(play) = host.play.get_mut(&conn) {
             play.equipment_heard = None;
             play.inventory_heard = None;
             play.level_up_sound = Default::default();
+            play.forget_item_cooldowns();
         }
         // PlayerList.respawn: a server's player comes back in its respawn
         // point's level: the Overworld, where the world spawn and beds are,
         // or another one's anchor or forced point, which its block resolves
         // once the level has loaded around it.
-        let server = self.options.dedicated.is_some();
-        let own = host.hub.guests[i]
+        let elsewhere = host.hub.guests[i]
             .respawn_elsewhere
             .as_ref()
             .map(RespawnConfig::from_saved);
-        let elsewhere = own.filter(|_| server);
-        // In the window's world a guest has no level of its own to wait in:
-        // its bed is resolved at once when its chunk is there, else it
-        // comes back on the bed.
-        let in_frame_bed = own.filter(|c| !server && c.dim == crate::game::Dim::Overworld);
-        let spawn = in_frame_bed.map_or(spawn, |c| {
-            [
-                f64::from(c.pos[0]) + 0.5,
-                f64::from(c.pos[1]) + 0.6,
-                f64::from(c.pos[2]) + 0.5,
-            ]
-        });
         let level = elsewhere.map_or(crate::game::Dim::Overworld, |c| c.dim);
         let spawn = elsewhere.map_or(spawn, |c| {
             [
@@ -90,7 +132,7 @@ impl Game<'_> {
             yaw: 0.0,
             pitch: 0.0,
         };
-        let decision = (server && elsewhere.is_none() && forced_spawn.is_some())
+        let decision = (elsewhere.is_none() && forced_spawn.is_some())
             .then(|| self.respawn_position(conn, found, None))
             .flatten();
         let keep_point = decision.is_none_or(|d| d.copy);
@@ -98,16 +140,24 @@ impl Game<'_> {
             Some(d) => (d.to.dim, [d.to.at.x, d.to.at.y, d.to.at.z]),
             None => (level, spawn),
         };
+        // A `PlayerRespawnPosition` listener may have removed a fake guest
+        // ahead of this one, shifting its row: find it again by connection
+        // before indexing the guest list with the stale row.
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         let Some(host) = self.lan.as_mut() else {
             return;
         };
         let rotation = decision.map(|d| [d.to.yaw, d.to.pitch]);
         let back = self.dim;
-        let left = crate::game::Dim::from_id(&host.hub.guests[i].dimension);
-        let away = server && host.hub.guests[i].dimension != level.id();
-        if server {
-            self.server_trips.retain(|t| !t.is(conn));
-        }
+        let left = crate::game::Dim::from_name(host.hub.guests[i].dimension);
+        let away = host.hub.guests[i].dimension != level.id();
+        self.server_trips.retain(|t| !t.is(conn));
         if away && let Err(e) = self.enter_level(level) {
             log::error!("could not open {}: {e}", level.id());
             return;
@@ -159,6 +209,7 @@ impl Game<'_> {
         // Clone hook, which may have moved it.
         let world_spawn = self.world_spawn_position();
         let clock_rate = self.network_clock_rate();
+        let defer = self.defers_command_tree();
         let ctx = TickCtx {
             world: &mut self.world,
             entities: &[],
@@ -180,8 +231,15 @@ impl Game<'_> {
             streaming: Some(&self.streaming),
         };
         if let Some(host) = self.lan.as_mut() {
-            host.hub.respawn(i, spawn, rotation, &ctx);
+            host.hub.respawn_with(i, spawn, rotation, &ctx, !defer);
         }
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         self.bind_player_attachments(conn, false);
         // ServerGamePacketListenerImpl.handleClientCommand: a hardcore world's
         // respawned player only watches.
@@ -207,7 +265,30 @@ impl Game<'_> {
                 host.hub
                     .set_game_mode(conn, to.id(), &self.world, Some(self.collision));
             }
+            // A spectator respawning stays one: no change, so no cause.
+            if !cancel && from != to {
+                self.native_player_game_mode_cause(mod_api::__private::PlayerGameModeCauseCall {
+                    player: uuid,
+                    name: &name,
+                    from,
+                    to,
+                    cause: "hardcore_death",
+                });
+            }
         }
+        // A deferred tree: the permission nodes are asked with the player in the respawn level and
+        // in its game mode (a hardcore spectator), then its tree is sent; a handler or a game mode
+        // listener may change the guest list, so the index is found again.
+        if defer {
+            self.send_tree_with_fresh_nodes(conn);
+        }
+        let Some(i) = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.hub.guests.iter().position(|g| g.conn == conn))
+        else {
+            return;
+        };
         // PlayerList.respawn: `copyRespawnPosition` hands the new player the
         // old point through `setRespawnPosition`: none, or an Overworld forced
         // point (`spawn`). A point with a block is copied once the block is
@@ -222,7 +303,7 @@ impl Game<'_> {
                 let value = None;
                 host.hub.guests.update(i, |guest| guest.spawn = value);
             }
-        } else if let Some(point) = copied_respawn_point(own.is_some(), forced_spawn) {
+        } else if let Some(point) = copied_respawn_point(elsewhere.is_some(), forced_spawn) {
             let g = &host.hub.guests[i];
             let (uuid, id, name) = (g.uuid, g.entity_id, g.name.clone());
             let mut cancel = false;
@@ -244,44 +325,14 @@ impl Game<'_> {
         }
         if let Some(config) = elsewhere {
             self.respawn_trip(conn, config);
-        } else if in_frame_bed.is_none() && forced_spawn.is_none() {
+        } else if forced_spawn.is_none() {
             // TeleportTransition.createDefault: no point of its own, so the
-            // world spawn's free column once its chunks have loaded.
-            self.world_spawn_trip(conn, None);
-        }
-        if let Some(c) = in_frame_bed
-            && self.dim == crate::game::Dim::Overworld
-            && self.world.loaded(c.pos[0], c.pos[2])
-        {
-            let found = self
-                .as_guest(conn, |g| g.resolve_server_respawn(c, true))
-                .flatten();
-            let world = self
-                .level
-                .world_spawn
-                .map_or([0.5, 80.0, 0.5], |[x, y, z]| {
-                    [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5]
-                });
-            let Some(host) = self.lan.as_mut() else {
-                return;
-            };
-            let at = found.map_or(world, |(at, yaw, pitch)| {
-                {
-                    let value = yaw;
-                    host.hub.guests.update(i, |guest| {
-                        guest.yaw = value;
-                        guest.pitch = pitch;
-                    });
-                }
-                [at.x, at.y, at.z]
-            });
-            if found.is_none() {
-                // TeleportTransition.missingRespawnBlock.
-                host.hub.missing_respawn_block(conn);
+            // world spawn's free column once its chunks have loaded. A resident region's player gets it where
+            // they end up holding them, which may be another region (`Game::run_after_arrivals`).
+            if self.regions.link.is_some() {
+                host_after_arrival(self, i, AfterArrival::WorldSpawnTrip);
+            } else {
                 self.world_spawn_trip(conn, None);
-            }
-            if let Some(host) = self.lan.as_mut() {
-                host.hub.teleport(i, Some(at));
             }
         }
         // PlayerRespawnEvent, at the end of PlayerList.respawn: the player is
@@ -333,7 +384,13 @@ impl Game<'_> {
             // FishingHook.shouldStopFishing: its owner is dead.
             if let Some(play) = self.lan.as_mut().and_then(|host| host.play.get_mut(&conn)) {
                 play.hook.discard();
+                play.swings = 0;
+                play.swing.current = None;
             }
+            // ServerPlayer.die: shoulder parrots are dropped at the death
+            // spot before the loot and the death message. `host`'s borrow
+            // ends with the condition, so as_guest may take `&mut self`.
+            self.as_guest(conn, |game| game.remove_entities_on_shoulder());
         }
         let Some(host) = self.lan.as_mut() else {
             return;
@@ -341,12 +398,24 @@ impl Game<'_> {
         let here = host.hub.here(&host.hub.guests[gi]);
         let g = &host.hub.guests[gi];
         if g.health <= 0.0 && !g.dead {
+            // Once dead, client_loaded() is always false until respawn.
+            let loaded_before_death = g.client_loaded();
             host.hub.guests.update(gi, |g| {
                 g.dead = true;
-                g.last_death = Some((g.dimension.clone(), g.position.map(|v| v.floor() as i32)));
+                g.last_death = Some((
+                    g.dimension.to_string(),
+                    g.position.map(|v| v.floor() as i32),
+                ));
             });
             let g = &host.hub.guests[gi];
             let (id, at) = (g.entity_id, g.position);
+            // `LivingEntity.remove` rechecks the combat tracker on any
+            // death, whatever route the death message takes below (an
+            // explicit cause, below the world, messages off): a fight this
+            // death ends leaves combat at removal, in `guest_respawn`.
+            if let Some(tracker) = self.guest_combat.get_mut(&conn) {
+                tracker.note_death_in_combat(self.world.game_time);
+            }
             let reward = Experience {
                 level: g.xp_level,
                 progress: g.xp_progress,
@@ -364,6 +433,31 @@ impl Game<'_> {
             let drops = (g.game_mode != SPECTATOR)
                 .then(|| [at[0], at[1] + g.eye_height() - f64::from(0.3f32), at[2]]);
             let cause = host.play.get_mut(&conn).and_then(|p| p.death_cause.take());
+            // Where in its life the guest died (horizon-rust/horizon#16273): the deaths around a join, a
+            // hand-off or a chunk still loading are told from the rest by this line and the death message that
+            // follows it.
+            if horizon_client::lan::guest::trace_movement() {
+                let ticks = host.hub.ticks;
+                let g = &host.hub.guests[gi];
+                let chunk = ((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
+                log::info!(
+                    "[death] {name} ({}): {} ticks after joining, {} after being placed, {} after entering the level, \
+                     {} after the last teleport; at ({:.2}, {:.2}, {:.2}) in {}; client loaded {}; chunk held by the \
+                     level {}, sent to the client {}",
+                    cause.as_deref().unwrap_or("combat"),
+                    ticks.saturating_sub(g.joined_tick),
+                    ticks.saturating_sub(g.placed_at),
+                    ticks.saturating_sub(g.level_entered),
+                    ticks.saturating_sub(g.teleport_tick),
+                    at[0],
+                    at[1],
+                    at[2],
+                    g.dimension,
+                    loaded_before_death,
+                    self.world.chunks.contains_key(&chunk),
+                    g.sent_chunks.contains(&chunk),
+                );
+            }
             // ServerPlayer.die opens with `gameEvent(ENTITY_DIE)` at the player:
             // sculk sensors and wardens hear the death.
             if here {
@@ -387,12 +481,19 @@ impl Game<'_> {
             // ServerPlayer.die: with showDeathMessages, the message goes to
             // the dying player's death screen and to everyone the team lets
             // see it; without it, the death screen gets an empty one.
+            // The dying player's own kill packet, when it cannot be
+            // encoded for the wire: `ServerPlayer.die`'s exceptionallySend
+            // fallback (death.attack.even_more_magic over a
+            // death.attack.message_too_long hover), built at the send. The
+            // broadcast keeps the full message, as vanilla's does.
+            let mut kill_message: Option<horizon_core::nbt::Tag> = None;
             let message = if self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::SHOW_DEATH_MESSAGES)
             {
                 let me = self.player_text(&name, uuid);
+                let display_name = me.clone();
                 let text = match cause {
                     Some(key) => horizon_client::text::Text::translate(&key, &[me]),
                     None if at[1] < self.world.below_world_y() => {
@@ -401,6 +502,9 @@ impl Game<'_> {
                     None => self.guest_death_message(conn, me),
                 };
                 let message = horizon_client::lan::data::component_nbt(&text.component());
+                kill_message = Some(horizon_client::lan::data::component_nbt(
+                    &death_kill_message(&text, &display_name).component(),
+                ));
                 let board = &self.score.board;
                 let Some(host) = self.lan.as_ref() else {
                     return;
@@ -431,7 +535,16 @@ impl Game<'_> {
                         crate::game::chat::PLAYER_NAME,
                     )
                 {
-                    self.system_message(text);
+                    // A guest's `/kill` runs this death inside its command
+                    // capture: the broadcast above already told the guests,
+                    // so the host-window copy must bypass the capture or
+                    // the feedback would echo it to the issuing guest a
+                    // second time (#20506).
+                    if self.chat_capture.is_some() {
+                        self.system_message_local(text);
+                    } else {
+                        self.system_message(text);
+                    }
                 }
                 message
             } else {
@@ -442,7 +555,10 @@ impl Game<'_> {
             };
             host.hub.send_to(
                 conn,
-                &C::PlayerCombatKill(play::PlayerCombatKill { id, message }),
+                &C::PlayerCombatKill(play::PlayerCombatKill {
+                    id,
+                    message: kill_message.unwrap_or(message),
+                }),
             );
             // LivingEntity.die: the death animation, the dying player included.
             host.hub.entity_event(id, 3);
@@ -474,6 +590,7 @@ impl Game<'_> {
                         })
                     }),
                 recently_hit,
+                mint: None,
             };
             // LivingEntity.die: the death is heard, and a sculk catalyst
             // nearby takes the experience (before the loot is dropped), as it
@@ -491,6 +608,10 @@ impl Game<'_> {
             // ServerPlayer.die: the drops, the deathCount objectives, the
             // experience (`dropAllDeathLoot`), then a kill credit's `killed_by`,
             // awardKillScore and wither rose, then `deaths` and the two timers.
+            let provenance = drops
+                .is_some()
+                .then(|| self.provenance_player_before(conn, None))
+                .flatten();
             self.as_guest(conn, |game| {
                 if let Some(eyes) = drops {
                     game.drop_inventory(eyes, &dropping);
@@ -500,6 +621,13 @@ impl Game<'_> {
                     game.award_stat("killed_by", kind, 1);
                 }
             });
+            if let Some(provenance) = provenance {
+                self.provenance_player_after(
+                    provenance,
+                    horizon_core::provenance::Cause::Drop,
+                    None,
+                );
+            }
             // ServerPlayer.die: a spectator never reaches dropAllDeathLoot. The
             // experience the catalyst took does not drop (`Player.skipDropExperience`),
             // and `dropAllDeathLoot` drops it before the rose.
@@ -530,6 +658,17 @@ impl Game<'_> {
                 game.award_custom_stat("deaths", 1);
                 game.stats.reset_death_timers();
             });
+            // ServerPlayer.die, after the stats: `clearFire()`,
+            // `setTicksFrozen(0)` and `setSharedFlagOnFire(false)`. The corpse
+            // goes out and thaws, so the next sync sends shared flag 0 and
+            // `DATA_TICKS_FROZEN` cleared to the player and their trackers.
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.guests.update(gi, |g| {
+                    if let Some(m) = g.motion.as_mut() {
+                        put_out_and_thaw(m);
+                    }
+                });
+            }
             // `ServerPlayer.die`'s `broadcastEntityEvent`, after the message,
             // the loot and the experience: Fabric's AFTER_DEATH. The blow is
             // the one `living_death` heard, so a death it cancelled returns
@@ -542,36 +681,33 @@ impl Game<'_> {
         }
     }
 
-    /// `SculkCatalystBlockEntity.CatalystListener`'s trigger on a player's
-    /// death: for the player the dying guest's combat record credits
-    /// (`LivingEntity.getKillCredit`), with the death's `killing_blow`.
+    /// `SculkCatalystBlockEntity.CatalystListener.tryAwardItSpreadsAdvancement`
+    /// on a player's death: for the dying guest's `getLastHurtByMob` when that
+    /// is a player, with the death's `killing_blow`. A tame wolf's last bite
+    /// names the wolf there, so its owner, who holds the player credit
+    /// (`lastHurtByPlayer`), gets nothing.
     pub(super) fn guest_catalyst_trigger(&mut self, gi: usize, conn: u32, at: [f64; 3]) {
         let Some(host) = self.lan.as_ref() else {
             return;
         };
         let now = self.world.game_time;
         let combat = self.guest_combat.get(&conn);
-        let player_credit = combat.and_then(|c| c.player_credit(now));
-        let who = if let Some(credit) = player_credit {
-            self.resolve_player_credit(credit)
-        } else {
-            combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
-                if self.lan_acting.is_none()
-                    && self
-                        .player
-                        .as_ref()
-                        .is_some_and(|p| p.entity_id as u32 == id)
-                {
-                    Some(None)
-                } else {
-                    host.hub
-                        .guests
-                        .iter()
-                        .find(|g| g.entity_id as u32 == id)
-                        .map(|g| Some(g.conn))
-                }
-            })
-        };
+        let who = combat.and_then(|c| c.kill_credit(now)).and_then(|id| {
+            if self.lan_acting.is_none()
+                && self
+                    .player
+                    .as_ref()
+                    .is_some_and(|p| p.entity_id as u32 == id)
+            {
+                Some(None)
+            } else {
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.entity_id as u32 == id)
+                    .map(|g| Some(g.conn))
+            }
+        });
         let Some(who) = who else { return };
         let (damage, attacker) = combat
             .and_then(|c| c.killing_blow())
@@ -815,5 +951,233 @@ impl Game<'_> {
         std::mem::swap(&mut self.combat, &mut tracker);
         self.guest_combat.insert(conn, tracker);
         text
+    }
+}
+
+/// Sets what the game that ends up holding guest `i` does for them at the start of its next tick.
+fn host_after_arrival(game: &mut Game<'_>, i: usize, what: AfterArrival) {
+    if let Some(host) = game.lan.as_mut() {
+        host.hub.guests.update(i, |g| g.after_arrival = Some(what));
+    }
+}
+
+impl Game<'_> {
+    /// What a player's game owes them at the start of its tick: a respawn at the world spawn finds its free
+    /// column ([`AfterArrival`]). A stray the server's thread holds for a level with resident regions waits: its
+    /// region does it.
+    pub(in crate::game) fn run_after_arrivals(&mut self) {
+        let on_server = self.regions.link.is_none();
+        let waits = on_server && self.level_has_residents(self.dim);
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        let mut trips = Vec::new();
+        for g in host.hub.guests.iter() {
+            if !waits && g.placed && g.after_arrival == Some(AfterArrival::WorldSpawnTrip) {
+                trips.push(g.conn);
+            }
+        }
+        for conn in trips {
+            if let Some(host) = self.lan.as_mut()
+                && let Some(i) = host.hub.guests.iter().position(|g| g.conn == conn)
+            {
+                host.hub.guests.update(i, |g| g.after_arrival = None);
+            }
+            self.world_spawn_trip(conn, None);
+        }
+    }
+}
+
+/// The message in a dying player's own `ClientboundPlayerCombatKillPacket`:
+/// `ServerPlayer.die`'s `PacketSendListener.exceptionallySend` fallback
+/// (ServerPlayer.java:901-911). Vanilla builds the substitute only when
+/// the send fails (`PacketSendListener.java:22-36`): the dying player then
+/// gets `death.attack.even_more_magic` under the display name, hovered by
+/// `death.attack.message_too_long` holding the message stripped to 256
+/// (UTF-16 units, as `Component.getString(256)` counts) in yellow, while
+/// every other recipient still gets the full message, as vanilla's
+/// broadcast does.
+///
+/// Horizon's send surface is `Guest::send`'s `try_encode`, which drops a
+/// refused packet — but for a component it never refuses: the NBT codec
+/// has no `validate`, and `Writer::nbt` silently degrades an unencodable
+/// tag to `End`. So the failure is detected the way vanilla's write
+/// fails: components travel as network NBT (`ByteBufCodecs`' tag codec),
+/// and `check_network_nbt` attempts that exact write (within the network
+/// quota, strings within modified-UTF-8 limits) and reads it back. Only
+/// when that fails does the substitute stand in.
+fn death_kill_message(
+    text: &horizon_client::text::Text,
+    display_name: &horizon_client::text::Text,
+) -> horizon_client::text::Text {
+    use horizon_client::text::{Style, Text, YELLOW};
+    let tag = horizon_client::lan::data::component_nbt(&text.component());
+    if horizon_protocol::buf::check_network_nbt(&tag).is_ok() {
+        return text.clone();
+    }
+    let plain = text.plain();
+    let truncated = crate::game::remote_chat::truncate_utf16(&plain, 256);
+    let explanation = Text::translate(
+        "death.attack.message_too_long",
+        &[Text::colored(truncated, YELLOW)],
+    );
+    let name = display_name.clone();
+    Text::translate("death.attack.even_more_magic", &[name]).with_style(&Style {
+        hover: Some(std::sync::Arc::new(explanation)),
+        ..Style::default()
+    })
+}
+
+/// `ServerPlayer.die`'s `clearFire()` and `setTicksFrozen(0)` on a dying
+/// player's body. `Entity.clearFire` keeps a negative count
+/// (`Math.min(0, remainingFireTicks)`); the on-fire flag follows `fire_ticks`.
+fn put_out_and_thaw(m: &mut horizon_client::motion::PlayerMotion) {
+    m.fire_ticks = m.fire_ticks.min(0);
+    m.ticks_frozen = 0;
+}
+
+#[cfg(test)]
+#[path = "tests/combat_death_leave_tests.rs"]
+mod combat_death_leave_tests;
+#[cfg(test)]
+#[path = "tests/death_fire_frost_tests.rs"]
+mod death_fire_frost_tests;
+#[cfg(test)]
+#[path = "tests/death_message_fallback_tests.rs"]
+mod death_message_fallback_tests;
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+    use crate::game::native_guest_turn_tests::with_guests;
+    use horizon_core::provenance::{Actor, Loaded, Location, MintSource, Minted, Query, StackId};
+
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_death_keeps_held_stacks_with_the_player() {
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world.chunks.insert(
+                (0, 0),
+                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.set_provenance(Some(sink.clone()));
+            let minted = |item: &str, hold: bool| {
+                let mut stack = ItemStack::new(item, 1);
+                stack.stack_id = StackId::from_raw(sink.reserve(1).start);
+                sink.minted(&Minted {
+                    tick: 0,
+                    id: stack.stack_id,
+                    item: stack.item.clone(),
+                    count: stack.count,
+                    actor: Actor::Server,
+                    source: MintSource::Command,
+                    at: Location::PlayerSlot {
+                        player: 12,
+                        slot: 0,
+                    },
+                });
+                if hold {
+                    let query = Query::Quarantine(stack.stack_id);
+                    let report = sink.query_as(0, &query, 1, Actor::Server);
+                    assert!(report.lines[0].ends_with("held."), "{:?}", report.lines);
+                }
+                stack
+            };
+            let id = |stack: &Option<ItemStack>| stack.as_ref().map(|stack| stack.stack_id.raw());
+            let ground = |game: &Game<'_>| -> Vec<u64> {
+                let ground = game.dropped.iter();
+                ground.map(|item| item.stack.stack_id.raw()).collect()
+            };
+            // The death, its animation, which ends with the cursor's stack leaving the dead
+            // player, and the respawn: `check` runs after each.
+            let dies = |game: &mut Game<'_>, conn: u32, check: &dyn Fn(&Game<'_>, &str)| {
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.drain_provenance_alerts();
+                hub.update_guest(conn, |guest| guest.health = 0.0).unwrap();
+                let index = game.guest_index(conn).unwrap();
+                game.guest_die(index, conn);
+                assert!(game.lan.as_ref().unwrap().hub.guest(conn).unwrap().dead);
+                check(game, "after the death");
+                for _ in 0..20 {
+                    game.guest_tick_death(index);
+                }
+                check(game, "after the death animation");
+                game.lan_guest_packet(
+                    conn,
+                    play::Serverbound::ClientCommand(play::ClientCommand { action: 0 }),
+                );
+                assert!(!game.lan.as_ref().unwrap().hub.guest(conn).unwrap().dead);
+                check(game, "after the respawn");
+            };
+
+            // Held stacks in the inventory, the armor, the off hand, the crafting grid and
+            // on the cursor, and one stack that is not held.
+            let sword = minted("minecraft:netherite_sword", true);
+            let loose = minted("minecraft:diamond_sword", false);
+            let helmet = minted("minecraft:netherite_helmet", true);
+            let pickaxe = minted("minecraft:diamond_pickaxe", true);
+            let shovel = minted("minecraft:netherite_shovel", true);
+            let axe = minted("minecraft:netherite_axe", true);
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |guest| {
+                guest.inventory[3] = Some(sword.clone());
+                guest.inventory[4] = Some(loose.clone());
+                guest.armor[0] = Some(helmet.clone());
+                guest.offhand = Some(pickaxe.clone());
+                guest.craft_grid[1] = Some(shovel.clone());
+                guest.carried = Some(axe.clone());
+            })
+            .unwrap();
+            dies(game, 12, &|game, when| {
+                let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert_eq!(id(&guest.inventory[3]), id(&Some(sword.clone())), "{when}");
+                assert_eq!(id(&guest.armor[0]), id(&Some(helmet.clone())), "{when}");
+                assert_eq!(id(&guest.offhand), id(&Some(pickaxe.clone())), "{when}");
+                assert_eq!(
+                    id(&guest.craft_grid[1]),
+                    id(&Some(shovel.clone())),
+                    "{when}"
+                );
+                // The cursor's stack is in a free slot, or still on the cursor.
+                let cursor = (guest.inventory.iter().chain([&guest.carried]))
+                    .filter(|slot| id(slot) == Some(axe.stack_id.raw()));
+                assert_eq!(cursor.count(), 1, "{when}");
+                // Only the stack that is not held is on the ground.
+                assert_eq!(ground(game), [loose.stack_id.raw()], "{when}");
+            });
+
+            // With no free slot, a held stack stays on the cursor of the player who died.
+            assert!(game.run_command("gamerule keep_inventory true"));
+            let trident = minted("minecraft:trident", true);
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(13, |guest| {
+                guest
+                    .inventory
+                    .fill(Some(ItemStack::new("minecraft:dirt", 64)));
+                guest.carried = Some(trident.clone());
+            })
+            .unwrap();
+            dies(game, 13, &|game, when| {
+                let guest = game.lan.as_ref().unwrap().hub.guest(13).unwrap();
+                assert_eq!(id(&guest.carried), Some(trident.stack_id.raw()), "{when}");
+                assert_eq!(ground(game), [loose.stack_id.raw()], "{when}");
+            });
+            for conn in [12, 13] {
+                let index = game.guest_index(conn).unwrap();
+                game.observe_finished_guest(index);
+            }
+            let mut alerts = Vec::new();
+            sink.alerts(&mut alerts);
+            assert!(alerts.is_empty(), "{alerts:#?}");
+        });
     }
 }

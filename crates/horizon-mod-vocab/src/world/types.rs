@@ -465,6 +465,61 @@ impl ChunkRef {
     }
 }
 
+/// A position in one open level's chunk change history. Retain the cursor returned by
+/// `level_chunk_deltas` and pass it to the next call; do not persist it across game runs.
+#[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct ChunkDeltaCursor {
+    level: LevelRef,
+    map: u64,
+    sequence: u64,
+}
+
+impl ChunkDeltaCursor {
+    /// Capture the current position in a chunk map's journal, for the game.
+    // hidden: used by the game's chunk journal, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(level: LevelRef, (map, sequence): (u64, u64)) -> Self {
+        Self {
+            level,
+            map,
+            sequence,
+        }
+    }
+
+    /// The entry to replay from, if this cursor belongs to the requested level.
+    // hidden: used by the game's chunk journal, not part of the mod surface
+    #[doc(hidden)]
+    pub fn for_level(self, level: LevelRef) -> Option<(u64, u64)> {
+        (self.level == level).then_some((self.map, self.sequence))
+    }
+}
+
+/// A changed chunk key and its current residency, not a historical event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct ChunkDelta {
+    /// The chunk coordinates, `[x, z]`.
+    pub pos: [i32; 2],
+    /// True for a loaded or updated chunk; false for a removed chunk.
+    pub loaded: bool,
+}
+
+/// A level's chunk changes, or a replacement snapshot of all its loaded keys.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct ChunkDeltas {
+    /// Pass this back to read later changes.
+    pub cursor: ChunkDeltaCursor,
+    /// True means discard the previous roster and replace it with `changes`, all loaded.
+    /// False means update the roster with only the keys listed in `changes`.
+    pub full: bool,
+    /// Unique chunk positions ordered by x then z, with their current residency.
+    pub changes: Vec<ChunkDelta>,
+}
+
 /// The status of a loaded chunk that Horizon can expose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -472,6 +527,130 @@ impl ChunkRef {
 pub enum ChunkStatus {
     /// A full chunk in a level's live world.
     Full,
+}
+
+/// A resident chunk's full status (`ChunkHolder.getFullStatus`), determined by its
+/// propagated loading level, not its generation status or simulation level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum FullChunkStatus {
+    /// No ticket reaches the chunk at level 33 or below.
+    Inaccessible,
+    /// The loading level is 33.
+    Full,
+    /// The loading level is 32.
+    BlockTicking,
+    /// The loading level is 31 or lower.
+    EntityTicking,
+}
+
+/// One direct ticket reported by [`ChunkRef::tickets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ChunkTicket {
+    /// The ticket type's name or a mod ticket controller's namespaced id.
+    pub kind: String,
+    /// The ticket's own level, before propagation. Lower is more active.
+    pub level: i32,
+}
+
+impl ChunkTicket {
+    /// A diagnostic ticket of `kind` with the given base `level`.
+    pub fn new(kind: String, level: i32) -> Self {
+        Self { kind, level }
+    }
+}
+
+/// One 16x16x16 section of a chunk as the level holds it, for a mod that serves or stores
+/// columns: its blocks and biomes as palettes of canonical text, and its stored light. Made by
+/// `ChunkRef::sections` for a loaded chunk and by `LevelRef::saved_chunk_take` for a saved one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+// exhaustive: the game builds it with a literal; mods only read it
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct SectionData {
+    /// The section's y (block y `y * 16` to `y * 16 + 15`), as `SectionPos` reads it.
+    pub y: i32,
+    /// How many of the 4096 blocks are not air, cave air or void air (`LevelChunkSection.nonEmptyBlockCount`).
+    pub non_empty_blocks: u16,
+    /// How many of the 4096 blocks hold a fluid, a waterlogged block's included.
+    pub fluid_cells: u16,
+    /// The distinct block states of the section as `BlockStateParser.serialize` writes them
+    /// (`minecraft:oak_stairs[facing=north,half=bottom]`), in order of first use.
+    pub block_palette: Vec<String>,
+    /// The 4096 blocks as indexes into `block_palette`, in vanilla's `LevelChunkSection.states` order:
+    /// index `(y << 8) | (z << 4) | x`, each 0 to 15 inside the section.
+    pub blocks: Vec<u16>,
+    /// The distinct biomes of the section (`minecraft:plains`), in order of first use.
+    pub biome_palette: Vec<String>,
+    /// The 64 biome cells (4x4x4 blocks each) as indexes into `biome_palette`, in index order
+    /// `(y << 4) | (z << 2) | x` with each 0 to 3 inside the section.
+    pub biomes: Vec<u8>,
+    /// The block light, 2048 bytes of 4096 nibbles in the blocks' order (even index in the low
+    /// nibble), as `LayerLightSection` stores it. None for a chunk whose light is not computed yet.
+    pub block_light: Option<Vec<u8>>,
+    /// The sky light, laid out as `block_light`. None as `block_light` is, and in a level
+    /// without sky light.
+    pub sky_light: Option<Vec<u8>>,
+}
+
+/// Where a read of a saved chunk (`LevelRef::read_saved_chunk`) stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SavedChunkState {
+    /// Still being read; ask again on a later tick.
+    Pending,
+    /// Read: `saved_chunk_take` hands over its sections once.
+    Ready,
+    /// The save holds no finished chunk with light there (never generated, or only partly).
+    Missing,
+}
+
+/// A request to have a chunk loaded without sending it to anyone, made by
+/// [`LevelRef::request_chunk`]. The mod polls [`ChunkRequestTicket::state`] and gives the chunk back
+/// with [`ChunkRequestTicket::release`]; a request nobody releases ends with its level. Never saved.
+#[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct ChunkRequestTicket {
+    pub(crate) level: LevelRef,
+    pub(crate) id: u64,
+}
+
+impl ChunkRequestTicket {
+    /// Construct a handle at the game boundary.
+    // hidden: a game-side constructor; mods receive tickets from `request_chunk`
+    #[doc(hidden)]
+    pub fn new(level: LevelRef, id: u64) -> Self {
+        Self { level, id }
+    }
+    /// The level the requested chunk belongs to.
+    pub fn level(self) -> LevelRef {
+        self.level
+    }
+    /// The session-only identity used by the game.
+    // hidden: a game-side helper; mods use the handle's methods
+    #[doc(hidden)]
+    pub fn id(self) -> u64 {
+        self.id
+    }
+}
+
+/// Where a chunk request ([`LevelRef::request_chunk`]) stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ChunkTicketState {
+    /// Held, and the chunk is not loaded yet; ask again on a later tick.
+    Pending,
+    /// The chunk is loaded and held: `ChunkRef`, `chunk_sections` and the heightmap read it.
+    Ready,
+    /// A request that did not ask for generation, for a chunk the save does not hold as a
+    /// finished chunk. Nothing is held; release it anyway.
+    Absent,
 }
 
 /// A chunk's ticket level (`ChunkLevel`), as the server holds it: how much of
@@ -652,7 +831,7 @@ pub enum ExplosionDestroyError {
     TooMany(u64),
     /// A stale level, or one not in place; a stale source or one in another level; a client.
     Unavailable,
-    /// A centre or radius that isn't finite, or a negative radius.
+    /// A centre or radius that isn't finite, a negative radius, or a radius over 64.
     InvalidBlast,
     /// A host without a game.
     NoGame,
@@ -784,6 +963,25 @@ impl Default for SpawnLimits {
     }
 }
 
+impl SpawnLimits {
+    /// Sets one category's limit and returns true. `MobCategory::Misc` has no limit: it is
+    /// refused (false, nothing changes).
+    pub fn set(&mut self, category: MobCategory, limit: u32) -> bool {
+        let slot = match category {
+            MobCategory::Monster => &mut self.monster,
+            MobCategory::Creature => &mut self.creature,
+            MobCategory::Ambient => &mut self.ambient,
+            MobCategory::Axolotls => &mut self.axolotls,
+            MobCategory::UndergroundWaterCreature => &mut self.underground_water_creature,
+            MobCategory::WaterCreature => &mut self.water_creature,
+            MobCategory::WaterAmbient => &mut self.water_ambient,
+            MobCategory::Misc => return false,
+        };
+        *slot = limit;
+        true
+    }
+}
+
 /// Which categories a level's natural spawning (`NaturalSpawner.spawnForChunk`)
 /// may spawn at all, read and set through `LevelRef::spawn_flags` and
 /// `set_spawn_flags`. A flag only takes away, for its level alone: monsters
@@ -855,6 +1053,57 @@ pub enum SpawnReason {
     Load,
     /// `DIMENSION_TRAVEL`: a mob that crossed a portal.
     DimensionTravel,
+}
+
+/// How [`LevelRef::spawn_entity`](crate::LevelRef) makes a new entity: what it starts with and
+/// which family of entity it is. Start from [`EntitySpawn::new`] and set the fields wanted.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct EntitySpawn {
+    /// `Entity.setDeltaMovement` before it moves: blocks per tick. Zero by default.
+    pub velocity: [f64; 3],
+    /// Yaw and pitch in degrees (`setYRot`, `setXRot`); `None` keeps the rotation the entity
+    /// type gives a new entity of its own (a mob's random yaw, a general entity's 0 and 0).
+    pub rotation: Option<[f32; 2]>,
+    /// The entity it belongs to, for the families that keep one. No family Horizon spawns
+    /// this way keeps one yet, so a spawn that names an owner answers `None`.
+    pub owner: Option<EntityRef>,
+    /// The family of entity, with what only that family needs.
+    pub body: SpawnBody,
+}
+
+impl EntitySpawn {
+    /// A spawn of `body` at rest: no velocity, the type's own rotation, no owner.
+    pub fn new(body: SpawnBody) -> Self {
+        Self {
+            velocity: [0.0; 3],
+            rotation: None,
+            owner: None,
+            body,
+        }
+    }
+}
+
+/// The family of entity an [`EntitySpawn`] makes. A kind of another family answers `None`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum SpawnBody {
+    /// A thrown item projectile (a snowball, an egg) carrying `item`. Horizon does not make
+    /// these through `spawn_entity` yet: such a spawn answers `None` with nothing spawned.
+    Thrown {
+        /// The item it carries and shows.
+        item: ItemStack,
+    },
+    /// A mob, made as `EntityType.spawn` makes one with `reason` (`LevelRef::spawn_mob`).
+    Living {
+        /// Why it spawns: what `finalize_spawn` is told.
+        reason: SpawnReason,
+    },
+    /// A general entity type a mod declared (`Registrar::declare_general_entity`). It starts
+    /// with no payload bytes; its own state goes into attachments on the returned handle.
+    General,
 }
 
 /// The local difficulty at a spawn (`DifficultyInstance`): what `finalize_spawn` reads and
@@ -1345,6 +1594,13 @@ pub trait LevelHost {
     fn state_block(&self, _state: BlockState) -> Option<&str> {
         unimplemented!("LevelHost::state_block")
     }
+    /// Property `key` of block state `state` (a machine's `facing`), if it has one. A registry
+    /// lookup, no access to the world: cheap even from a hook that only gets a `LevelHost`
+    /// (`block_signal`, `is_signal_source`). None for an unknown state or a property it doesn't
+    /// have.
+    fn state_property(&self, _state: BlockState, _key: &str) -> Option<&str> {
+        unimplemented!("LevelHost::state_property")
+    }
     /// Parse a block name and properties as `BlockStateParser.parseForBlock`; None for invalid input or unavailable context.
     fn block_state_id(&self, _name: &str) -> Option<BlockState> {
         unimplemented!("LevelHost::block_state_id")
@@ -1426,8 +1682,65 @@ pub trait LevelHost {
     }
 }
 
+/// An entity's read-only motion and posture during a block's `entity_inside` callback.
+/// These are the entity's own values, not the endpoints of a block-intersection segment.
+#[derive(Clone, Copy, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct SweptEntity {
+    /// Current world position in blocks (`Entity.position`).
+    pub position: [f64; 3],
+    /// World position at the start of this tick (`xOld`, `yOld`, `zOld`).
+    pub previous_position: [f64; 3],
+    /// Current velocity in blocks per tick (`Entity.getDeltaMovement`).
+    pub velocity: [f64; 3],
+    /// Crouching pose (`Entity.isCrouching`).
+    pub crouching: bool,
+    /// Sneak flag (`Entity.isShiftKeyDown`), which need not match the pose.
+    pub shift_key_down: bool,
+    /// Distance accumulated by the current fall, in blocks.
+    pub fall_distance: f64,
+    /// Whether the swept entity is a living entity, including a player.
+    pub living: bool,
+}
+
+impl SweptEntity {
+    // hidden: the engine builds this snapshot from the entity it is ticking.
+    #[doc(hidden)]
+    pub fn new(
+        position: horizon_core::geometry::Vec3,
+        previous_position: horizon_core::geometry::Vec3,
+        velocity: horizon_core::geometry::Vec3,
+        crouching: bool,
+        shift_key_down: bool,
+        fall_distance: f64,
+        living: bool,
+    ) -> Self {
+        let xyz = |v: horizon_core::geometry::Vec3| [v.x, v.y, v.z];
+        Self {
+            position: xyz(position),
+            previous_position: xyz(previous_position),
+            velocity: xyz(velocity),
+            crouching,
+            shift_key_down,
+            fall_distance,
+            living,
+        }
+    }
+}
+
 /// Access vanilla's `Level.random`, so draws come in vanilla's order.
 pub trait LevelRandomHost: LevelHost {
+    /// Whether this is a client's prediction level. Only a server owns
+    /// attachments and exposes the level random stream.
+    fn is_client_side(&self) -> bool {
+        unimplemented!("LevelRandomHost::is_client_side")
+    }
+    /// The exact entity named by the current `entity_inside` callback. Returns
+    /// `None` on a level host outside that callback. This read does not change
+    /// the entity or add any writes to the effect collector.
+    fn swept_entity(&self) -> Option<SweptEntity> {
+        None
+    }
     /// The holders' server-owned attachments; `TYPE.get(host, holder)` reads one through it.
     fn attachments(&mut self) -> &mut dyn AttachmentStore {
         unimplemented!("LevelRandomHost::attachments")
@@ -1446,6 +1759,13 @@ pub trait LevelRandomHost: LevelHost {
 
 /// A `LevelReader` with vanilla's `ScheduledTickAccess`. Shape updates cannot write blocks.
 pub trait LevelTicksHost: LevelHost {
+    /// The current game tick of the level, as in `Level.getGameTime`.
+    /// Available during native callbacks that receive a tick-capable host,
+    /// including scheduled block ticks. Returns `None` if the host has no clock.
+    fn game_time(&self) -> Option<i64> {
+        None
+    }
+
     /// Schedule a block tick through `native_schedule_block_tick`.
     fn schedule_block_tick(&mut self, _pos: [i32; 3], _block: BlockKey, _delay: i32) -> bool {
         unimplemented!("LevelTicksHost::schedule_block_tick")
@@ -1537,6 +1857,28 @@ pub trait LevelWriteHost: LevelTicksHost + LevelRandomHost {
     /// `LevelRef::level_event` takes the same `id` and `data`.
     fn level_event(&mut self, _id: i32, _pos: [i32; 3], _data: i32) -> bool {
         unimplemented!("LevelWriteHost::level_event")
+    }
+    /// Tell the neighbours of `pos` that a block changed there, as `LevelRef::update_neighbors`
+    /// does from a server hook: `Neighbours` (`Level.updateNeighborsAt`),
+    /// `NeighboursExcept(direction)` (`updateNeighborsAtExceptFromFacing`: a diode's front) or
+    /// `OutputSignal` (`updateNeighbourForOutputSignal`). `source` is the state whose block
+    /// vanilla passes as the one that changed. The updates run inside this write, in order with
+    /// its own, so a part's `tick_block` can do what `DiodeBlock.updateNeighborsInFront` does.
+    /// False, with nothing done, off an authoritative server, for a position that is not loaded,
+    /// or for an invalid `source`.
+    fn update_neighbors(
+        &mut self,
+        _pos: [i32; 3],
+        _source: BlockState,
+        _update: crate::NeighbourUpdate,
+    ) -> bool {
+        unimplemented!("LevelWriteHost::update_neighbors")
+    }
+    /// Tell the block at `pos` that `source`'s block beside it changed (`Level.neighborChanged`),
+    /// as `LevelRef::neighbor_changed` does: a diode tells the block in front of it this before
+    /// updating that block's neighbours. False as for `update_neighbors`.
+    fn neighbor_changed(&mut self, _pos: [i32; 3], _source: BlockState) -> bool {
+        unimplemented!("LevelWriteHost::neighbor_changed")
     }
 }
 

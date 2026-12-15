@@ -41,6 +41,7 @@ mod conversion_tags_fixture;
 mod creative_mining_probe;
 mod creative_search_fixture;
 mod cushion_placement_probe;
+mod dialog_text_hover_probe;
 mod emitter_particles_probe;
 mod enchant_durability_fixture;
 mod enchanting_fixture;
@@ -72,6 +73,7 @@ mod interaction_input_fixture;
 mod lan_probe;
 mod late_entity_pair_fixture;
 mod lava_cauldron_item_fixture;
+mod level_raining_fixture;
 mod light_parity;
 mod lore_tooltip_fixture;
 mod marker_particles_probe;
@@ -107,9 +109,11 @@ mod server_files_probe;
 mod sheep_dye_fixture;
 mod shulker_bullet_probe;
 mod situational_music_fixture;
+mod skin_debug_override_fixture;
 mod skin_image_fixture;
 mod sound_engine_fixture;
 mod sound_event_fixture;
+mod spawn_chunk_order_fixture;
 mod spawn_rules_fixture;
 mod sprint_probe;
 mod squid_client_probe;
@@ -225,6 +229,7 @@ probes! {
     section_mesh_fixture,
     server_files_probe,
     situational_music_fixture,
+    skin_debug_override_fixture,
     skin_image_fixture,
     late_entity_pair_fixture,
     sheep_dye_fixture,
@@ -233,6 +238,7 @@ probes! {
     entity_sound_packet_fixture,
     sound_engine_fixture,
     sound_event_fixture,
+    spawn_chunk_order_fixture,
     spawn_rules_fixture,
     sprint_probe,
     storage_menu_fixture,
@@ -243,6 +249,7 @@ probes! {
     tooltip_display_fixture,
     text_display_fixture,
     text_display_render_fixture,
+    dialog_text_hover_probe,
     trading_fixture,
     trade_components_probe,
     trident_probe,
@@ -250,6 +257,7 @@ probes! {
     stack_foil_fixture,
     vehicle_container_fixture,
     weather_fixture,
+    level_raining_fixture,
     world_border_render_fixture,
     world_options_fixture,
 }

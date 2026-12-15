@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct DryLevel<'w> {
     base: &'w dyn horizon_world::level::LevelAccess,
     pub(super) changed: HashMap<horizon_core::position::BlockPos, BlockStateId>,
+    order: Vec<horizon_core::position::BlockPos>,
     random: horizon_core::random::LegacyRandom,
     /// The sounds the use plays (a door's creak).
     pub(super) sounds: Vec<DrySound>,
@@ -15,9 +16,17 @@ impl<'w> DryLevel<'w> {
         Self {
             base,
             changed: HashMap::new(),
+            order: Vec::new(),
             random: horizon_core::random::LegacyRandom::new(0),
             sounds: Vec::new(),
         }
+    }
+
+    pub(super) fn into_changes(self) -> DryChanges {
+        self.order
+            .into_iter()
+            .filter_map(|pos| self.changed.get(&pos).map(|&state| (pos, state)))
+            .collect()
     }
 }
 
@@ -54,6 +63,9 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
         state: BlockStateId,
     ) -> Option<BlockStateId> {
         let previous = self.block_state(pos);
+        if !self.changed.contains_key(&pos) {
+            self.order.push(pos);
+        }
         self.changed.insert(pos, state);
         Some(previous)
     }
@@ -71,6 +83,12 @@ impl horizon_world::level::LevelAccess for DryLevel<'_> {
             return None;
         }
         self.base.shulker_is_closed(pos)
+    }
+    fn shulker_lid_progress(&self, pos: horizon_core::position::BlockPos) -> Option<f32> {
+        if self.changed.contains_key(&pos) {
+            return None;
+        }
+        self.base.shulker_lid_progress(pos)
     }
     fn min_y(&self) -> i32 {
         self.base.min_y()

@@ -3,7 +3,7 @@
 //! key, and docs/api/shaders-reference-0.2.md is up to date. Rewrite the reference with
 //! `HORIZON_WRITE_DOCS=1 cargo test -p horizon-shader-api --test it reference::`.
 use horizon_shader_api::{
-    Frame, Pack, StageKind, compose,
+    Frame, OptionalFrameFields, Pack, StageKind, compose,
     package::sha256_hex,
     reference,
     stages::{Tracing, light_source_entries, lit_entries, shaded_entries},
@@ -15,6 +15,7 @@ use std::path::Path;
 /// light-source fields.
 fn entries_of(kind: StageKind) -> String {
     let entries = lit_entries(&shaded_entries(kind.entries(), false), None);
+    let entries = horizon_shader_api::stages::entity_material_entries(&entries, None);
     light_source_entries(&entries, None)
 }
 
@@ -178,7 +179,7 @@ const PINNED_0_2: [(StageKind, &str, &str); 6] = [
     ),
     (
         StageKind::Post,
-        "de8725d1bd09091439222978f5c5c8f73d16c18c61125f5be395cb1104105993",
+        "91136ab9fc8e7ca1bc57d9be9f0ece1873f54288a8bb254e78af9385ab99a61f",
         "f1ffc3c9e0692e1d1f49de4a34ae90b93f7f2eda2eaa42ce936f630139cc4648",
     ),
     (
@@ -204,7 +205,7 @@ fn the_wgsl_of_a_pack_without_ray_tracing_is_unchanged() {
     assert_eq!(
         // As the repository holds the files: a Windows checkout may give them CRLF.
         sha256_hex(glow.text.replace('\r', "").as_bytes()),
-        "e0de176db0fbae5c564406678c7f0142b1d679e1a8dc443a969f7abf2cd7828f"
+        "70929dec94bdf0652d5fd3fd5e324d7d670e724838803d87cb6ccbcf5b5587ef"
     );
 }
 
@@ -217,13 +218,17 @@ fn frame_layout(
     moon_phase: bool,
     full_lightmap: bool,
     jitter: bool,
+    world: bool,
+    optional: OptionalFrameFields,
 ) -> (Vec<(String, usize)>, usize) {
-    let module = validate(&Frame::declared_wgsl(
+    let module = validate(&Frame::declared_pack_wgsl(
         ray_tracing,
         kept,
         moon_phase,
         full_lightmap,
         jitter,
+        world,
+        optional,
     ));
     let (_, ty) = module
         .types
@@ -251,12 +256,25 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
     let size = std::mem::size_of::<Frame>();
     // Every field a pack may declare sits where the uploaded struct has it, whichever of the
     // keys bringing fields it sets: a field it doesn't declare is a gap, or the end.
-    for keys in 0..32u8 {
-        let [ray_tracing, kept, moon_phase, full_lightmap, jitter] =
-            [0, 1, 2, 3, 4].map(|b| keys & (1 << b) != 0);
+    for keys in 0..512u16 {
+        let [
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            end_flash,
+            lightning,
+            boss_battle,
+        ] = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|b| keys & (1 << b) != 0);
         let mut want = rust.clone();
         let left = |range: std::ops::Range<usize>, on: bool| (!on).then_some(range);
         for range in [
+            left(Frame::BOSS_BATTLE_FIELDS, boss_battle),
+            left(Frame::LIGHTNING_FIELDS, lightning),
+            left(Frame::END_FLASH_FIELDS, end_flash),
+            left(Frame::WORLD_FIELDS, world),
             left(Frame::JITTER_FIELDS, jitter),
             left(Frame::FULL_LIGHTMAP_FIELDS, full_lightmap),
             left(Frame::MOON_FIELDS, moon_phase),
@@ -269,18 +287,39 @@ fn the_frame_s_wgsl_layout_is_the_uploaded_struct_s() {
             want.drain(range);
         }
         let keys = format!(
-            "ray tracing {ray_tracing}, kept {kept}, moon phase {moon_phase},              full lightmap {full_lightmap}, jitter {jitter}"
+            "ray tracing {ray_tracing}, kept {kept}, moon phase {moon_phase}, \
+             full lightmap {full_lightmap}, jitter {jitter}, world {world}, End flash {end_flash}, \
+             lightning {lightning}, boss battle {boss_battle}"
         );
-        let (wgsl, span) = frame_layout(ray_tracing, kept, moon_phase, full_lightmap, jitter);
+        let (wgsl, span) = frame_layout(
+            ray_tracing,
+            kept,
+            moon_phase,
+            full_lightmap,
+            jitter,
+            world,
+            OptionalFrameFields {
+                end_flash,
+                lightning,
+                boss_battle,
+            },
+        );
         assert_eq!(wgsl, want, "{keys}");
-        // The fog's fields are every pack's, and the moon's phase is in the padding of the 16
-        // bytes before the full light's: without the jitters the struct ends where it did
-        // before them, without the full light too where it did before that, and with the
-        // jitters it is the buffer's size.
-        let end = match (full_lightmap, jitter) {
-            (_, true) => size,
-            (true, false) => size - 16,
-            (false, false) => size - 32,
+        let end = match (
+            full_lightmap,
+            jitter,
+            world,
+            end_flash,
+            lightning,
+            boss_battle,
+        ) {
+            (_, _, _, _, _, true) => size,
+            (_, _, _, _, true, false) => size - 16,
+            (_, _, _, true, false, false) => size - 32,
+            (_, _, true, false, false, false) => size - 48,
+            (_, true, false, false, false, false) => size - 96,
+            (true, false, false, false, false, false) => size - 112,
+            (false, false, false, false, false, false) => size - 128,
         };
         assert_eq!(span, end, "{keys}");
     }

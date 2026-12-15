@@ -84,6 +84,7 @@ impl Game<'_> {
             self.send(S::PlayerLoaded(Empty));
             let r = self.remote.as_mut().unwrap();
             r.loaded_sent = true;
+            r.status.clear();
             r.level_load.finish();
         }
         Ok(())
@@ -96,6 +97,11 @@ impl Game<'_> {
     /// already waited `BACKLOG_LIMIT`. A chunk packet still decoding holds
     /// back what follows it.
     pub(super) fn poll_remote_body(&mut self) -> Result<()> {
+        // The account fetch may land while any screen is up (Options returns
+        // from the HUD draw before `settle_title_toasts` runs): its chat
+        // restriction must be in force before the first packet below shows,
+        // whatever the active screen. Idempotent, like the title's own poll.
+        crate::title::apply_fetched_account_properties();
         let polled = self.poll_remote_events();
         // The block events and block changes of a piston clock start and end
         // thousands of moves at once: the collision view and the renderer

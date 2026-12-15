@@ -350,7 +350,7 @@ fn render(
         size,
         window,
         &[],
-        &mut |_, _, _, _| {},
+        &mut |_, _, _, _, _| {},
     );
     encoder.copy_texture_to_buffer(
         screen.texture().as_image_copy(),
@@ -400,10 +400,12 @@ fn frame(hud: &HudBatch) -> Frame<'_> {
         sky: crate::environment::Sky::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
         title: true,
+        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,

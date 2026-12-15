@@ -60,6 +60,7 @@ pub fn main() -> horizon_client::Result<()> {
         brewing: &brewing,
         banners: &banners,
         station_recipes: &station_recipes,
+        stonecutting: None,
         enchantments: &enchantments,
         names: &names,
         trade: None,
@@ -68,6 +69,7 @@ pub fn main() -> horizon_client::Result<()> {
         can_equip: None,
         known_recipes: None,
         slot_rules: None,
+        item_names: None,
     };
     let mut out = String::new();
     for (line, order) in cases.lines().zip(orders.lines()) {

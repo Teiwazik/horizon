@@ -47,6 +47,20 @@ fn cancelled_background_keeps_custom_geometry_and_one_blur_request() {
                     6,
                     "uncancelled screen keeps its gradient"
                 );
+                // `Screen.extractTransparentBackground`: the gradient runs
+                // 0xC0101010 at the top to 0xD0101010 at the bottom.
+                for v in &batch.vertices {
+                    assert_eq!(
+                        v.color,
+                        if v.pos[1] == 0.0 {
+                            0xC010_1010
+                        } else {
+                            0xD010_1010
+                        },
+                        "transparent background vertex at y {}",
+                        v.pos[1]
+                    );
+                }
                 game.screen_blur_requested.set(false);
                 game.render_transparent_background("inventory", &mut batch);
                 assert_eq!(
@@ -57,6 +71,32 @@ fn cancelled_background_keeps_custom_geometry_and_one_blur_request() {
             })
         },
     );
+}
+
+/// `DrawContext::blur_behind`: what was drawn before the call is the blurred background, and the
+/// frame asks for the menu blur at the player's radius.
+#[test]
+#[ignore = "daily"]
+fn blur_behind_marks_the_drawn_vertices_and_asks_for_the_menu_blur() {
+    with_client_game(|game| {
+        let mut batch = horizon_client::hud::HudBatch::scratch([800, 600]);
+        batch.fill(&game.gui.atlas, 0.0, 0.0, 10.0, 10.0, 0xff00_00ff);
+        game.settings.menu_blur = 5;
+        assert_eq!(
+            game.menu_blur(),
+            None,
+            "no screen blurs the world behind it"
+        );
+        game.native_blur_behind(&mut batch);
+        batch.fill(&game.gui.atlas, 20.0, 20.0, 10.0, 10.0, 0xffff_ffff);
+        assert_eq!(
+            batch.blur_at, 6,
+            "the first quad is behind the blur, the second sharp"
+        );
+        assert_eq!(game.menu_blur(), Some(5.0));
+        game.settings.menu_blur = 0;
+        assert_eq!(game.menu_blur(), None, "a radius of 0 blurs nothing");
+    });
 }
 
 mod claims {

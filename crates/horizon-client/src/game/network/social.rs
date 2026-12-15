@@ -24,6 +24,9 @@ pub(super) struct Social {
     /// `discoveredNamesToUUID`, the other way: the names of the players seen, so a hidden player
     /// who left is still listed by name.
     names: HashMap<u128, String>,
+    /// `PlayerSocialManager.discoveredNamesToUUID`: every player name the tab list has carried,
+    /// kept after they leave, so `guessChatUUID` can match a `<Name>` system line.
+    discovered: HashMap<String, u128>,
     page: Page,
     pub(super) search: EditBox,
     /// `PlayerEntry.TOOLTIP_DELAY`: the row buttons' tooltips wait 500 ms.
@@ -40,6 +43,7 @@ impl Default for Social {
         Self {
             hidden: HashSet::new(),
             names: HashMap::new(),
+            discovered: HashMap::new(),
             page: Page::All,
             search,
             tooltip: Default::default(),
@@ -69,15 +73,68 @@ impl Game<'_> {
             }
         }
     }
+    /// `PlayerSocialManager.addPlayer`: the name a new player-list entry carries joins
+    /// `discoveredNamesToUUID`, and stays after the entry is removed.
+    pub(super) fn social_add_player(&mut self, id: u128, name: &str) {
+        self.social.discovered.insert(name.to_owned(), id);
+    }
+    /// `ChatListener.guessChatUUID`: the plain text between the first `<` and the next `>`,
+    /// looked up in `discoveredNamesToUUID`; 0 is `Util.NIL_UUID`.
+    fn guess_chat_uuid(&self, message: &Text) -> u128 {
+        let plain = message.plain();
+        let Some(open) = plain.find('<') else {
+            return 0;
+        };
+        let after = &plain[open + '<'.len_utf8()..];
+        let Some(close) = after.find('>') else {
+            return 0;
+        };
+        self.social
+            .discovered
+            .get(&after[..close])
+            .copied()
+            .unwrap_or(0)
+    }
+    /// `ChatListener.handleSystemMessage`'s first check: with Hide Matched Names on (its
+    /// default), a system line whose `<Name>` is a hidden or blocked player is dropped.
+    pub(super) fn hides_matched_name(&mut self, message: &Text) -> bool {
+        if !self.settings.file.bool("hideMatchedNames") {
+            return false;
+        }
+        let id = self.guess_chat_uuid(message);
+        id != 0 && self.social_hides(id)
+    }
     /// `Minecraft.isBlocked`: whether a player's chat is hidden by the player
     /// or the account has blocked them (`PlayerSocialManager
     /// .shouldHideMessageFrom`), never for the player's own.
+    /// The local player's id the sender checks compare against: the remote
+    /// profile on a connection, else the level's player uuid. Reading it
+    /// directly (instead of through `social_players`) keeps a chat line from
+    /// rebuilding the tab list just to discard it.
+    fn social_me(&self) -> u128 {
+        if self.remote.is_some() {
+            self.remote.as_ref().map_or(0, |r| r.profile())
+        } else {
+            self.level.player_uuid.map_or(0, |u| {
+                u.iter()
+                    .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32))
+            })
+        }
+    }
     pub(super) fn social_hides(&mut self, id: u128) -> bool {
         if !self.social.hidden.contains(&id) && !social::is_blocked_player(id) {
             return false;
         }
-        let (_, me) = self.social_players();
-        id != me
+        id != self.social_me()
+    }
+    /// `Minecraft.isFriendOnlyRestricted`: with chat limited to friends
+    /// (`UserFlag.CHAT_FRIENDS_ONLY`), a sender who is not the local player
+    /// is restricted unless the friend list is enabled and holds them.
+    pub(super) fn friend_only_restricted(&mut self, id: u128) -> bool {
+        if !social::chat_friends_only() {
+            return false;
+        }
+        id != self.social_me() && (!social::is_friend_list_enabled() || !social::is_friend(id))
     }
     /// `new SocialInteractionsScreen(lastScreen)`: it opens on All, with an empty search.
     pub(super) fn open_social(&mut self, from_pause: bool) {
@@ -164,14 +221,13 @@ impl Game<'_> {
     }
     /// The server's name: a local world's name, a server's entry in the list.
     fn social_server_name(&self) -> String {
-        match (&self.integrated, self.server_address()) {
+        match (&self.integrated, self.last_server.address()) {
             (Some(server), _) => server.world_name.clone(),
             (None, Some(address)) if self.remote.is_some() => address.to_owned(),
             _ => self.level.name.clone(),
         }
     }
     pub(super) fn draw_social_screen(&mut self, batch: &mut horizon_client::hud::HudBatch) {
-        self.flush_skin_slots();
         let view = self.social_view();
         horizon_client::widgets::begin_screen(|| {
             horizon_client::widgets::ScreenInfo::new("social", social_screen::TITLE)

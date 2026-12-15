@@ -129,11 +129,41 @@ pub fn update_entity_fluids(
     );
     (water_height, lava_height, eye_in_water)
 }
+/// [`update_entity_fluids`] for water alone (`updateInWaterStateAndDoWaterCurrentPushing`):
+/// the water height, and the water's current added to `velocity`. The shared scan still
+/// reads every fluid's state and height, but only water's current is asked for (and so only
+/// water reaches the `fluid_flow` hook) or pushes.
+pub fn update_entity_water(
+    bounds: Aabb,
+    position: Vec3,
+    eye_y: f64,
+    velocity: &mut Vec3,
+    world: &World,
+    fluids: &FluidResources,
+    context: &LoopContext,
+) -> f64 {
+    let mut interaction = EntityFluidInteraction::new([WATER]);
+    let mut scene = EntityFluidWorld {
+        bounds,
+        position,
+        eye_y,
+        velocity,
+        world,
+        fluids,
+        context,
+    };
+    if interaction.update(&mut scene, false, 4096).is_err() {
+        return 0.0;
+    }
+    let water_height = interaction.fluid_height(&scene, WATER);
+    let _ = interaction.apply_current(&mut scene, WATER, 0.014);
+    water_height
+}
 impl ItemEntity {
     /// `Entity.getEyeY` of an item (eye height 0.2125), where
     /// `updateFluidHeightAndDoFluidPushing` reads the fluid.
     pub fn fluid_eye_y(&self) -> f64 {
-        self.position.y + f64::from(0.2125f32)
+        self.position.y + Self::EYE_HEIGHT
     }
     /// The fluid push as the game runs it, for the unit tests.
     #[cfg(test)]
@@ -429,11 +459,13 @@ mod tests {
             ),
             rotation: [0.0, 0.0],
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 1,
             health: 5,
             fire_ticks: 0,
             stack: crate::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "minecraft:sugar_cane".into(),
                 count: 1,
                 damage: 0,

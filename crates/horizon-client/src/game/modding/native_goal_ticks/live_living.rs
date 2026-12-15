@@ -101,6 +101,11 @@ impl GoalCx<'_, '_> {
         mob.is_tamable().then_some(mob.extra.tame)
     }
 
+    pub(super) fn r_living_is_in_sitting_pose(&self, living: LivingRef) -> Option<bool> {
+        let mob = self.live_living_mob(living)?;
+        mob.is_tamable_animal().then_some(mob.extra.sitting_pose)
+    }
+
     pub(super) fn r_living_owner(&self, living: LivingRef) -> Option<u128> {
         let mob = self.live_living_mob(living)?;
         if !mob.is_tamable() {
@@ -130,7 +135,10 @@ impl GoalCx<'_, '_> {
     }
 
     pub(super) fn r_living_can_breathe_underwater(&self, living: LivingRef) -> Option<bool> {
-        Some(self.live_living_mob(living)?.kind.flags.breathes_water)
+        Some(horizon_client::mobs::ai::type_breathes_under_water(
+            &self.live_living_mob(living)?.kind,
+            self.w.entity_type_tags(),
+        ))
     }
     pub(super) fn r_living_has_line_of_sight(
         &self,

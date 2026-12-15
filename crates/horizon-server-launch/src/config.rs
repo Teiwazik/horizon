@@ -8,11 +8,15 @@ use horizon_platform::java_properties::{Properties, date_string, now_millis};
 use horizon_platform::server_files::biome_regions::BiomeRegions;
 #[cfg(test)]
 use horizon_platform::server_files::biome_regions::MissingRegions;
+pub use horizon_platform::server_files::mob_spawning::{
+    MAX_SPAWN_LIMIT, SpawnLimitsConfig, check_despawn_ranges,
+};
+use horizon_platform::server_files::mod_http::ModHttp;
 use horizon_platform::server_files::properties::{
     DIFFICULTIES, GAME_MODES, ServerProperties, SystemEntropy,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 pub const FILE: &str = "server.toml";
 
@@ -40,7 +44,7 @@ max_viewed_ticking_chunks = 441             # of them, ticking (one player's sim
 max_viewed_loaded_chunks_per_level = 16384  # the same for all players together, per level
 max_viewed_ticking_chunks_per_level = 3528  # ticking, all players together, per level
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...], vanilla); false: only the log
-accept_older_clients = false # true: 26.2 clients join too, their packets translated (docs/hosting.md)
+accept_older_clients = false # true: clients of 1.20.5 to 26.2 join and play too, their packets translated (docs/hosting.md)
 
 [world]
 name = "world"               # the world folder
@@ -48,17 +52,24 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"       # survival, creative, adventure or spectator
 difficulty = "easy"          # peaceful, easy, normal or hard
 hardcore = false             # one life: a player who dies becomes a spectator
+level_type = "minecraft:normal" # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true   # villages, temples, strongholds and the like in a new world
 
 # Any other server.properties key, spelled as vanilla spells it, for example:
 # spawn-protection = 16
+# RCON (off unless enabled; a password under 16 characters leaves RCON off with a warning, the server still starts):
 [properties]
+# enable-rcon = true
+# "rcon.port" = 25575
+# "rcon.password" = "a long random string"
 
 [engine]
 path = ""                    # the game program; empty: the one installed beside horizon-server
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true      # start the game again when it crashes
 low_memory = false           # true: no transparent huge pages, ~60 MB less idle for ~1 % more tick time
-parallel_tick = false        # true: the server tick shares its work among helper threads (docs/hosting.md)
+parallel_tick = false        # true: the tick shares its work among helper threads; "auto": it decides (docs/hosting.md)
 
 [backups]
 every = "6h"                 # automatic backups while the server runs: 30m, 6h, 1d...; "0" turns them off
@@ -69,12 +80,12 @@ keep = 1                     # other releases kept by updates, besides the one i
 
 [panel]
 bind = "127.0.0.1:8130"      # the web panel: this computer only, or a tailnet address (100.x); "" turns it off
-allow_public = false         # true lets bind be any address; never put the panel on the open internet
+allow_public = false         # legacy, ignored: the panel is plain HTTP, so bind stays loopback/tailnet
 
 [api]
 bind = ""                    # the control API: "" a free port on 127.0.0.1; or a fixed one, like 127.0.0.1:8131 or a tailnet address
 token = ""                   # its token (16 characters or more); "" a new random one at every start
-allow_public = false         # true lets bind be any address; the token is then all that guards the server
+allow_public = false         # legacy, ignored: the API is plain HTTP, so bind stays loopback/tailnet
 
 # A proxy handing players over between servers (docs/server.md). Not vanilla's accepts-transfers (the transfer packet).
 [transfer]
@@ -93,7 +104,7 @@ events = ["chat", "join", "leave", "death"]   # what is posted; "kick" too if yo
 enabled = true               # false pauses it and keeps the webhook
 
 # Horizon's anticheat (docs/anticheat.md) is on: `combat` drops attacks no vanilla client sends and
-# `ground` the false ground claims of a no-fall or a walk on water; both kick, and ban at the second kick.
+# `ground` the false ground claims of a no-fall or a walk on water; both kick, and neither bans unless ban_after is set.
 # timer and prediction only write logs/anticheat.log until they're trusted. To change it:
 # [anticheat]
 # enabled = true             # false: the server checks only what vanilla's checks
@@ -107,13 +118,11 @@ enabled = true               # false pauses it and keeps the webhook
 # decay = 0.02               # violation level lost each second
 # ban_after = 0              # the kick (counting this check's earlier ones) that bans instead; 0: never
 
-# The chat filter (docs/chat-filter.md) is on: a message, sign, anvil name or book title with a hate slur reaches
-# nobody, the sender is told, and logs/chat-filter.log keeps it for operators. To change it:
-# [chat_filter]
-# enabled = true             # false: players' text goes out as they wrote it
-# mute_after = 2             # the hit (within window_minutes) that mutes for mute_minutes; 0: never
-# tempban_after = 3          # the hit that bans for tempban_hours; 0: never
-# words_file = ""            # your own list, in the format of the built-in one; "": the built-in list
+# [antidupe]
+# enabled = true             # record item provenance and report anomalies
+# mode = "alert"             # "quarantine" also blocks transfers of held identities
+# mod_copies = "allow"       # "alert" reports native inventory writes that make a copy
+# track = "unstackable"      # "all" also tracks stackable items
 
 # Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage; docs/pvp.md):
 # [combat]
@@ -132,10 +141,29 @@ enabled = true               # false pauses it and keeps the webhook
 # villager_lobotomize = true
 # villager_lobotomize_check_interval = 100   # ticks between rechecks of whether a villager can move
 # max_collisions = 8
+# despawn_range_hard = 80                    # immediate despawn radius in blocks (vanilla: 128, water_ambient: 64; keep well above 24 so mobs still spawn)
+# despawn_range_soft = 28                    # idle random-despawn start radius in blocks (vanilla: 32; must be < hard)
+# [entities.spawn_limits]                    # per-category natural spawn caps; omitted keys keep vanilla, 0 disables
+# monster = 35
+# ambient = 2
+# water_ambient = 5
+
+# Players in separate areas of a level are ticked in parallel, each area (a region) on a thread of its own
+# (docs/hosting.md). Not vanilla's serial tick, so off. To turn it on:
+# [regions]
+# enabled = true
+#
+# A mod may fetch a URL (`http_get`) only when its own manifest asks for it AND its table here lists the host.
+# Nothing is allowed by default. One table per mod id; a host is `name` (port 80 or 443) or `name:port`:
+# [mod_http.some_mod]
+# hosts = ["api.example.com", "status.example.com:8443"]
+# local_hosts = ["nas.lan:8080"]   # names that may resolve to a local address (a name in hosts may not)
+# max_body_kib = 1024        # the longest response body, 1 to 8192
+# timeout_seconds = 10       # the longest a request may take, 1 to 30
 "##;
 
 /// Each typed setting: its section, its name, and the vanilla key it writes.
-pub const TYPED: [(&str, &str, &str); 21] = [
+pub const TYPED: [(&str, &str, &str); 24] = [
     ("server", "motd", "motd"),
     ("server", "port", "server-port"),
     ("server", "bind", "server-ip"),
@@ -181,6 +209,17 @@ pub const TYPED: [(&str, &str, &str); 21] = [
     ("world", "game_mode", "gamemode"),
     ("world", "difficulty", "difficulty"),
     ("world", "hardcore", "hardcore"),
+    ("world", "level_type", "level-type"),
+    ("world", "generator_settings", "generator-settings"),
+    ("world", "generate_structures", "generate-structures"),
+];
+
+/// The typed settings a `server.toml` from before they were typed sets under `[properties]`: there, and not
+/// in `[world]`, they are taken as the typed setting rather than refused ([`Config::parse`]).
+const ONCE_UNTYPED: [(&str, &str); 3] = [
+    ("level_type", "level-type"),
+    ("generator_settings", "generator-settings"),
+    ("generate_structures", "generate-structures"),
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -211,9 +250,17 @@ pub struct Config {
     /// The game reads this section itself (docs/anticheat.md); written only when it isn't the default.
     #[serde(default, skip_serializing_if = "anticheat_default")]
     pub anticheat: horizon_anticheat::Config,
-    /// The game reads this section itself (docs/chat-filter.md); written only when it isn't the default.
-    #[serde(default, skip_serializing_if = "chat_filter_default")]
-    pub chat_filter: horizon_chat_filter::Config,
+    /// Opt-in item provenance.
+    #[serde(default, skip_serializing_if = "horizon_antidupe::Config::is_default")]
+    pub antidupe: horizon_antidupe::Config,
+    /// The removed built-in filter's section: the game still reads its word list for mods'
+    /// `text_allowed` (docs/mutes.md), so it is kept as written, also when the file is written anew.
+    #[serde(
+        default,
+        rename = "chat_filter",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub removed_filter: Option<toml::Table>,
     /// The game reads this section itself (docs/hosting.md); written only when it allows a start.
     #[serde(default, skip_serializing_if = "MissingMods::is_default")]
     pub missing_mods: MissingMods,
@@ -230,10 +277,40 @@ pub struct Config {
     /// `[entities]` (docs/server.md): mob settings passed to the game; written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Entities::is_default")]
     pub entities: Entities,
+    /// `[regions]` (docs/hosting.md): region ticking, passed to the game; written only when it isn't the default.
+    #[serde(default, skip_serializing_if = "Regions::is_default")]
+    pub regions: Regions,
+    /// `[mod_http.<mod id>]` (docs/modding/src/how-to/world/http-requests.md): the hosts a mod may reach with
+    /// `http_get`; the game enforces it. Written only when a mod has a table.
+    #[serde(default, skip_serializing_if = "ModHttp::is_default")]
+    pub mod_http: ModHttp,
     /// `[proxy]` (docs/hosting.md): the supervisor owns the public port and the game listens behind it;
     /// written only when it isn't the default.
     #[serde(default, skip_serializing_if = "Proxy::is_default")]
     pub proxy: Proxy,
+}
+
+/// `[regions]`: `enabled = true` ticks the world by resident regions on threads of their own (the game's
+/// `game/runtime/regions.rs`): players in separate areas of a level are ticked in parallel. Off by default; with it off the
+/// tick is vanilla's serial one. A region stays on its own thread, ticks on its own schedule and splits and merges by
+/// itself: `resident_ticks`, the ticks before it came home, and `deadline_ms`, how long a tick waited for its
+/// regions, are gone, and a file that still has them loads and ignores them. `[engine] parallel_tick` alone never turns it on. The
+/// environment variables `HORIZON_REGIONS=0`, `HORIZON_PARALLEL_TICK=0` and `HORIZON_REGION_THREADS=0` still override it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Regions {
+    pub enabled: bool,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub deadline_ms: Option<u32>,
+    /// Removed: read so an older `server.toml` still loads, never used or written.
+    #[serde(skip_serializing)]
+    pub resident_ticks: Option<u32>,
+}
+impl Regions {
+    fn is_default(&self) -> bool {
+        self.enabled == Self::default().enabled
+    }
 }
 
 /// `[proxy]`: the supervisor listens on `server.port` and signs players in itself (proxy/mod.rs), and the
@@ -267,12 +344,16 @@ impl Proxy {
 
 /// `[entities]`: `villager_lobotomize = true` skips the brain of villagers that cannot move (stuck in a cell,
 /// riding something), rechecked every `villager_lobotomize_check_interval` ticks. The game reads it from the
-/// same file (game/dedicated.rs, `load_entities`).
+/// same file (game/interface/dedicated/mod.rs, `load_entities`).
 /// `[entities]`: `dab = true` runs a mob's AI less often the farther it is from the nearest player (Pufferfish's
 /// dynamic activation of brain; crates/horizon-client/src/mobs/dab.rs). Off by default: it is not vanilla's
 /// behaviour. A mob farther than `dab_start_distance` blocks runs its AI every
 /// `clamp(distance² >> dab_activation_dist_mod, 1, dab_max_tick_freq)` ticks. `max_collisions = N` limits how many
 /// other mobs one mob pushes in a tick (pushes it receives count too); 0 is vanilla's behaviour, no cap.
+/// `[entities.spawn_limits]` overrides vanilla's per-category natural mob spawn caps (`None` = vanilla default,
+/// `0` = disabled), and `despawn_range_hard` / `despawn_range_soft` tune vanilla's 128/32 despawn distances
+/// (`None` = vanilla default; `despawn_range_hard` up to 128, `despawn_range_soft` anywhere in `1..hard`;
+/// `water_ambient` stays capped at vanilla's 64 when `despawn_range_hard > 64`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Entities {
@@ -283,6 +364,12 @@ pub struct Entities {
     pub dab_max_tick_freq: u32,
     pub dab_activation_dist_mod: u32,
     pub max_collisions: u32,
+    #[serde(default, skip_serializing_if = "SpawnLimitsConfig::is_default")]
+    pub spawn_limits: SpawnLimitsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub despawn_range_hard: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub despawn_range_soft: Option<u32>,
 }
 impl Default for Entities {
     fn default() -> Self {
@@ -295,6 +382,9 @@ impl Default for Entities {
             dab_max_tick_freq: 20,
             dab_activation_dist_mod: 8,
             max_collisions: 0,
+            spawn_limits: SpawnLimitsConfig::default(),
+            despawn_range_hard: None,
+            despawn_range_soft: None,
         }
     }
 }
@@ -309,6 +399,8 @@ impl Entities {
         if self.dab_activation_dist_mod > 30 {
             return Err("entities.dab_activation_dist_mod must be 30 or less".into());
         }
+        self.spawn_limits.check()?;
+        check_despawn_ranges(self.despawn_range_soft, self.despawn_range_hard)?;
         Ok(())
     }
 }
@@ -338,11 +430,6 @@ impl MissingMods {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
-}
-
-/// The game reads this section itself too (docs/chat-filter.md).
-fn chat_filter_default(c: &horizon_chat_filter::Config) -> bool {
-    *c == horizon_chat_filter::Config::default()
 }
 
 fn anticheat_default(c: &horizon_anticheat::Config) -> bool {
@@ -438,6 +525,12 @@ pub struct World {
     pub game_mode: String,
     pub difficulty: String,
     pub hardcore: bool,
+    /// The world preset a new world is made with (`level-type`); vanilla lower-cases it, and an id it
+    /// doesn't know makes a `minecraft:normal` world with a warning.
+    pub level_type: String,
+    /// `generator-settings`: a JSON object, which only `minecraft:flat` reads.
+    pub generator_settings: String,
+    pub generate_structures: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -448,14 +541,69 @@ pub struct Engine {
     pub restart_on_crash: bool,
     /// The game without transparent huge pages (docs/hosting.md): less memory, slightly slower ticks.
     pub low_memory: bool,
-    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`), for hosts that cannot set the variable.
-    pub parallel_tick: bool,
+    /// The game's parallel tick phases (`HORIZON_PARALLEL_TICK=1`, or `auto` for the machine to decide),
+    /// for hosts that cannot set the variable.
+    pub parallel_tick: ParallelTick,
+}
+
+/// `[engine] parallel_tick`: whether the server tick shares its parallel phases' work among helper
+/// threads, and whether it always does or only while it is heavy (docs/hosting.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParallelTick {
+    /// Every tick stays on one thread: vanilla's, and the default.
+    #[default]
+    Off,
+    /// Every tick's parallel phases share their work.
+    On,
+    /// The game decides between ticks: Auto shares the heavy ones only.
+    Auto,
+}
+
+impl Serialize for ParallelTick {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Off => s.serialize_bool(false),
+            Self::On => s.serialize_bool(true),
+            Self::Auto => s.serialize_str("auto"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ParallelTick {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Bool(bool),
+            Text(String),
+        }
+        // A value that is neither, a number or a table, is refused with what it takes too: serde's
+        // own "did not match any variant" alone would not name the setting or its values.
+        let value = Value::deserialize(d).map_err(|e| {
+            D::Error::custom(format!("parallel_tick: {e}; use true, false or \"auto\""))
+        })?;
+        match value {
+            Value::Bool(on) => Ok(if on { Self::On } else { Self::Off }),
+            // `"auto"`: the game decides. A quoted `true` or `false` reads as it does unquoted.
+            Value::Text(text) => match text.as_str() {
+                "auto" => Ok(Self::Auto),
+                "true" => Ok(Self::On),
+                "false" => Ok(Self::Off),
+                other => Err(D::Error::custom(format!(
+                    "parallel_tick is {other:?}: use true, false or \"auto\""
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Panel {
     pub bind: String,
+    /// Kept so older files still parse; ignored. The panel is plain HTTP, so no setting opens it beyond
+    /// loopback/tailnet (see [`listen_address`]).
     pub allow_public: bool,
 }
 
@@ -471,7 +619,7 @@ impl Default for Panel {
 impl Panel {
     /// Where the panel listens; `None` when it is off.
     pub fn address(&self) -> Result<Option<std::net::SocketAddr>, String> {
-        listen_address("panel", &self.bind, self.allow_public, 8130)
+        listen_address("panel", &self.bind, 8130)
     }
 }
 
@@ -482,13 +630,15 @@ impl Panel {
 pub struct Api {
     pub bind: String,
     pub token: String,
+    /// Kept so older files still parse; ignored. The API is plain HTTP, so no setting opens it beyond
+    /// loopback/tailnet (see [`listen_address`]).
     pub allow_public: bool,
 }
 
 impl Api {
     /// Where the API listens: `bind`, or a free port on 127.0.0.1.
     pub fn address(&self) -> Result<std::net::SocketAddr, String> {
-        Ok(listen_address("api", &self.bind, self.allow_public, 8131)?
+        Ok(listen_address("api", &self.bind, 8131)?
             .unwrap_or_else(|| (std::net::Ipv4Addr::LOCALHOST, 0).into()))
     }
 
@@ -505,11 +655,13 @@ impl Api {
     }
 }
 
-/// A `bind` setting: `None` when empty; anything but this computer or the tailnet needs `allow_public`.
+/// A `bind` setting: `None` when empty; anything but this computer or the tailnet is refused, with no
+/// override. Both listeners are plain HTTP, so a public bind would put the API token (or a panel session)
+/// on the wire in cleartext — full console to anyone who can sniff or guess the path. `allow_public` stays
+/// in the structs only so older files still parse; it no longer opens anything.
 fn listen_address(
     what: &str,
     bind: &str,
-    allow_public: bool,
     example_port: u16,
 ) -> Result<Option<std::net::SocketAddr>, String> {
     if bind.trim().is_empty() {
@@ -520,10 +672,12 @@ fn listen_address(
             "{what}.bind is \"{bind}\": use an address and a port, like 127.0.0.1:{example_port}"
         )
     })?;
-    if !allow_public && !private(address.ip()) {
+    if !private(address.ip()) {
         return Err(format!(
-            "{what}.bind is \"{bind}\": the {what} listens only on this computer (127.0.0.1) or a tailnet \
-             address (100.64.0.0/10, fd7a:115c:a1e0::/48); reach it from elsewhere over Tailscale or SSH"
+            "{what}.bind is \"{bind}\": the {what} is plain HTTP and listens only on this computer \
+             (127.0.0.1) or a tailnet address (100.64.0.0/10, fd7a:115c:a1e0::/48); allow_public cannot \
+             open it further. Reach it from elsewhere over Tailscale or SSH forwarding, or put a TLS \
+             reverse proxy in front of a loopback or tailnet bind"
         ));
     }
     Ok(Some(address))
@@ -700,6 +854,9 @@ impl Default for World {
             game_mode: "survival".into(),
             difficulty: "easy".into(),
             hardcore: false,
+            level_type: "minecraft:normal".into(),
+            generator_settings: "{}".into(),
+            generate_structures: true,
         }
     }
 }
@@ -710,7 +867,7 @@ impl Default for Engine {
             resources: String::new(),
             restart_on_crash: true,
             low_memory: false,
-            parallel_tick: false,
+            parallel_tick: ParallelTick::Off,
         }
     }
 }
@@ -739,9 +896,36 @@ fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::E
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut config: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        config.adopt_once_untyped(text);
         config.check()?;
         Ok(config)
+    }
+
+    /// A setting of [`ONCE_UNTYPED`] that `[properties]` sets and `[world]` doesn't: the typed setting, so a
+    /// `server.toml` written before it was typed still starts. Set in both, it stays in `[properties]` and
+    /// [`Config::check`] refuses it.
+    fn adopt_once_untyped(&mut self, text: &str) {
+        let written: toml::Table = toml::from_str(text).unwrap_or_default();
+        let in_world = |field: &str| {
+            written
+                .get("world")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|w| w.contains_key(field))
+        };
+        let mut world = toml::Table::try_from(&self.world).expect("[world] is a table");
+        for (field, key) in ONCE_UNTYPED {
+            let Some(value) = self.properties.get(key).filter(|_| !in_world(field)) else {
+                continue;
+            };
+            if let Some(typed) = typed_value(&property_text(value), &world[field]) {
+                world.insert(field.into(), typed);
+                self.properties.remove(key);
+            }
+        }
+        if let Ok(adopted) = world.try_into() {
+            self.world = adopted;
+        }
     }
 
     pub fn load(dir: &Path) -> Result<Self, String> {
@@ -780,6 +964,15 @@ impl Config {
                 w.name
             ));
         }
+        // Read as the game reads it, so a value the game would refuse at its start is refused here.
+        let mut settings = Properties::default();
+        settings.put("generator-settings", w.generator_settings.clone());
+        ServerProperties::new(settings, &mut SystemEntropy::default()).map_err(|e| {
+            format!(
+                "world.generator_settings is {:?}: it must be a JSON object ({e})",
+                w.generator_settings
+            )
+        })?;
         self.backups.interval()?;
         self.panel.address()?;
         self.api.check()?;
@@ -789,22 +982,29 @@ impl Config {
         }
         self.discord.check()?;
         self.anticheat.check()?;
-        self.chat_filter.check()?;
+        self.antidupe.check()?;
         self.prune_chunks.check()?;
         self.entities.check()?;
+        self.mod_http.check()?;
         if !(1..=3600).contains(&self.proxy.hold_seconds) {
             return Err("proxy.hold_seconds must be from 1 to 3600".into());
         }
         if self.proxy.enabled && self.proxy.game_port == self.server.port {
             return Err("proxy.game_port is server.port: the game listens behind the proxy, on its own port".into());
         }
-        // The game opens these as given, appending player text or rewriting them, so they stay
-        // in the server folder: not absolute, not up a level, no drive (`C:x`) on Windows.
+        // The game opens these as given, reading them, appending player text or rewriting them,
+        // so they stay in the server folder: not absolute, not up a level, no drive (`C:x`) on
+        // Windows.
+        let words_file = self
+            .removed_filter
+            .as_ref()
+            .and_then(|section| section.get("words_file"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
         for (what, path) in [
-            ("chat_filter.log", &self.chat_filter.log),
-            ("chat_filter.words_file", &self.chat_filter.words_file),
-            ("anticheat.log", &self.anticheat.log),
-            ("anticheat.strikes", &self.anticheat.strikes),
+            ("chat_filter.words_file", words_file),
+            ("anticheat.log", self.anticheat.log.as_str()),
+            ("anticheat.strikes", self.anticheat.strikes.as_str()),
         ] {
             let p = Path::new(path);
             if p.is_absolute()
@@ -867,6 +1067,20 @@ impl Config {
                 ((*key).to_owned(), property_text(&table[*section][*field]))
             })
             .collect();
+        // As the game stores them when it starts (lower-cased, the JSON compact), so its rewrite of
+        // server.properties is no change for `sync_back` to copy into server.toml.
+        const STORED: [&str; 2] = ["level-type", "generator-settings"];
+        let mut world = Properties::default();
+        for (key, value) in out.iter().filter(|(k, _)| STORED.contains(&k.as_str())) {
+            world.put(key, value.clone());
+        }
+        if let Ok(read) = ServerProperties::new(world, &mut SystemEntropy::default()) {
+            for (key, value) in out.iter_mut().filter(|(k, _)| STORED.contains(&k.as_str())) {
+                if let Some(stored) = read.raw.get(key) {
+                    *value = stored.to_owned();
+                }
+            }
+        }
         out.extend(
             self.properties
                 .iter()
@@ -1031,12 +1245,15 @@ pub fn render(config: &Config) -> String {
     let mut text = doc.to_string();
     for section in [
         "anticheat",
+        "antidupe",
         "chat_filter",
         "missing_mods",
         "prune_chunks",
         "combat",
         "biome_regions",
         "entities",
+        "regions",
+        "mod_http",
         "proxy",
     ] {
         if let Some(settings) = table.get(section) {
@@ -1097,29 +1314,153 @@ static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// default, and the next start would write those into `server.properties`. Another process (the
 /// CLI's `config set`) has its own temporary file.
 pub(crate) fn replace(path: &Path, text: &str) -> std::io::Result<()> {
+    replace_with(path, text, || {})
+}
+
+/// [`replace`], with `before_publish` run once per attempt between staging and publishing (a test
+/// uses it to create the destination at that moment).
+fn replace_with(path: &Path, text: &str, mut before_publish: impl FnMut()) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path
         .file_name()
         .map_or_else(Default::default, |n| n.to_string_lossy());
-    let tmp = path.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
-        std::io::Write::write_all(&mut file, text.as_bytes())?;
-        file.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
+    loop {
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}.{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // A target that is missing is a new file; any other failure to look at it is the caller's to
+        // see, not a reason to treat the file as new.
+        let old = match std::fs::metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // These files hold secrets (the RCON password, the management secret, the API token): with an
+        // old file to keep the mode of, the temporary one is owner-only until it has that mode, so it
+        // is never more readable than what it replaces. A new file gets the default mode, as vanilla's.
+        #[cfg(unix)]
+        if old.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         }
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        // A temporary name taken by another writer fails here, and that writer's file is left alone:
+        // only a file this call created is removed below.
+        let mut file = options.open(&tmp)?;
+        let written = (|| {
+            std::io::Write::write_all(&mut file, text.as_bytes())?;
+            file.sync_all()?;
+            // The old file's mode, read as late as possible and applied to the staged file's own
+            // handle before it is renamed into place.
+            if old.is_some() {
+                match std::fs::metadata(path) {
+                    Ok(meta) => file.set_permissions(meta.permissions())?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        // Closed before the rename and the cleanup, as Windows may refuse either on an open file.
+        drop(file);
+        before_publish();
+        let published = written.and_then(|()| {
+            if old.is_some() {
+                std::fs::rename(&tmp, path).map(|()| true)
+            } else {
+                publish_new(&tmp, path)
+            }
+        });
+        if !matches!(published, Ok(true)) {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        match published {
+            Ok(true) => return Ok(()),
+            // A file appeared at the path while this one was staged (another initializer, an admin):
+            // it is not clobbered with the default mode; the next attempt replaces it keeping its mode.
+            Ok(false) => continue,
+            Err(e) => return Err(e),
+        }
     }
-    written
+}
+
+/// Publishes the complete staged file at `path` only if the name is free. If a file appeared
+/// there, returns `Ok(false)` and leaves `tmp` for the caller to remove.
+fn publish_new(tmp: &Path, path: &Path) -> io::Result<bool> {
+    let link_error = match std::fs::hard_link(tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            return Ok(true);
+        }
+        Err(e) => e,
+    };
+    if link_error.kind() == io::ErrorKind::AlreadyExists {
+        return Ok(false);
+    }
+
+    // Some filesystems lack hard links. The fallback must still introduce the complete file in
+    // one step, since even a briefly empty server.toml can be read as defaults.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let published = rename_new(tmp, path);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let published: io::Result<()> = Err(link_error);
+
+    match published {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// Moves between two names in the same directory, including on filesystems without hard links.
+#[cfg(windows)]
+fn rename_new(tmp: &Path, path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from = windows_rename_path(tmp)?;
+    let to = windows_rename_path(path)?;
+    // SAFETY: both buffers are NUL-terminated and live for the call. Zero flags forbid
+    // replacement and cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_rename_path(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    // Canonicalization can require access to every ancestor on an SMB share, even when a rename
+    // in the target directory is permitted. Resolve the path lexically instead.
+    let path = std::path::absolute(path)?;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // The legacy limit counts the terminating NUL. Existing verbatim paths already bypass it.
+    if wide.len() >= MAX_PATH as usize
+        && let Some(Component::Prefix(prefix)) = path.components().next()
+    {
+        match prefix.kind() {
+            Prefix::Disk(_) => drop(wide.splice(..0, r"\\?\".encode_utf16())),
+            Prefix::UNC(..) => drop(wide.splice(..2, r"\\?\UNC\".encode_utf16())),
+            _ => {}
+        }
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Sets one typed setting in `server.toml` (`whitelist on`), keeping the owner's comments.
@@ -1154,14 +1495,43 @@ fn load_properties(path: &Path, bytes: &[u8]) -> Result<Properties, String> {
         .map_err(|(e, line)| format!("{}, line {line}: {e}", path.display()))
 }
 
-/// Sets one value in a TOML document, keeping the comment after the old value.
+/// Sets one value in a TOML document, keeping the comment after the old value. A [`ONCE_UNTYPED`] setting
+/// that `[world]` doesn't hold yet moves there: its `[properties]` key goes, or the document would set it
+/// twice. Set in both places already, both stay and [`Config::parse`] refuses the document.
 fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml::Value) {
-    let Some(table) = doc
+    let in_section = doc
+        .get(section)
+        .and_then(toml_edit::Item::as_table_like)
+        .is_some_and(|t| t.contains_key(key));
+    if section == "world"
+        && !in_section
+        && let Some((_, untyped)) = ONCE_UNTYPED.iter().find(|(field, _)| *field == key)
+        && let Some(properties) = doc
+            .get_mut("properties")
+            .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        properties.remove(untyped);
+    }
+    let Some(section_table) = doc
         .entry(section)
         .or_insert_with(toml_edit::table)
         .as_table_mut()
     else {
         return;
+    };
+    let (table, leaf_key) = if section != "properties"
+        && let Some((sub, leaf)) = key.split_once('.')
+    {
+        let Some(subtable) = section_table
+            .entry(sub)
+            .or_insert_with(toml_edit::table)
+            .as_table_mut()
+        else {
+            return;
+        };
+        (subtable, leaf)
+    } else {
+        (section_table, key)
     };
     let mut new = match value {
         toml::Value::String(s) => toml_edit::value(s.as_str()),
@@ -1171,12 +1541,12 @@ fn set(doc: &mut toml_edit::DocumentMut, section: &str, key: &str, value: &toml:
         other => toml_edit::value(other.to_string()),
     };
     if let (Some(old), Some(v)) = (
-        table.get(key).and_then(|i| i.as_value()),
+        table.get(leaf_key).and_then(|i| i.as_value()),
         new.as_value_mut(),
     ) {
         *v.decor_mut() = old.decor().clone();
     }
-    table.insert(key, new);
+    table.insert(leaf_key, new);
 }
 
 /// How a TOML value reads in server.properties.
@@ -1218,6 +1588,141 @@ mod tests {
             p.put(k, (*v).to_owned());
         }
         p
+    }
+
+    /// The replacement itself runs everywhere; the mode it keeps is a Unix check.
+    #[test]
+    fn replace_keeps_the_mode_of_the_file_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("horizon-replace-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.properties");
+        std::fs::write(&path, "old").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o640))
+            .unwrap();
+        replace(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o640
+        );
+        // A new file is made too, and no temporary file stays.
+        replace(&dir.join("fresh.properties"), "x").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file that appears while a new one is staged (another initializer's owner-only file) is not
+    /// replaced by a default-mode file: the write retries as a replacement and keeps its mode.
+    #[test]
+    fn a_file_that_appears_during_a_new_write_keeps_its_mode() {
+        let dir = std::env::temp_dir().join(format!("horizon-replace-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.toml");
+        let mut first = true;
+        replace_with(&path, "new", || {
+            if std::mem::take(&mut first) {
+                std::fs::write(&path, "theirs").unwrap();
+                #[cfg(unix)]
+                std::fs::set_permissions(
+                    &path,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o600),
+                )
+                .unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&path).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+        // No temporary file of either attempt stays.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn exclusive_rename_publishes_the_staged_file_without_clobbering() {
+        let dir = std::env::temp_dir().join(format!("horizon-rename-new-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let staged = dir.join("staged.tmp");
+        let path = dir.join(FILE);
+        let first = b"[server]\nport = 25570\n";
+        let second = b"[server]\nport = 25571\n";
+
+        std::fs::write(&staged, first).unwrap();
+        rename_new(&staged, &path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert!(!staged.try_exists().unwrap());
+
+        std::fs::write(&staged, second).unwrap();
+        let error = rename_new(&staged, &path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), first);
+        assert_eq!(std::fs::read(&staged).unwrap(), second);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_paths_support_long_drive_and_unc_paths() {
+        let suffix = format!("{}server.toml", r"directory\".repeat(30));
+        for (path, expected) in [
+            (r"C:\", r"\\?\C:\"),
+            (r"\\server\share\", r"\\?\UNC\server\share\"),
+            (r"\\?\UNC\server\share\", r"\\?\UNC\server\share\"),
+        ] {
+            let path = format!("{path}{suffix}");
+            let expected: Vec<_> = format!("{expected}{suffix}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            assert_eq!(windows_rename_path(Path::new(&path)).unwrap(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_publication_never_exposes_the_destination() {
+        use rustix::fs::inotify;
+        use std::mem::MaybeUninit;
+
+        let dir =
+            std::env::temp_dir().join(format!("horizon-publish-failure-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(
+            &watch,
+            &dir,
+            inotify::WatchFlags::CREATE | inotify::WatchFlags::MOVED_TO,
+        )
+        .unwrap();
+
+        // A missing staged file forces both the hard link and the fallback to fail.
+        let path = dir.join(FILE);
+        let error = publish_new(&dir.join("missing.tmp"), &path).unwrap_err();
+        let mut buffer = [MaybeUninit::uninit(); 256];
+        let mut events = inotify::Reader::new(&watch, &mut buffer);
+        let event = events.next();
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        // A directory listing alone misses a file briefly created and then removed on error.
+        assert!(
+            matches!(event, Err(rustix::io::Errno::WOULDBLOCK)),
+            "{event:?}"
+        );
     }
 
     /// `server.toml` is checked as `config set` checks `backups.keep`: 0 would make the supervisor delete
@@ -1286,10 +1791,141 @@ keep = {keep}
         assert!(interval(&format!("{}d", u64::MAX)).is_err());
     }
 
+    /// `level-type`, `generator-settings` and `generate-structures` are typed `[world]` keys, written as the game
+    /// stores them (lower-cased, the JSON compact), so its rewrite of server.properties changes nothing.
+    #[test]
+    fn a_new_worlds_preset_is_typed_and_written_as_the_game_stores_it() {
+        let config = Config::parse(
+            r#"[world]
+level_type = "Minecraft:Flat"
+generator_settings = '{ "layers": [ { "block": "minecraft:stone", "height": 1 } ] }'
+generate_structures = false
+"#,
+        )
+        .unwrap();
+        let written = config.vanilla();
+        let value = |key: &str| {
+            written
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(value("level-type"), Some("minecraft:flat"));
+        assert_eq!(
+            value("generator-settings"),
+            Some(r#"{"layers":[{"block":"minecraft:stone","height":1}]}"#)
+        );
+        assert_eq!(value("generate-structures"), Some("false"));
+        // What the game refuses at its start is refused here.
+        let err = Config::parse("[world]\ngenerator_settings = \"[1]\"\n").unwrap_err();
+        assert!(err.contains("world.generator_settings"), "got {err:?}");
+    }
+
+    /// A `server.toml` from before these keys were typed sets them under `[properties]`: it still starts, with
+    /// the value as the typed key's. Set in both places, the `[properties]` one is refused as for any typed key.
+    #[test]
+    fn a_preset_set_under_properties_before_it_was_typed_is_taken() {
+        let config = Config::parse(
+            r#"[properties]
+level-type = "minecraft:amplified"
+generate-structures = false
+spawn-protection = 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.world.level_type, "minecraft:amplified");
+        assert!(!config.world.generate_structures);
+        assert_eq!(
+            config.properties.keys().collect::<Vec<_>>(),
+            ["spawn-protection"]
+        );
+        let err = Config::parse(
+            r#"[world]
+level_type = "minecraft:flat"
+[properties]
+level-type = "minecraft:amplified"
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "[properties] sets level-type: set world.level_type instead"
+        );
+    }
+
+    /// `config set` (and the API, and `sync_back`) on a `server.toml` that sets the preset the old way, under
+    /// `[properties]`: the setting moves to `[world]` with the new value, instead of the file setting it twice.
+    #[test]
+    fn setting_a_preset_set_under_properties_moves_it_to_world() {
+        let dir = std::env::temp_dir().join(format!("horizon-server-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(FILE),
+            "[properties]\nlevel-type = \"minecraft:flat\"\nspawn-protection = 0\n",
+        )
+        .unwrap();
+        let amplified = toml::Value::String("minecraft:amplified".into());
+        update(&dir, "world", "level_type", amplified).unwrap();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.world.level_type, "minecraft:amplified");
+        assert!(!text.contains("level-type"), "{text}");
+        assert_eq!(
+            config.properties.keys().collect::<Vec<_>>(),
+            ["spawn-protection"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn template_is_the_default() {
         assert_eq!(Config::parse(TEMPLATE).unwrap(), Config::default());
         assert_eq!(render(&Config::default()), TEMPLATE);
+    }
+
+    /// `[engine] parallel_tick` reads `true`, `false` and `"auto"`: the older two still load as they
+    /// always did, and Auto is the third. It is written back the way it was read, and anything else
+    /// is refused rather than silently read as off.
+    #[test]
+    fn parallel_tick_is_off_on_or_auto() {
+        let with = |value: &str| Config::parse(&format!("[engine]\nparallel_tick = {value}\n"));
+        assert_eq!(Config::default().engine.parallel_tick, ParallelTick::Off);
+        assert_eq!(with("true").unwrap().engine.parallel_tick, ParallelTick::On);
+        assert_eq!(
+            with("false").unwrap().engine.parallel_tick,
+            ParallelTick::Off
+        );
+        assert_eq!(
+            with("\"auto\"").unwrap().engine.parallel_tick,
+            ParallelTick::Auto
+        );
+        for (value, engine) in [
+            ("true", ParallelTick::On),
+            ("false", ParallelTick::Off),
+            ("\"auto\"", ParallelTick::Auto),
+        ] {
+            let config = with(value).unwrap();
+            assert_eq!(config.engine.parallel_tick, engine);
+            let written = render(&config);
+            assert!(
+                written.contains(&format!("parallel_tick = {value}")),
+                "{value} was written as:\n{written}"
+            );
+            assert_eq!(Config::parse(&written).unwrap(), config);
+        }
+        let err = with("\"sometimes\"").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "the error lists what it takes: {err:?}"
+        );
+        // A number is neither a boolean nor a word: refused with what it takes, not with serde's
+        // "did not match any variant" alone.
+        let err = with("1").unwrap_err();
+        assert!(
+            err.contains("true, false or \"auto\""),
+            "a wrong type says what it takes too: {err:?}"
+        );
     }
 
     /// docs/hosting.md shows `server.toml` with its defaults in the `toml` block that starts with `[server]`:
@@ -1339,23 +1975,35 @@ keep = {keep}
     }
 
     #[test]
-    fn the_chat_filter_is_on_unless_its_section_turns_it_off() {
-        assert!(Config::default().chat_filter.enabled);
-        assert!(!TEMPLATE.lines().any(|l| l.trim() == "[chat_filter]"));
-        let text =
-            format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"slurs.txt\"\n");
+    fn an_old_filter_section_does_not_stop_the_start_and_is_written_back() {
+        let text = format!("{TEMPLATE}\n[chat_filter]\nmute_after = 3\nwords_file = \"a.txt\"\n");
         let c = Config::parse(&text).unwrap();
-        assert_eq!(c.chat_filter.mute_after, 3);
-        assert_eq!(Config::parse(&render(&c)).unwrap(), c);
-        // The game reads the same section from the same file.
-        assert_eq!(
-            horizon_chat_filter::Config::from_server_toml(&text).unwrap(),
-            c.chat_filter
+        // The game still reads its word list for `text_allowed`: a rewrite keeps the section.
+        let written = render(&c);
+        assert!(written.contains("words_file = \"a.txt\""), "{written}");
+        assert!(Config::parse(&written).is_ok());
+        // The game reads that list: it stays in the server folder.
+        let outside = format!(
+            "{TEMPLATE}
+[chat_filter]
+words_file = \"../a.txt\"
+"
         );
-        let off = Config::parse(&format!("{TEMPLATE}\n[chat_filter]\nenabled = false\n")).unwrap();
-        assert!(!off.chat_filter.enabled);
-        assert_eq!(Config::parse(&render(&off)).unwrap(), off);
-        assert!(Config::parse("[chat_filter]\nmute = 2\n").is_err());
+        assert!(Config::parse(&outside).is_err());
+    }
+
+    #[test]
+    fn antidupe_is_opt_in_and_preserved_when_rendering_settings() {
+        assert!(!Config::default().antidupe.enabled);
+        let config =
+            Config::parse("[antidupe]\nenabled = true\ninstance = 42\ntrack = \"all\"\n").unwrap();
+        let rendered = render(&config);
+        assert_eq!(Config::parse(&rendered).unwrap(), config);
+        assert_eq!(
+            horizon_antidupe::parse_section(&rendered).unwrap(),
+            config.antidupe
+        );
+        assert!(Config::parse("[antidupe]\nenabled = true\nmode = \"enforce\"\n").is_err());
     }
 
     #[test]
@@ -1378,6 +2026,32 @@ keep = {keep}
         assert_eq!(Config::parse(&render(&c)).unwrap(), c);
         assert!(Config::parse("[anticheat]\nenable = true\n").is_err());
         assert!(Config::parse("[anticheat.timer]\nalert = -1\n").is_err());
+    }
+
+    #[test]
+    fn mod_http_allows_nothing_unless_a_mod_has_a_table() {
+        assert!(Config::default().mod_http.is_default());
+        assert!(!TEMPLATE.lines().any(|l| l.starts_with("[mod_http")));
+        let on = Config::parse(&format!(
+            "{TEMPLATE}\n[mod_http.audit]\nhosts = [\"api.example.com\", \"[::1]:8080\"]\nlocal_hosts = [\"nas.lan\"]\ntimeout_seconds = 5\n"
+        ))
+        .unwrap();
+        let rule = on.mod_http.rule("audit").unwrap();
+        assert_eq!(rule.hosts.len(), 2);
+        assert_eq!(rule.local_hosts, ["nas.lan"]);
+        assert_eq!(rule.timeout_seconds, 5);
+        assert_eq!(Config::parse(&render(&on)).unwrap(), on);
+        let off = render(&Config::default());
+        assert!(!off.lines().any(|l| l.starts_with("[mod_http")), "{off}");
+        for bad in [
+            "[mod_http.audit]\nhost = []\n",
+            "[mod_http.audit]\nhosts = [\"*.example.com\"]\n",
+            "[mod_http.audit]\nlocal_hosts = [\"http://nas.lan\"]\n",
+            "[mod_http.audit]\nmax_body_kib = 9000\n",
+            "[mod_http.Audit]\nhosts = []\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1485,6 +2159,62 @@ keep = {keep}
     }
 
     #[test]
+    fn spawn_limits_and_despawn_ranges_are_vanilla_when_omitted_and_validated() {
+        let def = Config::default().entities;
+        assert!(def.spawn_limits.is_default());
+        assert_eq!(def.despawn_range_hard, None);
+        assert_eq!(def.despawn_range_soft, None);
+        let rendered_default = render(&Config::default());
+        assert!(
+            !rendered_default.lines().any(|l| l.trim() == "[entities]"),
+            "{rendered_default}"
+        );
+
+        let tuned = Config::parse(&format!(
+            "{TEMPLATE}\n[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 28\n\
+             [entities.spawn_limits]\nmonster = 35\nambient = 0\nwater_ambient = 5\n"
+        ))
+        .unwrap();
+        assert_eq!(tuned.entities.despawn_range_hard, Some(80));
+        assert_eq!(tuned.entities.despawn_range_soft, Some(28));
+        assert_eq!(tuned.entities.spawn_limits.monster, Some(35));
+        assert_eq!(tuned.entities.spawn_limits.ambient, Some(0));
+        assert_eq!(tuned.entities.spawn_limits.water_ambient, Some(5));
+        assert_eq!(tuned.entities.spawn_limits.creature, None);
+        assert_eq!(tuned.entities.spawn_limits.axolotls, None);
+        assert_eq!(tuned.entities.spawn_limits.underground_water_creature, None);
+        assert_eq!(tuned.entities.spawn_limits.water_creature, None);
+        // Roundtrips through render without dropping or inventing keys.
+        assert_eq!(Config::parse(&render(&tuned)).unwrap(), tuned);
+
+        // Partial despawn overrides validate against vanilla's remaining bound (32 / 128).
+        let hard_only = Config::parse("[entities]\ndespawn_range_hard = 80\n").unwrap();
+        assert_eq!(hard_only.entities.despawn_range_hard, Some(80));
+        assert_eq!(hard_only.entities.despawn_range_soft, None);
+        let soft_only = Config::parse("[entities]\ndespawn_range_soft = 24\n").unwrap();
+        assert_eq!(soft_only.entities.despawn_range_soft, Some(24));
+        assert_eq!(soft_only.entities.despawn_range_hard, None);
+
+        for bad in [
+            "[entities.spawn_limits]\nmonster = -1\n",
+            "[entities.spawn_limits]\nmonster = 10001\n",
+            "[entities.spawn_limits]\nmonsters = 35\n",
+            "[entities.spawn_limits]\nmonster = \"35\"\n",
+            "[entities]\ndespawn_range_hard = 0\n",
+            "[entities]\ndespawn_range_soft = 0\n",
+            "[entities]\ndespawn_range_hard = 129\n",
+            "[entities]\ndespawn_range_hard = 32\n", // default soft is 32, so soft >= hard
+            "[entities]\ndespawn_range_soft = 128\n", // default hard is 128, so soft >= hard
+            "[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 80\n",
+            "[entities]\ndespawn_range_hard = 80\ndespawn_range_soft = 90\n",
+            "[entities]\ndespawn_range_hard = -10\n",
+            "[entities]\ndespawn_range = 80\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "expected error for:\n{bad}");
+        }
+    }
+
+    #[test]
     fn defaults_are_vanilla() {
         // Every typed default is what vanilla 26.3 writes for a missing key.
         let vanilla =
@@ -1566,8 +2296,24 @@ keep = {keep}
         assert!(panel("0.0.0.0:8130", false).address().is_err());
         assert!(panel("100.128.0.1:8130", false).address().is_err());
         assert!(panel("192.168.1.2:8130", false).address().is_err());
-        assert!(panel("192.168.1.2:8130", true).address().unwrap().is_some());
+        // Plain HTTP has no public-bind override: allow_public no longer opens anything, for panel or API.
+        assert!(panel("192.168.1.2:8130", true).address().is_err());
+        assert!(panel("0.0.0.0:8130", true).address().is_err());
+        let error = panel("0.0.0.0:8130", true).address().unwrap_err();
+        assert!(error.contains("plain HTTP"), "{error}");
+        assert!(error.contains("Tailscale"), "{error}");
         assert!(panel("localhost", false).address().is_err());
+
+        let api = |bind: &str, allow_public| Api {
+            bind: bind.into(),
+            token: String::new(),
+            allow_public,
+        };
+        assert!(api("127.0.0.1:8131", false).address().is_ok());
+        assert!(api("100.101.102.103:8131", true).address().is_ok());
+        assert!(api("0.0.0.0:8131", true).address().is_err());
+        assert!(api("192.168.1.2:8131", true).address().is_err());
+        assert!(api("[::]:8131", true).address().is_err());
     }
 
     #[test]
@@ -1804,8 +2550,6 @@ keep = {keep}
             "C:\\Users\\mc\\x.log",
         ] {
             for set in [
-                |c: &mut Config, p: &str| c.chat_filter.log = p.into(),
-                |c: &mut Config, p: &str| c.chat_filter.words_file = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.log = p.into(),
                 |c: &mut Config, p: &str| c.anticheat.strikes = p.into(),
             ] {
@@ -1816,7 +2560,7 @@ keep = {keep}
             }
         }
         let mut c = Config::default();
-        c.chat_filter.log = "logs/chat-filter.log".into();
+        c.anticheat.log = "logs/anticheat.log".into();
         c.anticheat.strikes = String::new();
         c.check().unwrap();
     }

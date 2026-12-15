@@ -233,3 +233,274 @@ fn a_water_potion_with_custom_effects_does_not_douse_fire() {
     throw(&mut game, &water);
     assert!(!lit(&game), "plain water puts the campfire out");
 }
+
+/// `AreaEffectCloud.serverTick` takes its victims through
+/// `getEntitiesOfClass(LivingEntity, box)`, which skips spectators
+/// (`EntitySelector.NO_SPECTATORS`): a spectator in a lingering cloud gets
+/// none of its effect and leaves its radius to `radiusPerTick` alone, while a
+/// survival player in the same spot is dosed and costs it `radiusOnUse`.
+#[test]
+#[ignore = "daily"]
+fn a_lingering_cloud_skips_a_spectator() {
+    use horizon_client::command::args::GameMode;
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    game.mode = GameMode::Spectator;
+    let stack =
+        ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:night_vision");
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    assert_eq!(game.breath_clouds.len(), 1, "the lingering cloud");
+    let radius = |game: &Game<'_>| game.breath_clouds[0].radius;
+    let shrink = game.breath_clouds[0]
+        .potion
+        .as_ref()
+        .unwrap()
+        .radius_per_tick;
+    let start = radius(&game);
+    // The first dose falls at age 10, the end of the cloud's wait.
+    for _ in 0..LINGERING_WAIT {
+        game.tick_potion_clouds();
+    }
+    assert!(
+        game.potions.effects.get("night_vision").is_none(),
+        "a spectator gets no effect"
+    );
+    assert!(
+        game.breath_clouds[0]
+            .potion
+            .as_ref()
+            .unwrap()
+            .victims
+            .is_empty(),
+        "a spectator takes no reapplication slot"
+    );
+    // Waiting, it keeps its radius; age 10 is its first tick of `radiusPerTick`.
+    let ticked = start + shrink;
+    assert!(
+        (radius(&game) - ticked).abs() < 1.0e-4,
+        "only radiusPerTick, not radiusOnUse: {} vs {ticked}",
+        radius(&game)
+    );
+    // The same player in survival is dosed at the next five-tick mark.
+    game.mode = GameMode::Survival;
+    let before = radius(&game);
+    for _ in 0..5 {
+        game.tick_potion_clouds();
+    }
+    assert!(
+        game.potions.effects.get("night_vision").is_some(),
+        "a survival player is dosed"
+    );
+    assert!(
+        (radius(&game) - (before + shrink * 5.0 - 0.5)).abs() < 1.0e-4,
+        "and the dose costs radiusOnUse: {} vs {}",
+        radius(&game),
+        before + shrink * 5.0 - 0.5
+    );
+}
+
+/// `AreaEffectCloud.serverTick` takes a victim only when at least one of
+/// its effects `canBeAffected` it: a player none of the cloud's effects can
+/// affect (here a mod denies the cloud's effect for the player) standing in
+/// a lingering cloud takes no victim slot and costs no `radiusOnUse`, while
+/// an affectable mob in the same cloud is dosed and costs it.
+#[test]
+#[ignore = "daily"]
+fn a_lingering_cloud_skips_a_player_no_effect_can_affect() {
+    use mod_api::{EffectApplicable, Hooks, MobEffectApplicableEvent, ModEntry, ServerHost};
+
+    struct DenyPlayer(i32);
+    #[mod_api::__subscriptions]
+    impl Hooks for DenyPlayer {
+        fn mob_effect_applicable(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut MobEffectApplicableEvent,
+        ) -> Option<EffectApplicable> {
+            (event.entity.entity().id() == self.0 as u32).then_some(EffectApplicable::Deny)
+        }
+    }
+
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    game.mode = horizon_client::command::args::GameMode::Survival;
+    let stack =
+        ItemStack::new("minecraft:lingering_potion", 1).with_potion("minecraft:night_vision");
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    assert_eq!(game.breath_clouds.len(), 1, "the lingering cloud");
+    let radius = |game: &Game<'_>| game.breath_clouds[0].radius;
+    let shrink = game.breath_clouds[0]
+        .potion
+        .as_ref()
+        .unwrap()
+        .radius_per_tick;
+    let start = radius(&game);
+    let kind = game
+        .res
+        .mob_types()
+        .get("minecraft:zombie")
+        .unwrap()
+        .clone();
+    game.mobs
+        .push(Mob::new(9001, kind, Vec3::new(1.5, 64.0, 0.5), 0.0));
+    let player_id = game.player.as_ref().unwrap().entity_id;
+    let mods: mod_api::Mods = vec![ModEntry::new(
+        "deny-cloud-player",
+        Box::new(DenyPlayer(player_id)),
+    )]
+    .into();
+    // The first dose falls at age 10, the end of the cloud's wait.
+    mod_platform::testing::with_mods(mods, || {
+        for _ in 0..LINGERING_WAIT {
+            game.tick_potion_clouds();
+        }
+    });
+    assert!(
+        game.potions.effects.get("night_vision").is_none(),
+        "the denied player gets no effect"
+    );
+    assert!(
+        game.mobs[0].has_effect(mob_effect_id("night_vision").unwrap()),
+        "the mob is dosed"
+    );
+    let victims = &game.breath_clouds[0].potion.as_ref().unwrap().victims;
+    assert_eq!(victims.len(), 1, "only one victim takes a reapplication slot");
+    assert!(
+        matches!(victims[0].0, Victim::Mob(9001)),
+        "the mob is the victim, not the denied player"
+    );
+    // Age 10 is the cloud's first tick of `radiusPerTick`, and the mob's
+    // dose costs `radiusOnUse`; the denied player costs nothing.
+    let ticked = start + shrink - 0.5;
+    assert!(
+        (radius(&game) - ticked).abs() < 1.0e-4,
+        "only the mob's dose costs radiusOnUse: {} vs {ticked}",
+        radius(&game)
+    );
+}
+
+/// A stack whose `custom_effects` carry `MobEffectInstance.Details`' flags:
+/// `(effect, duration, [(flag, value)])`, each flag a byte as `/give` writes it.
+fn with_flagged_effects(mut stack: ItemStack, effects: &[(&str, i32, &[(&str, i8)])]) -> ItemStack {
+    let list = effects
+        .iter()
+        .map(|(id, duration, flags)| {
+            let mut tag = Tag::compound([
+                ("id", Tag::String(format!("minecraft:{id}").as_str().into())),
+                ("duration", Tag::Int(*duration)),
+            ]);
+            if let Tag::Compound(map) = &mut tag {
+                for (flag, value) in *flags {
+                    map.insert((*flag).into(), Tag::Byte(*value));
+                }
+            }
+            tag
+        })
+        .collect();
+    stack
+        .data_mut()
+        .potion_extra
+        .push(("custom_effects".into(), Tag::List(list)));
+    stack
+}
+
+/// The player's `(ambient, show_particles, show_icon, duration)` for an effect.
+fn flags(game: &Game<'_>, id: &str) -> Option<(bool, bool, bool, i32)> {
+    game.potions
+        .effects
+        .get(id)
+        .map(|e| (e.ambient, e.visible, e.show_icon, e.duration))
+}
+
+/// `PotionContents.onConsume` adds each custom effect as `withScaledDuration`'s copy, so a
+/// drunk potion keeps the flags `MobEffectInstance.Details.MAP_CODEC` read: `show_icon`
+/// follows `show_particles` when absent, and an explicit one stands apart from it (#20816).
+#[test]
+#[ignore = "daily"]
+fn a_drunk_potion_keeps_its_custom_effects_flags() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let stack = with_flagged_effects(
+        ItemStack::new("minecraft:potion", 1),
+        &[
+            ("speed", 600, &[("show_particles", 0)]),
+            ("haste", 600, &[("ambient", 1), ("show_icon", 0)]),
+            ("jump_boost", 600, &[]),
+        ],
+    );
+    assert!(game.finish_drinking(0, &stack));
+    assert_eq!(flags(&game, "speed"), Some((false, false, false, 600)));
+    assert_eq!(flags(&game, "haste"), Some((true, true, false, 600)));
+    assert_eq!(flags(&game, "jump_boost"), Some((false, true, true, 600)));
+}
+
+/// `Arrow.doPostHurtEffects` gives `PotionContents.forEachEffect`'s scaled copies: a tipped
+/// arrow's custom effect lasts an eighth and keeps its ambient, particle and icon flags.
+#[test]
+#[ignore = "daily"]
+fn a_tipped_arrow_keeps_its_custom_effects_flags() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let mut arrow = Projectile::new(
+        ProjectileKind::Arrow {
+            base_damage: 2.0,
+            critical: false,
+            effect: None,
+        },
+        Vec3::new(0.5, 65.0, 0.5),
+        None,
+    );
+    arrow.arrow.as_mut().unwrap().pickup_item = with_flagged_effects(
+        ItemStack::new("minecraft:tipped_arrow", 1),
+        &[("speed", 800, &[("ambient", 1), ("show_particles", 0)])],
+    );
+    game.arrow_post_hurt_effects(&arrow, Who::Player);
+    assert_eq!(flags(&game, "speed"), Some((true, false, false, 100)));
+}
+
+/// `ThrownSplashPotion.onHitAsPotion` builds `new MobEffectInstance(effect, duration,
+/// amplifier, ambient, visible)`: ambient and particles are kept, and the icon shows exactly
+/// when the particles do, whatever `show_icon` the stack says.
+#[test]
+#[ignore = "daily"]
+fn a_splash_potion_keeps_ambient_and_particles_and_ties_the_icon_to_them() {
+    let mut resources = None;
+    let mut game = player_game(&mut resources);
+    let stack = with_flagged_effects(
+        ItemStack::new("minecraft:splash_potion", 1),
+        &[
+            ("speed", 900, &[("show_particles", 0), ("show_icon", 1)]),
+            ("haste", 900, &[("ambient", 1), ("show_icon", 0)]),
+        ],
+    );
+    game.splash(
+        &stack,
+        Vec3::new(0.5, 64.0, 0.5),
+        None,
+        None,
+        0,
+        &PotionOwner::default(),
+        true,
+        Vec3::ZERO,
+    );
+    assert_eq!(flags(&game, "speed"), Some((false, false, false, 900)));
+    assert_eq!(flags(&game, "haste"), Some((true, true, true, 900)));
+}

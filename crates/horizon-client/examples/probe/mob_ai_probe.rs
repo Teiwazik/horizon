@@ -22,6 +22,7 @@ use horizon_client::{
         Mob, MobData, MobEvent, MobTypes, MobWorld, PlayerView, Seen, Species, Who,
         control::Operation, seen_grid::SeenGrid, spawning::LocalDifficulty,
     },
+    settings::{SOUND_SOURCES, sound_source},
     world::World,
 };
 use horizon_core::{
@@ -232,6 +233,7 @@ fn goal_name(m: &Mob, name: &str) -> String {
         "FollowParent" => "FollowParentGoal",
         "MeleeAttack" => match m.species() {
             Species::Zombie | Species::Husk | Species::ZombieVillager => "ZombieAttackGoal",
+            Species::PolarBear => "PolarBearMeleeAttackGoal",
             _ => "MeleeAttackGoal",
         },
         "MoveThroughVillage" => "MoveThroughVillageGoal",
@@ -458,8 +460,15 @@ struct Host<'a> {
     types: &'a MobTypes,
     created: &'a mut i64,
     spawning: bool,
+    /// The scenario's player, its one player in the level.
+    players: Vec<(Vec3, bool)>,
+    /// Its eyes, unless it spectates.
+    player_eyes: Vec<[f64; 3]>,
 }
 impl HeartHost for Host<'_> {
+    fn players(&self) -> &[(Vec3, bool)] {
+        &self.players
+    }
     fn mob(&self, id: u32) -> Option<&Mob> {
         self.mobs
             .iter()
@@ -499,6 +508,9 @@ impl HeartHost for Host<'_> {
     }
     fn spawning_monsters(&self) -> bool {
         self.spawning
+    }
+    fn player_eyes(&self) -> &[[f64; 3]] {
+        &self.player_eyes
     }
 }
 /// A scenario's beehives as `BeehiveBlockEntity.serverTick` sees the level:
@@ -660,6 +672,12 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     }
 }
 
+/// The armadillo scenarios run NoAI, so its brain never ticks: the default
+/// activity stays and no memory is ever set, which is what the oracle prints.
+fn armadillo_brain(m: &Mob) -> Option<(String, String)> {
+    (m.species() == Species::Armadillo && m.no_ai).then(|| ("core|idle".to_string(), String::new()))
+}
+
 /// `player_down`: the scenario's player is no valid target (creative, or
 /// killed this tick).
 fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i64) {
@@ -767,7 +785,8 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let brain = horizon_client::mobs::villager_brain::describe(m)
         .or_else(|| horizon_client::mobs::warden_brain::describe(m))
         .or_else(|| horizon_client::mobs::monster_brain::describe(m))
-        .or_else(|| horizon_client::mobs::animal_brain::describe(m));
+        .or_else(|| horizon_client::mobs::animal_brain::describe(m))
+        .or_else(|| armadillo_brain(m));
     if let Some((acts, mem)) = brain {
         let _ = write!(out, "\tact {acts}\tmem {mem}");
     }
@@ -938,7 +957,12 @@ pub fn main() -> horizon_client::Result<()> {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
-        const R: i32 = 4;
+        // The oracle forces the origin±4 square (FORCED tickets at level 31);
+        // ticket propagation keeps the next two rings FULL (32, 33), which is
+        // the set `hasChunkAt` accepts a random teleport into. Loading only
+        // ±4 rejected teleports the oracle accepts; loading around the mob
+        // accepted ones into chunks the oracle never loads.
+        const R: i32 = 6;
         for cz in ocz - R..=ocz + R {
             for cx in ocx - R..=ocx + R {
                 let mut chunk = Chunk::empty(cx, cz);
@@ -1081,6 +1105,11 @@ pub fn main() -> horizon_client::Result<()> {
                     // Set once the brain exists (below).
                     x if x.starts_with("cooldown=") => {}
                     "dead" => m.health = 0.0,
+                    // An armadillo's state (Armadillo.switchToState).
+                    x if x.starts_with("state=") => horizon_client::mobs::armadillo::set_state(
+                        &mut m,
+                        horizon_client::mobs::armadillo::state_by_name(Some(&x[6..])),
+                    ),
                     // effect=<name>:<amplifier>, never running out.
                     x if x.starts_with("effect=") => {
                         let (name, amp) = x[7..].split_once(':').unwrap();
@@ -1109,6 +1138,11 @@ pub fn main() -> horizon_client::Result<()> {
             if m.species() == Species::Bee {
                 // The oracle draws the constructor's cooldowns again once seeded.
                 horizon_client::mobs::bee::draw_cooldowns(&mut m);
+            }
+            if m.species() == Species::Armadillo {
+                // The oracle delays the brain's sensors again with the seeded
+                // random, in BRAIN_PROVIDER order.
+                horizon_client::mobs::armadillo::delay_sensors(&mut m);
             }
             if horizon_client::mobs::monster_brain::has_brain(m.species()) {
                 // The oracle delays the sensors again with the seeded random
@@ -1154,6 +1188,7 @@ pub fn main() -> horizon_client::Result<()> {
                 ),
                 eye: [p[0], p[1] + f64::from(1.62_f32), p[2]],
                 alive: true,
+                health: 20.0,
                 invulnerable: false,
                 creative: s.creative,
                 sneaking: false,
@@ -1172,6 +1207,7 @@ pub fn main() -> horizon_client::Result<()> {
                 gold_armor: false,
                 hurt_by: None,
                 last_hurt: None,
+                team: None,
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 sprinting: false,
@@ -1216,6 +1252,7 @@ pub fn main() -> horizon_client::Result<()> {
                     fluid_tables: &motion.fluids,
                     attributes: &motion.attributes,
                     movement: &motion.blocks,
+                    climbing: &motion.climbing,
                     collision: &collision,
                     suffocation: &suffocation,
                     data: &data,
@@ -1228,6 +1265,7 @@ pub fn main() -> horizon_client::Result<()> {
                     others: $snapshot,
                     live_mobs: None,
                     dragon: None,
+                    armor_stands: &[],
                     leash_boats: &[],
                     who_lookup: None,
                     foreign: None,
@@ -1240,6 +1278,7 @@ pub fn main() -> horizon_client::Result<()> {
                     others_solid: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
+                    entity_tags: None,
                     game_time: world.game_time,
                     day_time: world.day_time,
                     raining: s.rain,
@@ -1250,6 +1289,7 @@ pub fn main() -> horizon_client::Result<()> {
                     biomes: &biomes,
                     mob_griefing: true,
                     universal_anger: false,
+                    pvp: false,
                     mob_drops: true,
                     max_entity_cramming: 24,
                     difficulty: LocalDifficulty::new(s.difficulty, world.day_time, 0, 0.0),
@@ -1264,6 +1304,7 @@ pub fn main() -> horizon_client::Result<()> {
                     asks_animal_tame: false,
                     asks_living_destroy_block: false,
                     asks_baby_spawn: false,
+                    asks_is_ladder: false,
                     border: None,
                     section_writer: None,
                 }
@@ -1348,6 +1389,12 @@ pub fn main() -> horizon_client::Result<()> {
                             types: &types,
                             created: &mut created,
                             spawning: s.spawning,
+                            players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                            player_eyes: player
+                                .iter()
+                                .filter(|p| !p.spectator)
+                                .map(|p| p.eye)
+                                .collect(),
                         };
                         creaking_heart::creaking_hurt(
                             h,
@@ -1611,6 +1658,12 @@ pub fn main() -> horizon_client::Result<()> {
                     types: &types,
                     created: &mut created,
                     spawning: s.spawning,
+                    players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                    player_eyes: player
+                        .iter()
+                        .filter(|p| !p.spectator)
+                        .map(|p| p.eye)
+                        .collect(),
                 };
                 creaking_heart::server_tick(
                     h,
@@ -1703,6 +1756,13 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                 }
             }
+            // `ServerEntity.sendChanges` (`ChunkMap.tick`) after the entity
+            // ticks, as production runs it after the creature phase: the
+            // shared invisibility flag follows the effects only now, so a
+            // goal next tick reads the flag as of this sync.
+            for m in &mut mobs {
+                horizon_client::mobs::ai::update_data_before_sync(m);
+            }
             mobs.extend(born);
             mobs.extend(added);
             for e in &heart_events {
@@ -1734,28 +1794,44 @@ pub fn main() -> horizon_client::Result<()> {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
             }
             for e in &events {
-                if let MobEvent::Sound(name, _, volume, pitch) = e {
+                // Each sound with the `SoundSource` its packet carries: the
+                // name table's for a plain sound, else the one it names.
+                let sound = match e {
+                    MobEvent::Sound(name, _, volume, pitch) => {
+                        let id = format!("minecraft:{name}");
+                        Some((sound_source(&id), id, *volume, *pitch))
+                    }
+                    MobEvent::SourcedSound(name, source, _, volume, pitch) => {
+                        Some((source.index(), format!("minecraft:{name}"), *volume, *pitch))
+                    }
+                    MobEvent::BoundSound {
+                        sound,
+                        source,
+                        volume,
+                        pitch,
+                        ..
+                    } => Some((
+                        source.index(),
+                        format!("minecraft:{sound}"),
+                        *volume,
+                        *pitch,
+                    )),
+                    MobEvent::SoundId(name, _, volume, pitch) => {
+                        Some((sound_source(name), name.clone(), *volume, *pitch))
+                    }
+                    MobEvent::SourcedSoundId(name, source, _, volume, pitch) => {
+                        Some((source.index(), name.clone(), *volume, *pitch))
+                    }
+                    _ => None,
+                };
+                if let Some((source, id, volume, pitch)) = sound {
                     let _ = writeln!(
                         out,
-                        "{t} sound minecraft:{name} {} {}",
-                        f(*volume),
-                        f(*pitch)
+                        "{t} sound {id} {} {} {}",
+                        f(volume),
+                        f(pitch),
+                        SOUND_SOURCES[source]
                     );
-                } else if let MobEvent::BoundSound {
-                    sound,
-                    volume,
-                    pitch,
-                    ..
-                } = e
-                {
-                    let _ = writeln!(
-                        out,
-                        "{t} sound minecraft:{sound} {} {}",
-                        f(*volume),
-                        f(*pitch)
-                    );
-                } else if let MobEvent::SoundId(name, _, volume, pitch) = e {
-                    let _ = writeln!(out, "{t} sound {name} {} {}", f(*volume), f(*pitch));
                 } else if player_hurt(player.as_ref(), e) {
                     // The oracle's survival player, healed and made hurtable every tick,
                     // takes the damage (LivingEntity.playHurtSound).
@@ -1766,7 +1842,7 @@ pub fn main() -> horizon_client::Result<()> {
                     };
                     let _ = writeln!(
                         out,
-                        "{t} sound minecraft:entity.player.{sound} 3f800000 3f800000"
+                        "{t} sound minecraft:entity.player.{sound} 3f800000 3f800000 player"
                     );
                 }
             }

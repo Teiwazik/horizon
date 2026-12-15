@@ -47,6 +47,18 @@ enum OnTick {
     Remove(u32),
     /// From this row's callback, take the named row off its vehicle.
     Dismount(u32),
+    /// From this row's callback, queue the named row's removal, and arm
+    /// [`OnTick::Explode`] for the next row's callback.
+    RemoveThenExplode(u32),
+    /// From this row's callback, set off a blast, whose end runs the removal
+    /// sweep inside the walk.
+    Explode,
+    /// From this row's callback, send the named row's tree to the Nether,
+    /// recording whether the call answered true.
+    TeleportAcross(u32, Arc<Mutex<Option<bool>>>),
+    /// From the first named row's callback, queue the second named row's
+    /// removal; other rows' callbacks leave it armed.
+    RemoveWhen(u32, u32),
 }
 
 /// The fixture part: `test:counter` of the acceptance matrix. It carries no
@@ -88,6 +100,35 @@ impl EntityPart for Counter {
             }
             OnTick::Dismount(id) => {
                 assert!(other(id).stop_riding(host));
+            }
+            OnTick::RemoveThenExplode(id) => {
+                assert!(other(id).discard(host));
+                *self.action.lock().unwrap() = OnTick::Explode;
+            }
+            OnTick::Explode => {
+                let level = event.entity.level(host).unwrap();
+                let none = mod_api::ExplosionInteraction::None;
+                let settings = mod_api::ExplosionSettings::default();
+                let blast = [8.5, 64.0, 8.5];
+                level
+                    .explode(host, None, blast, 1.0, false, none, settings)
+                    .unwrap();
+            }
+            OnTick::TeleportAcross(id, answered) => {
+                let moved = other(id).teleport_to_level(
+                    host,
+                    "minecraft:the_nether",
+                    [8.5, 100.0, 8.5],
+                    None,
+                );
+                *answered.lock().unwrap() = Some(moved);
+            }
+            OnTick::RemoveWhen(on, victim) => {
+                if on == event.entity.id() {
+                    assert!(other(victim).discard(host));
+                } else {
+                    *self.action.lock().unwrap() = OnTick::RemoveWhen(on, victim);
+                }
             }
         }
         self.events
@@ -253,6 +294,7 @@ fn record_at(type_key: &str, uuid: [i32; 4], at: [f64; 3], riders: Vec<Tag>) -> 
             payload_bytes: Vec::new(),
         },
         passengers: Vec::new(),
+        base: Default::default(),
     }
     .to_tag();
     if let (Tag::Compound(map), false) = (&mut tag, riders.is_empty()) {
@@ -465,6 +507,165 @@ fn a_listener_discarded_row_gets_no_callback() {
                 .contains(&crate::game::commands::Target::General(second))
         );
         assert_eq!(counter(game, second), 0, "no callback ran for it");
+    });
+}
+
+/// A discarded row is gone once the removal sweep runs (horizon-rust/horizon#21592):
+/// out of the rows the natural mob cap counts, its handle stale, no record
+/// saved with its chunk, and nothing ticks.
+#[test]
+#[ignore = "daily"]
+fn a_discarded_row_leaves_at_the_sweep() {
+    with_counter(|game, l| {
+        let id = seeded_row(game, [1, 2, 3, 4], 0);
+        assert!(game.entity(id).unwrap().discard(game));
+        game.native_removals_flush();
+        assert!(game.persist.removals.is_empty());
+        assert!(row_ids(game).is_empty(), "the cap counts no row");
+        assert!(game.entity(id).is_none());
+        assert!(COUNTER.get(game, Holder::Entity(id)).is_err());
+        assert!(game.persist.uuids.get(&id).is_none());
+        let chunks = game.entity_chunks(&HashSet::from([(0, 0)]), true);
+        assert!(chunks.iter().all(|(_, records)| records.is_empty()));
+        tick(game);
+        assert!(l.trace.lock().unwrap().is_empty(), "nothing ticked");
+    });
+}
+
+/// A general row riding a discarded row gets off at the discard: after the
+/// sweep it ticks as a root and saves with its chunk.
+#[test]
+#[ignore = "daily"]
+fn a_discarded_vehicles_general_rider_walks_and_saves_as_a_root() {
+    with_counter(|game, l| {
+        let rider = record_at("mymod:robot", [5, 6, 7, 8], [0.5, 64.0, 0.5], Vec::new());
+        let root = spawn_tree(game, [1, 2, 3, 4], [0.5, 64.0, 0.5], vec![rider]);
+        let rider = row_ids(game)[1];
+        assert!(game.entity(root).unwrap().discard(game));
+        game.native_removals_flush();
+        assert_eq!(row_ids(game), [rider]);
+        tick(game);
+        assert_eq!(*l.trace.lock().unwrap(), [rider]);
+        let chunks = game.entity_chunks(&HashSet::from([(0, 0)]), true);
+        let records: Vec<_> = chunks.into_iter().flat_map(|(_, r)| r).collect();
+        assert_eq!(records.len(), 1, "the rider saves as its own root");
+    });
+}
+
+/// A sweep set off from inside the walk (here a later row's blast) leaves
+/// the discarded row queued: the walk, which reads rows by place, neither
+/// panics nor skips a row, and a later sweep takes it out.
+#[test]
+#[ignore = "daily"]
+fn a_sweep_inside_the_walk_defers_the_row_until_after_it() {
+    with_counter(|game, l| {
+        let first = seeded_row(game, [1, 2, 3, 4], 0);
+        let second = seeded_row(game, [5, 6, 7, 8], 0);
+        let third = seeded_row(game, [9, 9, 9, 9], 0);
+        let fourth = seeded_row(game, [3, 3, 3, 3], 0);
+        // The blast needs its chunk loaded.
+        if !game.world.chunks.contains_key(&(0, 0)) {
+            let chunk = horizon_client::chunk::Chunk::empty(0, 0);
+            game.world.chunks.insert((0, 0), Arc::new(chunk));
+        }
+        *l.action.lock().unwrap() = OnTick::RemoveThenExplode(third);
+        tick(game);
+        assert_eq!(*l.trace.lock().unwrap(), [first, second, fourth]);
+        assert_eq!(row_ids(game), [first, second, third, fourth]);
+        game.native_removals_flush();
+        assert_eq!(row_ids(game), [first, second, fourth]);
+    });
+}
+
+/// A general rider gets off at its vehicle's discard, before any sweep:
+/// vanilla's `setRemoved` stops every passenger riding straight away, so
+/// the rider is a root again while the discarded row still waits in the
+/// list, and it ticks as a root in that same pass instead of missing it.
+#[test]
+#[ignore = "daily"]
+fn a_general_rider_gets_off_at_the_discard_before_the_sweep() {
+    with_counter(|game, l| {
+        let rider = record_at("mymod:robot", [5, 6, 7, 8], [0.5, 64.0, 0.5], Vec::new());
+        let root = spawn_tree(game, [1, 2, 3, 4], [0.5, 64.0, 0.5], vec![rider]);
+        let rider = row_ids(game)[1];
+        assert!(game.entity(root).unwrap().discard(game));
+        // No sweep has run: the discarded row is still listed, its removal
+        // queued, and the rider already rides nothing.
+        assert_eq!(row_ids(game), [root, rider]);
+        assert_eq!(
+            game.resident_entities.general.rows[1].mount, None,
+            "the rider got off at the discard"
+        );
+        tick(game);
+        assert_eq!(*l.trace.lock().unwrap(), [rider], "it ticked as a root");
+    });
+}
+
+/// A rider that discards its vehicle from its own callback advances
+/// exactly once: it gets off at the discard, and the root walk reaching
+/// its place afterwards does not tick it again as the root it now is.
+#[test]
+#[ignore = "daily"]
+fn a_rider_discarding_its_vehicle_advances_exactly_once() {
+    with_counter(|game, l| {
+        let rider = record_at("mymod:robot", [5, 6, 7, 8], [0.5, 64.0, 0.5], Vec::new());
+        let root = spawn_tree(game, [1, 2, 3, 4], [0.5, 64.0, 0.5], vec![rider]);
+        let rider = row_ids(game)[1];
+        *l.action.lock().unwrap() = OnTick::RemoveWhen(rider, root);
+        tick(game);
+        assert_eq!(*l.trace.lock().unwrap(), [root, rider]);
+        assert_eq!(counter(game, rider), 1, "the rider advanced once");
+        assert_eq!(
+            game.resident_entities.general.rows[1].mount, None,
+            "the rider got off at the discard"
+        );
+    });
+}
+
+/// A vehicle that discards itself before its rider is processed: the
+/// rider gets off at the discard and still ticks once in that pass, as a
+/// root when the walk reaches it.
+#[test]
+#[ignore = "daily"]
+fn a_rider_whose_vehicle_discards_itself_still_ticks_once() {
+    with_counter(|game, l| {
+        let rider = record_at("mymod:robot", [5, 6, 7, 8], [0.5, 64.0, 0.5], Vec::new());
+        let root = spawn_tree(game, [1, 2, 3, 4], [0.5, 64.0, 0.5], vec![rider]);
+        let rider = row_ids(game)[1];
+        *l.action.lock().unwrap() = OnTick::Remove(root);
+        tick(game);
+        assert_eq!(*l.trace.lock().unwrap(), [root, rider]);
+        assert_eq!(counter(game, rider), 1, "the rider advanced once");
+        assert_eq!(
+            game.resident_entities.general.rows[1].mount, None,
+            "the rider got off at the discard"
+        );
+    });
+}
+
+/// A cross-level tree teleport from inside the walk refuses instead of
+/// shrinking the rows under it: the call answers false, every row stays
+/// and ticks, and the same teleport succeeds once the walk is over.
+#[test]
+#[ignore = "daily"]
+fn a_cross_level_teleport_inside_the_walk_refuses_until_after_it() {
+    with_counter(|game, l| {
+        let first = seeded_row(game, [1, 2, 3, 4], 0);
+        let rider = record_at("mymod:robot", [9, 9, 9, 9], [0.5, 64.0, 0.5], Vec::new());
+        let root = spawn_tree(game, [5, 6, 7, 8], [0.5, 64.0, 0.5], vec![rider]);
+        let rider = row_ids(game)[2];
+        let answered = Arc::new(Mutex::new(None));
+        *l.action.lock().unwrap() = OnTick::TeleportAcross(root, answered.clone());
+        tick(game);
+        assert_eq!(*answered.lock().unwrap(), Some(false), "the call refused");
+        assert_eq!(row_ids(game), [first, root, rider], "nothing moved");
+        assert_eq!(*l.trace.lock().unwrap(), [first, root, rider]);
+        assert!(
+            game.teleport_general_tree_across(root, crate::game::Dim::Nether, [8.5, 100.0, 8.5])
+                .unwrap(),
+            "the same teleport succeeds after the walk"
+        );
+        assert_eq!(row_ids(game), [first]);
     });
 }
 

@@ -39,25 +39,50 @@ fn observed_overlay_id(overlays: &[(bool, &'static str)]) -> Option<&'static str
 }
 
 impl Game<'_> {
-    pub(super) fn observed_screen_view(&self) -> Option<ScreenView<'_>> {
-        let book = self.book.as_ref().map(super::books::BookScreen::id);
-        let overlay = observed_overlay_id(&[
+    fn modal_screen_id(&self) -> Option<&'static str> {
+        observed_overlay_id(&[
             (self.command_prompt.is_some(), "command_prompt"),
             (self.link_prompt.is_some(), "link_prompt"),
             (self.code_of_conduct.is_some(), "code_of_conduct"),
             (self.server_packs.prompt.is_some(), "server_pack_prompt"),
             (self.dialog_open(), "dialog"),
-            (book.is_some(), book.unwrap_or("book_view")),
-            (self.sign_edit.is_some(), "sign_editor"),
-        ]);
-        let Some(id) = overlay else {
-            return self.screen_view_now();
-        };
-        let renderer = self.renderer.as_ref()?;
-        let batch = HudBatch::new(
-            [renderer.config.width, renderer.config.height],
-            self.settings.gui_scale_inputs(),
-        );
+        ])
+    }
+
+    fn observed_prefix_screen_id(&self) -> Option<&'static str> {
+        self.modal_screen_id().or_else(|| {
+            let book = self.book.as_ref().map(super::books::BookScreen::id);
+            observed_overlay_id(&[
+                (book.is_some(), book.unwrap_or("book_view")),
+                (self.sign_edit.is_some(), "sign_editor"),
+            ])
+        })
+    }
+
+    /// Classify the live screen without constructing a render/input view.
+    pub(super) fn current_screen_parts(&self) -> Option<(&'static str, Option<&str>)> {
+        if let Some(id) = self.observed_prefix_screen_id() {
+            return Some((id, None));
+        }
+        if self.remote_screen_up() {
+            return None;
+        }
+        let screen = self.screen;
+        if screen != Screen::Playing {
+            return Some((screen.id(), self.screen_menu_name(screen)));
+        }
+        self.title.as_ref().map(|title| (title.mode.id(), None))
+    }
+
+    pub(super) fn observed_screen_view(&self) -> Option<ScreenView<'_>> {
+        match self.modal_screen_id() {
+            Some(id) => self.observed_overlay_view(id),
+            None => self.screen_view_now(),
+        }
+    }
+
+    fn observed_overlay_view(&self, id: &'static str) -> Option<ScreenView<'static>> {
+        let batch = self.gui_batch()?;
         Some(ScreenView::from(mod_api::__private::built::ScreenView {
             id,
             menu: None,
@@ -140,9 +165,53 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
+        let abandoning_menu =
+            leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
         self.screen = screen;
+        if leaving_mod_screen {
+            self.native_mod_screen = None;
+            self.native_mod_screen_menu = None;
+        }
+        if leaving_mod_screen || owner.is_some() {
+            // The mod screen is removed, or a new mod screen takes
+            // ownership (`ModScreen` replacing a shown one): the menu
+            // detached for the old screen at a server close drops with
+            // it, so the new screen cannot inherit it. The hooks already
+            // ran, with the snapshot still serving their views.
+            self.mod_screen_detached_menu = None;
+        }
+        if abandoning_menu {
+            self.close_container();
+        }
+        if screen == Screen::Playing {
+            // `Gui.setScreen(null)`: `SoundManager.resume` (the grab below
+            // is its other half). A non-null screen never resumes here, so
+            // a pausing screen swapped for a non-pausing one stays paused.
+            self.audio.resume();
+            // `pause` still holds the value the last redraw computed: a
+            // screen closed before its first paused sound tick would leave
+            // `pause != sound_paused`, and the next tick's rising edge would
+            // pause again with no later resume. Vanilla's rising-edge check
+            // runs after the close, when the pause has already fallen.
+            self.sound_paused = self.pause;
+        }
         if let Some(owner) = owner {
             self.native_mod_screen = Some(owner.to_owned());
+        }
+        let had_grab = self.native_screen_pointer.grab;
+        self.native_screen_pointer.screen_changed(screen);
+        if had_grab && !matches!(screen, Screen::Mod | Screen::Playing) {
+            // Another screen replaced a grabbing mod screen: it takes a free pointer.
+            self.capture(false);
+        } else if had_grab
+            && screen == Screen::Playing
+            && self.captured
+            && !cfg!(target_os = "macos")
+        {
+            // Back to the world with the pointer still grabbed: `capture(true)` sees it held
+            // and skips MouseHandler.grabMouse's KeyMapping.setAll, so restore the keys here.
+            self.restore_held_keys();
         }
         if screen == Screen::Mod {
             self.keys.clear();
@@ -195,14 +264,22 @@ impl Game<'_> {
         let none = screen == Screen::Playing;
         ScreenView::from(mod_api::__private::built::ScreenView {
             id: screen.id(),
-            menu: self.remote_menu_type().filter(|m| !none && !m.is_empty()),
+            menu: self.screen_menu_name(screen),
             title: self
                 .remote
                 .as_ref()
                 .and_then(|r| r.menu_title_snapshot())
+                .or_else(|| {
+                    self.detached_menu()
+                        .and_then(|detached| detached.title_snapshot.as_deref())
+                })
                 .filter(|_| !none),
             rect,
-            slots: if none { 0 } else { self.slot_count() },
+            slots: if none || screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -279,9 +356,17 @@ impl Game<'_> {
 
     /// What `observe_screen` compares with the last frame's.
     fn observed_now(&self) -> Option<ObservedScreen> {
-        // Only the title's screens and the overlays show over `Screen::Playing`.
-        self.observed_screen_view()
-            .map(|view| self.observe_view(view))
+        // Opening, Init and Closing already used these overlay identities and
+        // whole-window bounds. Only the presentation hooks use the editor IDs.
+        let overlay = self
+            .modal_screen_id()
+            .or_else(|| self.book.as_ref().map(super::books::BookScreen::id))
+            .or_else(|| self.sign_edit.is_some().then_some("sign_editor"));
+        let view = match overlay {
+            Some(id) => self.observed_overlay_view(id),
+            None => self.screen_view_now(),
+        };
+        view.map(|view| self.observe_view(view))
     }
 
     fn observe_view(&self, view: ScreenView<'_>) -> ObservedScreen {
@@ -289,9 +374,15 @@ impl Game<'_> {
             id: view.id,
             overlay: self.screen == Screen::Playing,
             menu: view.menu.map(str::to_owned),
-            title: view
-                .title
-                .and_then(|_| self.remote.as_ref()?.shared_menu_title_snapshot()),
+            title: view.title.and_then(|_| {
+                self.remote
+                    .as_ref()
+                    .and_then(|r| r.shared_menu_title_snapshot())
+                    .or_else(|| {
+                        self.detached_menu()
+                            .and_then(|detached| detached.title_snapshot.clone())
+                    })
+            }),
             rect: view.rect,
             slots: view.slots,
             mouse: view.mouse,
@@ -504,7 +595,7 @@ fn shake_pose(shake: Shake) -> glam::Mat4 {
         * glam::Mat4::from_rotation_y(shake.yaw.to_radians())
 }
 
-/// The mod screen open on this client: the block it is for, the key its
+/// The mod screen open on this client: its block if it has one, the key its
 /// slots are under, the window id of its menu, the menu's data slots as
 /// the server sent them, and what the server sent before the menu opened
 /// (`horizon:menu_extra`), when it did.
@@ -512,7 +603,7 @@ pub(super) struct OpenNativeScreen {
     pub(super) layout_revision: u64,
     key: Pos,
     window: i32,
-    block: String,
+    block: Option<String>,
     screen: mod_api::Screen,
     data: Vec<i32>,
     extra: Option<horizon_protocol::menu_extra::Message>,
@@ -524,7 +615,9 @@ impl OpenNativeScreen {
     fn pos(&self) -> Option<[i32; 3]> {
         match &self.extra {
             Some(extra) => extra.pos,
-            None if self.key.0 != i32::MIN => Some([self.key.0, self.key.1, self.key.2]),
+            None if self.block.is_some() && self.key.0 != i32::MIN => {
+                Some([self.key.0, self.key.1, self.key.2])
+            }
             None => None,
         }
     }
@@ -803,9 +896,14 @@ impl Game<'_> {
     }
 
     pub(super) fn settle_title_toasts(&mut self) {
+        // The account fetch may land after the title closed (the player
+        // joined first): its social properties apply from here too, not only
+        // while a title exists to poll them.
+        crate::title::apply_fetched_account_properties();
+        let held = self.toasts_held();
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
-            title.take_pending_toast()
+            (!held).then(|| title.take_pending_toast()).flatten()
         });
         if let Some(toast) = pending.and_then(|toast| self.add_system_toast(toast))
             && let Some(title) = self.title.as_mut()
@@ -892,16 +990,37 @@ impl Game<'_> {
     pub(super) fn screen_view(&self, batch: &HudBatch, screen: Screen) -> ScreenView<'_> {
         self.screen_view_at(screen, self.screen_rect(batch, screen))
     }
+
+    /// Only the inventory screen renders a server-opened container.
+    fn screen_menu_name(&self, screen: Screen) -> Option<&str> {
+        if screen == Screen::Inventory {
+            self.remote_menu_type().filter(|menu| !menu.is_empty())
+        } else {
+            None
+        }
+    }
+
     /// `screen_view` with the panel `rect` the caller is laying out: the
     /// container build tells a mod the panel it is about to draw, not the one
     /// the previous frame drew.
     pub(super) fn screen_view_at(&self, screen: Screen, rect: [f32; 4]) -> ScreenView<'_> {
         ScreenView::from(mod_api::__private::built::ScreenView {
             id: screen.id(),
-            menu: self.remote_menu_type().filter(|m| !m.is_empty()),
-            title: self.remote.as_ref().and_then(|r| r.menu_title_snapshot()),
+            menu: self.screen_menu_name(screen),
+            title: self
+                .remote
+                .as_ref()
+                .and_then(|r| r.menu_title_snapshot())
+                .or_else(|| {
+                    self.detached_menu()
+                        .and_then(|detached| detached.title_snapshot.as_deref())
+                }),
             rect,
-            slots: self.slot_count(),
+            slots: if screen == Screen::Mod {
+                0
+            } else {
+                self.slot_count()
+            },
             mouse: self.cursor(),
             partial_tick: self.clock.fraction() as f32,
         })
@@ -946,13 +1065,22 @@ impl Game<'_> {
         self.drag_button = pressed.then_some(button);
     }
     pub(super) fn screen_mouse_dragged(&self, previous: (f32, f32)) -> ScreenMousePre {
-        if self.pad_synthetic_input() || self.cursor == previous {
+        if !self.screen_mouse_hooks_input() || self.cursor == previous {
             return ScreenMousePre::NotFired;
         }
-        let Some(button) = self
-            .drag_button
-            .filter(|b| self.physical_buttons.contains(b))
-        else {
+        let button = if self.pad_synthetic_input() {
+            if self.pad.menu.held[1] {
+                Some(MouseButton::Right)
+            } else if self.pad.menu.held[0] {
+                Some(MouseButton::Left)
+            } else {
+                None
+            }
+        } else {
+            self.drag_button
+                .filter(|b| self.physical_buttons.contains(b))
+        };
+        let Some(button) = button else {
             return ScreenMousePre::NotFired;
         };
         let Some(screen) = self.screen_view_now() else {
@@ -1049,25 +1177,24 @@ impl Game<'_> {
             self.native_screen_char_typed_post(&screen, c, modifiers, &mut false);
         }
     }
-    /// A screen the native mods' input hooks are for is open: the window has a
-    /// renderer, either the title's own (`title`, `world_select`,
-    /// `world_create`, `multiplayer`…) or a screen over the world
-    /// (`Screen::Playing` behind it, so not a book, a sign editor, a server
-    /// dialog or a prompt drawn over gameplay), and no connect or world load
-    /// is in progress. The one gate they all ask before they fire.
+    /// An ordinary screen or title mode is open in the window, without a
+    /// gameplay overlay or a world load. Editors use a separate owner check.
     pub(super) fn screen_hooks_open(&self) -> bool {
         self.renderer.is_some()
             && !self.screen_over_playing()
             && !self.remote_loading()
             && (self.screen != Screen::Playing || self.title.is_some())
     }
-    /// The open screen as an input hook sees it (`ScreenView`), or None
-    /// when `screen_hooks_open` says no screen is. `screen.mouse` is the
+    /// The active editor, ordinary screen or title mode as an input hook
+    /// sees it. `screen.mouse` is the
     /// pointer the hook's event is at, so a hook takes no position, and
     /// `partial_tick` is the clock's fraction at this event, not a frame's.
     /// The `HudBatch` built here is only what `screen.rect` needs: the
     /// window's GUI scale, no allocation.
     pub(super) fn screen_view_now(&self) -> Option<ScreenView<'_>> {
+        if let Some(editor) = self.active_editor_overlay() {
+            return self.editor_screen_view_now(editor);
+        }
         if !self.screen_hooks_open() {
             return None;
         }
@@ -1087,6 +1214,9 @@ impl Game<'_> {
     /// False when no screen of the hooks' is open, and for a key with no
     /// vanilla name.
     pub(super) fn screen_key_pressed(&self, key: KeyCode, repeat: bool) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::ScreenKeyPressedPre) {
+            return false;
+        }
         let Some(name) = keybinds::key_name(key) else {
             return false;
         };
@@ -1104,6 +1234,9 @@ impl Game<'_> {
         canceled
     }
     pub(super) fn screen_key_released(&self, key: KeyCode) -> bool {
+        if !mod_api::__private::listened(mod_api::HookId::ScreenKeyReleasedPre) {
+            return false;
+        }
         let Some(name) = keybinds::key_name(key) else {
             return false;
         };
@@ -1123,9 +1256,15 @@ impl Game<'_> {
     /// box's edit: what the listeners leave of `field` goes back to the box
     /// before the character does. Whether they cancelled the character.
     fn screen_char_canceled(&mut self, c: char) -> bool {
-        if !mod_api::__private::listened(mod_api::HookId::ScreenCharTypedPre)
-            || !self.screen_hooks_open()
-        {
+        if !mod_api::__private::listened(mod_api::HookId::ScreenCharTypedPre) {
+            return false;
+        }
+        if let Some(editor) = self.active_editor_overlay() {
+            return self
+                .editor_screen_view_now(editor)
+                .is_some_and(|view| self.editor_char_pre(&view, c));
+        }
+        if !self.screen_hooks_open() {
             return false;
         }
         let modifiers = super::glfw_modifiers(self.modifiers);
@@ -1315,7 +1454,7 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let hand = if off_hand { Hand::Off } else { Hand::Main };
     let mut cancel = false;
-    HitLevel(level).native_living_use_totem(
+    HitLevel::new(level).native_living_use_totem(
         entity,
         kind,
         &source,
@@ -1330,7 +1469,16 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
 /// own attachments. Not `GameLevel`, which a hit can't build: a mob's hit lands in the mob
 /// tick, where the world is read by every mob and its random is lent out, and building one
 /// per hit would allocate its entity boxes.
-pub(super) struct HitLevel<'a>(pub(super) DamageLevel<'a>);
+pub(super) struct HitLevel<'a>(
+    pub(super) DamageLevel<'a>,
+    pub(super) Option<&'a mod_api::SweptEntity>,
+);
+
+impl<'a> HitLevel<'a> {
+    pub(in crate::game) fn new(level: DamageLevel<'a>) -> Self {
+        Self(level, None)
+    }
+}
 
 /// Let listeners override the vanilla invulnerability decision for this hit.
 pub(super) fn invulnerability_check(
@@ -1343,7 +1491,7 @@ pub(super) fn invulnerability_check(
     }
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut invulnerable = vanilla;
-    HitLevel(level).native_entity_invulnerability_check(
+    HitLevel::new(level).native_entity_invulnerability_check(
         entity,
         kind,
         &source,
@@ -1371,15 +1519,17 @@ pub(super) fn incoming_damage(
         return false;
     };
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel(level).native_living_incoming_damage(mod_api::__private::LivingIncomingDamageCall {
-        entity,
-        kind,
-        source: &source,
-        victim: &victim,
-        weapon: weapon.as_ref(),
-        container: &mut snapshot,
-        canceled: &mut canceled,
-    });
+    HitLevel::new(level).native_living_incoming_damage(
+        mod_api::__private::LivingIncomingDamageCall {
+            entity,
+            kind,
+            source: &source,
+            victim: &victim,
+            weapon: weapon.as_ref(),
+            container: &mut snapshot,
+            canceled: &mut canceled,
+        },
+    );
     *container = snapshot
         .try_into_engine(&())
         .expect("scalar damage snapshot");
@@ -1397,7 +1547,7 @@ pub(super) fn damage_pre(
     }
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let mut snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel(level).native_living_damage_pre(entity, kind, &source, &mut snapshot);
+    HitLevel::new(level).native_living_damage_pre(entity, kind, &source, &mut snapshot);
     *container = snapshot
         .try_into_engine(&())
         .expect("scalar damage snapshot");
@@ -1414,7 +1564,7 @@ pub(super) fn damage_post(
     }
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
     let snapshot = (*container).try_into_api().expect("scalar damage snapshot");
-    HitLevel(level).native_living_damage_post(entity, kind, &source, &snapshot);
+    HitLevel::new(level).native_living_damage_post(entity, kind, &source, &snapshot);
 }
 
 /// `native_living_shield_block` for the damage code. Its one
@@ -1427,7 +1577,7 @@ pub(super) fn shield_block(
     block: &mut ShieldBlock,
 ) {
     let (entity, kind, source) = hurt_server_args(hurting, level.attack());
-    HitLevel(level).native_living_shield_block(
+    HitLevel::new(level).native_living_shield_block(
         entity,
         kind,
         &source,
@@ -1532,7 +1682,7 @@ pub(super) fn knockback(level: DamageLevel<'_>, pushed: Hurting<'_>, knock: &mut
         return false;
     };
     let entry = level.knockback_entry();
-    HitLevel(level).native_living_knockback(mod_api::__private::LivingKnockbackCall {
+    HitLevel::new(level).native_living_knockback(mod_api::__private::LivingKnockbackCall {
         entity,
         kind,
         source: &source,
@@ -1591,18 +1741,18 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
         bounce_listens: |state| {
             crate::game::api_values::block_state::block_listens(mod_api::HookId::BounceOn, state)
         },
-        inside_fire: |level, dimension, entity, kind, state, pos, precise, staged, writes| {
+        inside_fire: |level, dimension, contact, precise, swept, staged, writes| {
             // The whole callback is staged: a panic is contained and the walk
             // keeps the caller's collector and write list as they were (arismoko/horizon#2247's
             // rule: a mod's panic never breaks the model).
             let fired = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                HitLevel(level.reborrow()).native_entity_inside(
+                HitLevel(level.reborrow(), Some(swept)).native_entity_inside(
                     crate::game::native_hooks::fire::EntityInsideCall {
                         dimension,
-                        entity,
-                        kind,
-                        state,
-                        pos,
+                        entity: contact.entity,
+                        kind: contact.kind,
+                        state: contact.state,
+                        pos: contact.position,
                         precise,
                         effects: staged,
                         writes,
@@ -1618,7 +1768,7 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
             }
         },
         fall_on: |dimension, level, c, distance, damage, writes| {
-            HitLevel(level.reborrow()).native_fall_on(
+            HitLevel::new(level.reborrow()).native_fall_on(
                 crate::game::native_hooks::fire::FallOnCall {
                     dimension,
                     entity: c.entity,
@@ -1633,7 +1783,7 @@ pub(super) const BLOCK_CONTACT_HOOKS: horizon_client::block_contact::Hooks =
         },
         bounce_on: |dimension, level, c, fall_distance, movement| {
             let mut answer = [movement.x, movement.y, movement.z];
-            HitLevel(level.reborrow()).native_bounce_on(
+            HitLevel::new(level.reborrow()).native_bounce_on(
                 crate::game::native_hooks::fire::BounceOnCall {
                     dimension,
                     entity: c.entity,
@@ -1844,6 +1994,7 @@ impl GameLevel<'_> {
                 speed: [speed; 3],
                 count,
                 randomization: 0,
+                force: false,
             });
         true
     }
@@ -1857,16 +2008,24 @@ impl GameLevel<'_> {
         }
         block_entity_for_block(self.registry, self.facts, name, nbt.unwrap_or_default())
     }
-    /// Creates a declared state-aware block entity from its actual state. No answer
-    /// means no entity; the registered declaration owns its type identity.
+    /// Creates a declared state-aware block entity from its actual state. No answer means
+    /// no entity, except for the opted-in water cauldron, whose holder always exists.
     pub(super) fn new_block_entity_for_state(&self, state: BlockStateId) -> Option<BlockEntity> {
-        let name = &self.registry.state(state)?.name;
+        let state_info = self.registry.state(state)?;
+        let name = &state_info.name;
         if self.world.block_entities.stateful_entity(state.0) {
             let mut nbt = None;
             self.native_block_entity(name, state, &mut nbt);
-            return block_entity_for_block(self.registry, self.facts, name, nbt?);
+            let nbt = if name == horizon_client::block_entity_types::WATER_CAULDRON {
+                nbt.unwrap_or_default()
+            } else {
+                nbt?
+            };
+            return block_entity_for_block(self.registry, self.facts, name, nbt);
         }
-        self.new_block_entity(name)
+        let mut entity = self.new_block_entity(name)?;
+        entity.apply_state_mode(state_info.properties.get("mode").map(String::as_str));
+        Some(entity)
     }
     /// Replaces the block at `pos` with `state` through `Level.setBlock`, as
     /// `Game::native_set_block` does for the Host, from a hook that gets the
@@ -1877,6 +2036,44 @@ impl GameLevel<'_> {
     /// authoritative server, for a position that is not loaded or outside the
     /// build height, an invalid state, or an unchanged state. Never loads a
     /// chunk.
+    /// `LevelWriteHost::update_neighbors`: the neighbour updates of a block change at `pos`
+    /// (`Level.updateNeighborsAt` and its kin), run inside this write. False, with nothing
+    /// done, off an authoritative level, unloaded, or for a `source` that is no block state.
+    pub(super) fn write_update_neighbors(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+        update: horizon_core::neighbour_update::NeighbourUpdate,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbour_update(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source), update);
+        true
+    }
+    /// `LevelWriteHost::neighbor_changed`: `Level.neighborChanged` at `pos` for `source`'s
+    /// block beside it, inside this write. False as for `write_update_neighbors`.
+    pub(super) fn write_neighbor_changed(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: [i32; 3],
+        source: BlockStateId,
+    ) -> bool {
+        if !self.native_authoritative
+            || !self.world.is_loaded_at(pos[0], pos[1], pos[2])
+            || self.registry.state(source).is_none()
+        {
+            return false;
+        }
+        let b = self.behaviours;
+        b.neighbor_changed_at(self, ticks, BlockPos::new(pos[0], pos[1], pos[2]), b.block(source));
+        true
+    }
     pub(super) fn native_set_block(
         &mut self,
         ticks: &mut Ticks,
@@ -1979,6 +2176,14 @@ impl GameLevel<'_> {
     pub(super) fn native_state_block(&self, state: BlockStateId) -> Option<&str> {
         self.registry.state(state).map(|s| &*s.name)
     }
+    /// Property `key` of block state `state` (a machine's `facing`), if it
+    /// has one, as `native_state_with_property`'s partner read. A registry
+    /// lookup, no access to the world: cheap even from a hook that only gets
+    /// a `LevelHost` (`block_signal`, `is_signal_source`). None for an
+    /// unknown state or a property it doesn't have.
+    pub(super) fn native_state_property(&self, state: BlockStateId, key: &str) -> Option<&str> {
+        state_property(self.registry, state, key)
+    }
 }
 
 /// `EntityBlock.newBlockEntity` of block `name`: a declared mod type starting
@@ -2064,14 +2269,31 @@ impl Game<'_> {
         state: BlockStateId,
         flags: i32,
     ) -> bool {
+        // A mod's write is the mod's (`block_changed_by`).
+        horizon_world::level::change_cause::scope(super::block_change_cause::mod_cause, || {
+            self.native_set_block_caused(dimension, pos, state, flags)
+        })
+    }
+
+    fn native_set_block_caused(
+        &mut self,
+        dimension: &str,
+        pos: [i32; 3],
+        state: BlockStateId,
+        flags: i32,
+    ) -> bool {
         if (self.serving.is_none() && self.options.dedicated.is_none())
             || dimension != self.dim.id()
             || self.pack.assets.registry.state(state).is_none()
         {
             return false;
         }
+        let before = self.world.block(pos[0], pos[1], pos[2]);
         let changed =
             self.with_level(|_, level, ticks| level.native_set_block(ticks, pos, state, flags));
+        if changed {
+            self.note_unjournaled_block(pos, before, state);
+        }
         let _ = self.process_level_events();
         changed
     }
@@ -2124,7 +2346,7 @@ impl Game<'_> {
         let items = m.items.clone();
         let out = change(m);
         let moved = m.items != items;
-        self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+        self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
         if moved {
             self.container_changed(key);
         }
@@ -2160,7 +2382,7 @@ impl Game<'_> {
     /// Draws one vanilla HUD layer between the mods' hooks: first the mods' layers
     /// placed below it (`draw_mod_gui_layers`), then `native_gui_layer_pre` (which
     /// may hide it), the layer, then `native_gui_layer_post`. `None` when a mod hid
-    /// the layer.
+    /// the layer. Where the layer itself drew is kept for `hud_layer_bounds`.
     pub(super) fn gui_layer<R>(
         &mut self,
         layer: &str,
@@ -2170,7 +2392,10 @@ impl Game<'_> {
         self.draw_mod_gui_layers(Some(layer), batch);
         let mut canceled = false;
         self.native_gui_layer_pre(layer, batch, &mut canceled);
+        let start = batch.vertices.len();
         let drawn = (!canceled).then(|| draw(self, batch));
+        let vertices = batch.vertices.get(start..).unwrap_or_default();
+        self.hud_layers_drawn.record(layer, vertices);
         self.native_gui_layer_post(layer, batch);
         drawn
     }
@@ -2200,7 +2425,10 @@ impl Game<'_> {
             let mut canceled = false;
             self.native_gui_layer_pre(layer, batch, &mut canceled);
             if !canceled {
+                let start = batch.vertices.len();
                 self.native_gui_layer_draw(layer, batch);
+                let vertices = batch.vertices.get(start..).unwrap_or_default();
+                self.hud_layers_drawn.record(layer, vertices);
             }
             self.native_gui_layer_post(layer, batch);
         }
@@ -2217,6 +2445,18 @@ impl Game<'_> {
     /// A mod's own screen closes (Escape, or `mod_screen_close`).
     pub(super) fn close_mod_screen(&mut self) {
         if self.screen == Screen::Mod {
+            if self.mod_screen_menu().is_some() {
+                self.set_screen(Screen::Inventory);
+                if self.screen == Screen::Mod {
+                    // `screen_opening` kept it open (or replaced it with another mod screen).
+                    return;
+                }
+                self.pad_clear_focus();
+                self.native_mod_screen = None;
+                self.native_mod_screen_menu = None;
+                self.mod_screen_detached_menu = None;
+                return;
+            }
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.
@@ -2225,6 +2465,11 @@ impl Game<'_> {
             self.capture(true);
         }
         self.native_mod_screen = None;
+        self.native_mod_screen_menu = None;
+        // Removed now (or never up): the detached menu drops with the
+        // screen. Kept by a veto, the early return above leaves it up
+        // until a later close removes the screen.
+        self.mod_screen_detached_menu = None;
     }
     /// A data file of the game's resources, content mods' included
     /// (`data/mymod/machines.json`), when there is one: what a mod's content
@@ -2713,6 +2958,10 @@ impl Game<'_> {
                 loaded.iter().map(|&(x, z, _)| (x, z)).chain(lit),
             );
         }
+        if let Some(census) = self.collect_chunk_provenance(loaded.iter().map(|&(x, z, _)| (x, z)))
+        {
+            self.publish_provenance_census(horizon_core::provenance::Pass::Load, &census);
+        }
         for (x, z, new) in loaded {
             self.native_chunk_load(dimension, [x, z], new);
         }
@@ -2753,7 +3002,7 @@ impl Game<'_> {
                     g.conn,
                     g.uuid,
                     g.name.clone(),
-                    crate::game::Dim::from_id(&g.dimension),
+                    crate::game::Dim::from_name(g.dimension),
                 )
             })
             .collect();
@@ -2856,12 +3105,17 @@ impl Game<'_> {
             return;
         }
         let registry = self.pack.assets.registry;
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        let water_cauldron = type_for(WATER_CAULDRON).is_some();
         let mut blocks = FxHashMap::default();
         let states = (0..registry.len() as u32)
             .map(|id| {
                 let Some(state) = registry.state(BlockStateId(id)) else {
                     return false;
                 };
+                if water_cauldron && state.name == WATER_CAULDRON {
+                    return true;
+                }
                 if state.name.starts_with("minecraft:") {
                     return false;
                 }
@@ -2897,17 +3151,14 @@ impl Game<'_> {
             let container = by_block.entry(state.name.clone()).or_insert_with(|| {
                 let mut container = None;
                 self.native_block_entity_container(&state.name, &mut container);
-                container.map(|mut c| {
-                    c.slots = c.slots.min(256);
-                    let n = c.slots;
-                    for list in c.faces.iter_mut().chain([&mut c.inputs, &mut c.outputs]) {
-                        list.retain(|&s| s < n);
-                    }
-                    c.menu = c
-                        .menu
-                        .filter(|m| mod_menu(m).is_some_and(|(_, size)| size == n));
-                    Arc::new(c)
-                })
+                // A content mod's block names its menu in `block/<name>.json`;
+                // no native hook answers for it.
+                if container.is_none() {
+                    container = content_container(&state.name);
+                }
+                container
+                    .and_then(|c| checked_block_container(&state.name, c))
+                    .map(Arc::new)
             });
             if let Some(c) = container {
                 out.insert(i, Arc::clone(c));
@@ -2993,8 +3244,24 @@ impl Game<'_> {
             return false;
         };
         let slots = c.slots;
-        if c.menu.is_none() {
+        let Some(menu) = c.menu.clone() else {
             return false;
+        };
+        // A content mod's block keeps no block entity until its menu is first opened.
+        if !matches!(
+            self.world.block_entities.get(&key),
+            Some(BlockEntity::Mod(_))
+        ) {
+            self.world.block_entities.insert(
+                key,
+                BlockEntity::Mod(Box::new(crate::containers::ModBlockEntity::new(
+                    menu,
+                    crate::containers::ModBlockEntityFields {
+                        items: vec![None; slots],
+                        ..Default::default()
+                    },
+                ))),
+            );
         }
         let Some(BlockEntity::Mod(m)) = self.world.block_entities.get_mut(&key) else {
             return false;
@@ -3139,7 +3406,9 @@ impl Game<'_> {
                 );
             }
         }
-        self.native_screen_draw(&s.block, &s.data, batch, [ox, oy]);
+        if let Some(block) = &s.block {
+            self.native_screen_draw(block, &s.data, batch, [ox, oy]);
+        }
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
         if s.screen.own_labels {
             return true;
@@ -3168,7 +3437,7 @@ impl Game<'_> {
             **m = taken;
             // BlockEntity.setChanged: the next save writes its chunk, and
             // comparators read a container whose items changed.
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
             if moved {
                 self.container_changed(pos);
             }
@@ -3202,6 +3471,7 @@ impl Game<'_> {
     /// data, for its press and tooltip hooks.
     fn native_screen_at(&self) -> Option<(String, Vec<i32>, [f32; 2])> {
         let s = self.shown_native_screen()?;
+        let block = s.block.as_ref()?;
         let r = self.renderer.as_ref()?;
         let batch = HudBatch::new(
             [r.config.width, r.config.height],
@@ -3209,7 +3479,7 @@ impl Game<'_> {
         );
         let (ox, oy) = self.inventory_origin(&batch);
         let at = [self.cursor.0 - ox, self.cursor.1 - oy];
-        Some((s.block.clone(), s.data.clone(), at))
+        Some((block.clone(), s.data.clone(), at))
     }
     /// A press on the open mod screen's own button (`native_screen_click`)
     /// goes to the server as a menu button click (true).
@@ -3344,6 +3614,14 @@ impl Game<'_> {
                     label: spec.label.clone(),
                     tooltip: spec.tooltip.clone(),
                     value,
+                    category: mod_api::__private::setting_category(mod_id, &spec.key)
+                        .map(str::to_owned),
+                    show_when: mod_api::__private::setting_visibility(mod_id, &spec.key).map(
+                        |(when_key, value)| NativeSettingVisibility {
+                            key: when_key.to_owned(),
+                            value,
+                        },
+                    ),
                 }
             })
             .collect()
@@ -3437,11 +3715,11 @@ impl Game<'_> {
         let (mut position, mut yaw, mut pitch) = (view.0.to_array(), view.1, view.2);
         self.native_camera_pose(partial, &mut position, &mut yaw, &mut pitch);
         let posed = posed_camera(view, position, yaw, pitch);
-        if self.apply_requested_camera_type()
+        let posed = if self.apply_requested_camera_type()
             && let Some(refreshed) = self.camera_view(partial)
         {
             // Refresh vanilla components, not the listener's explicit overrides.
-            return (
+            (
                 if posed.0 == view.0 {
                     refreshed.0
                 } else {
@@ -3457,6 +3735,15 @@ impl Game<'_> {
                 } else {
                     posed.2
                 },
+            )
+        } else {
+            posed
+        };
+        if let Some(camera) = self.control_camera {
+            return (
+                glam::DVec3::new(camera.position.x, camera.position.y, camera.position.z),
+                camera.yaw,
+                camera.pitch,
             );
         }
         posed
@@ -3520,6 +3807,40 @@ fn mod_menu(name: &str) -> Option<(&'static str, usize)> {
         .or_else(|| horizon_client::containers::mod_menu_type(name).map(|m| (m.id, m.slots)))
 }
 
+/// Validates a mod block's container against the 256-slot save format and strips
+/// out-of-range slot indices or mismatched menus.
+fn checked_block_container(block: &str, mut c: ModContainer) -> Option<ModContainer> {
+    if c.slots > ModContainer::MAX_SLOTS {
+        log::warn!(
+            "refusing mod block container for {block} with {} slots, exceeding the {}-slot save-format limit",
+            c.slots,
+            ModContainer::MAX_SLOTS,
+        );
+        return None;
+    }
+    let n = c.slots;
+    for list in c.faces.iter_mut().chain([&mut c.inputs, &mut c.outputs]) {
+        list.retain(|&s| s < n);
+    }
+    c.menu = c
+        .menu
+        .filter(|m| mod_menu(m).is_some_and(|(_, size)| size == n));
+    Some(c)
+}
+
+/// The container a content mod's block names in `block/<name>.json`; a vanilla
+/// block has none.
+fn content_container(block: &str) -> Option<ModContainer> {
+    let (id, size) = mod_menu(horizon_client::containers::mod_block_menu(block)?)?;
+    Some(ModContainer {
+        slots: size,
+        faces: [const { Vec::new() }; 6],
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        menu: Some(id.to_owned()),
+    })
+}
+
 /// `state` with its property `key` set to `value`; none when the block has
 /// no such property or value.
 pub(super) fn with_property(
@@ -3536,6 +3857,20 @@ pub(super) fn with_property(
     }
     s.properties.insert(key.into(), value.into());
     registry.resolve(&s).ok()
+}
+
+/// Property `key` of `state`; none for an unknown state or a property it
+/// doesn't have.
+pub(super) fn state_property<'r>(
+    registry: &'r BlockRegistry,
+    state: BlockStateId,
+    key: &str,
+) -> Option<&'r str> {
+    registry
+        .state(state)?
+        .properties
+        .get(key)
+        .map(String::as_str)
 }
 
 /// The state a mod's property write changes `state` to; none when the block
@@ -3629,6 +3964,43 @@ fn mod_screen_opens(
     None
 }
 
+/// The pointer of a mod's own screen: whether its mod asked for it grabbed
+/// (`mod_screen_grab_pointer`), and the raw motion the grabbed pointer made
+/// since the screen opened (`mod_screen_mouse_motion`).
+#[derive(Default)]
+pub(in crate::game) struct ModScreenPointer {
+    pub(in crate::game) grab: bool,
+    motion: [f64; 2],
+}
+
+impl ModScreenPointer {
+    /// The screen became `screen`: a mod screen opening starts with a free
+    /// pointer and no motion, and any other screen ends the grab.
+    pub(in crate::game) fn screen_changed(&mut self, screen: Screen) {
+        self.grab = false;
+        if screen == Screen::Mod {
+            self.motion = [0.0; 2];
+        }
+    }
+    /// A grabbed pointer moved by `(x, y)` device units; motion with the
+    /// pointer free is the cursor's, not this.
+    pub(in crate::game) fn moved(&mut self, x: f64, y: f64) {
+        if self.grab {
+            self.motion[0] += x;
+            self.motion[1] += y;
+        }
+    }
+    pub(in crate::game) fn motion(&self) -> [f64; 2] {
+        self.motion
+    }
+}
+
+/// Whether a window that gets the focus back takes the pointer again: in the
+/// world where it held it, and on a mod's screen whose mod still asks for it.
+pub(in crate::game) fn refocus_regrabs(held: bool, screen: Screen, mod_grab: bool) -> bool {
+    held && (screen == Screen::Playing || (screen == Screen::Mod && mod_grab))
+}
+
 fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> ClientPacket {
     use horizon_protocol::packets::play::Clientbound;
     use mod_api::Identifier;
@@ -3643,8 +4015,35 @@ fn client_packet_view(packet: &horizon_protocol::packets::play::Clientbound) -> 
     packet_view(&TYPES, packet.id(), payload)
 }
 
-/// `client_packet_send`'s view of a packet the game sends: as `client_packet_view`.
-fn serverbound_packet_view(packet: &horizon_protocol::packets::play::Serverbound) -> ClientPacket {
+/// `server_packet`'s view of a clientbound play packet already encoded: its type by `id`, and for a
+/// custom payload (`payload` is the bytes after the id) its channel and bytes. A custom payload whose
+/// channel does not read is shown as a plain packet.
+pub(in crate::game) fn clientbound_body_view(id: i32, payload: &[u8]) -> ClientPacket {
+    use horizon_protocol::packets::configuration::CustomPayload;
+    use mod_api::Identifier;
+    use std::sync::LazyLock;
+
+    static TYPES: LazyLock<Vec<Identifier>> =
+        LazyLock::new(|| packet_types(horizon_protocol::ids::play::clientbound::NAMES));
+    let custom = (id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD)
+        .then(|| {
+            let mut reader = horizon_protocol::buf::Reader::new(payload);
+            use horizon_protocol::buf::{Codec, Ident};
+            let channel = Ident::read(&mut reader).ok()?;
+            Some(CustomPayload {
+                channel,
+                data: reader.rest().to_vec(),
+            })
+        })
+        .flatten();
+    packet_view(&TYPES, id, custom.as_ref())
+}
+
+/// `client_packet_send`'s view of a packet the game sends, and `serverbound_packet`'s of one a player
+/// sent: as `client_packet_view`.
+pub(in crate::game) fn serverbound_packet_view(
+    packet: &horizon_protocol::packets::play::Serverbound,
+) -> ClientPacket {
     use horizon_protocol::packets::play::Serverbound;
     use mod_api::Identifier;
     use std::sync::LazyLock;
@@ -3688,6 +4087,59 @@ fn packet_view(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_content_blocks_named_menu_becomes_a_container() {
+        assert!(horizon_client::containers::register_mod_block_menus([(
+            "ruby:press".to_owned(),
+            "minecraft:generic_9x3".to_owned(),
+        )]));
+        let container = super::content_container("ruby:press").unwrap();
+        assert_eq!(container.slots, 27);
+        assert_eq!(container.menu.as_deref(), Some("minecraft:generic_9x3"));
+        assert_eq!(super::content_container("minecraft:chest"), None);
+        assert_eq!(super::content_container("ruby:unknown"), None);
+    }
+
+    #[test]
+    fn checked_block_container_refuses_over_256_slots_and_accepts_256_slots() {
+        use mod_api::ModContainer;
+        let oversized = ModContainer {
+            slots: 257,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::checked_block_container("ruby:vault", oversized),
+            None
+        );
+
+        let exact = ModContainer {
+            slots: 256,
+            inputs: vec![0, 255, 256],
+            ..Default::default()
+        };
+        let checked = super::checked_block_container("ruby:chest", exact).unwrap();
+        assert_eq!(checked.slots, 256);
+        assert_eq!(checked.inputs, [0, 255]);
+    }
+
+    #[test]
+    fn mod_menu_type_allows_more_than_256_slots() {
+        assert!(horizon_client::containers::register_mod_menu_types([(
+            "ruby:large_menu".into(),
+            257,
+            0,
+            Vec::new(),
+            None,
+            None,
+        )]));
+        let menu = horizon_client::containers::mod_menu_type("ruby:large_menu").unwrap();
+        assert_eq!(menu.slots, 257);
+        assert_eq!(
+            super::mod_menu("ruby:large_menu"),
+            Some(("ruby:large_menu", 257))
+        );
+    }
+
     #[test]
     fn client_packet_view_exposes_the_type_and_custom_payload_only() {
         use horizon_protocol::packets::{
@@ -3747,18 +4199,86 @@ mod tests {
         super::super::native_entity_refs::tests::with_game(|game| {
             let all = game.enchantments();
             let sharpness = all.iter().find(|e| e.id == "minecraft:sharpness").unwrap();
-            assert_eq!((sharpness.max_level, sharpness.curse), (5, false));
+            assert_eq!(
+                (
+                    sharpness.max_level,
+                    sharpness.weight,
+                    sharpness.anvil_cost,
+                    sharpness.curse,
+                ),
+                (5, 10, 1, false)
+            );
             let binding = all
                 .iter()
                 .find(|e| e.id == "minecraft:binding_curse")
                 .unwrap();
-            assert!(binding.curse);
+            assert_eq!(
+                (
+                    binding.max_level,
+                    binding.weight,
+                    binding.anvil_cost,
+                    binding.curse,
+                ),
+                (1, 1, 8, true)
+            );
+            let mending = all.iter().find(|e| e.id == "minecraft:mending").unwrap();
+            assert_eq!(
+                (
+                    mending.max_level,
+                    mending.weight,
+                    mending.anvil_cost,
+                    mending.curse,
+                ),
+                (1, 2, 4, false)
+            );
             assert!(
                 game.enchantment_min_cost("minecraft:sharpness", 1)
                     .is_some()
             );
             assert_eq!(game.enchantment_min_cost("missing:unknown", 1), None);
         });
+    }
+    #[test]
+    #[ignore = "daily"]
+    fn a_servers_synced_enchantment_reaches_the_registry_reads() {
+        use crate::game::{execution_role::ExecutionRole, game_tests::tests::server_game};
+        use horizon_protocol::connection::Pipe;
+        use std::sync::Arc;
+
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
+        game.options.execution_role = ExecutionRole::Client;
+        let (client, _server) = Pipe::pair();
+        game.connect_local(client, "EnchantReadTest").unwrap();
+        let definition = serde_json::json!({
+            "description": "Drill",
+            "supported_items": "minecraft:diamond_pickaxe",
+            "weight": 3,
+            "max_level": 3,
+            "min_cost": { "base": 11, "per_level_above_first": 7 },
+            "max_cost": { "base": 30, "per_level_above_first": 7 },
+            "anvil_cost": 4,
+            "slots": ["mainhand"],
+            "effects": {}
+        });
+        let synced = game
+            .stations()
+            .enchantments
+            .with_entries([("fixture:drill", &definition)])
+            .expect("fixture:drill is a valid enchantment")
+            .expect("the game's own table lacks fixture:drill");
+        game.remote.as_mut().unwrap().enchantments = Some(Arc::new(synced));
+
+        let all = game.enchantments();
+        let drill = all
+            .iter()
+            .find(|e| e.id == "fixture:drill")
+            .expect("synced enchantment must appear in enchantments()");
+        assert_eq!(
+            (drill.max_level, drill.weight, drill.anvil_cost, drill.curse),
+            (3, 3, 4, false)
+        );
+        assert_eq!(game.enchantment_min_cost("fixture:drill", 2), Some(18));
     }
     #[test]
     #[ignore = "daily"]
@@ -4521,6 +5041,42 @@ mod tests {
         );
     }
 
+    /// A mod screen's pointer motion counts only while grabbed, adds up from
+    /// the screen's opening, and the grab ends with any change of screen.
+    #[test]
+    fn a_mod_screen_counts_grabbed_motion_from_its_opening() {
+        use super::{ModScreenPointer, Screen};
+        let mut pointer = ModScreenPointer::default();
+        pointer.screen_changed(Screen::Mod);
+        pointer.moved(5.0, 5.0);
+        assert_eq!(
+            pointer.motion(),
+            [0.0, 0.0],
+            "a free pointer moves the cursor"
+        );
+        pointer.grab = true;
+        pointer.moved(3.0, -2.0);
+        pointer.moved(1.5, 4.0);
+        assert_eq!(pointer.motion(), [4.5, 2.0]);
+        pointer.screen_changed(Screen::Inventory);
+        assert!(!pointer.grab);
+        assert_eq!(pointer.motion(), [4.5, 2.0], "kept until a screen opens");
+        pointer.screen_changed(Screen::Mod);
+        assert_eq!(pointer.motion(), [0.0, 0.0]);
+    }
+
+    /// The focus coming back grabs the pointer in the world, and on a mod's
+    /// screen only while its mod asks for the grab.
+    #[test]
+    fn refocus_regrabs_the_world_and_a_grabbing_mod_screen() {
+        use super::{Screen, refocus_regrabs};
+        assert!(refocus_regrabs(true, Screen::Playing, false));
+        assert!(refocus_regrabs(true, Screen::Mod, true));
+        assert!(!refocus_regrabs(true, Screen::Mod, false));
+        assert!(!refocus_regrabs(true, Screen::Inventory, true));
+        assert!(!refocus_regrabs(false, Screen::Mod, true));
+    }
+
     /// The characters a `ScreenEvent.CharacterTyped.Pre` sees are the
     /// printable ones of a text: a cancelled one leaves that text and a
     /// control character (a key, not text) is never offered a hook.
@@ -4593,7 +5149,14 @@ mod tests {
         assert_eq!(posed_roll(-382.5), -22.5);
         assert_eq!(posed_roll(1_000_000_000.0), 1_000_000_000.0 % 360.0);
         assert!(posed_roll(1_000_000_000.0).abs() < 360.0);
-        for roll in [720.0, -720.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for roll in [
+            720.0,
+            -720.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
             assert_eq!(posed_roll(roll).to_bits(), 0.0f32.to_bits(), "{roll}");
         }
     }
@@ -4750,6 +5313,24 @@ mod tests {
             None
         );
     }
+    /// `state_property` (what `LevelHost::state_property` on `GameLevel` and `HitLevel` reads):
+    /// a known state's property, `None` for a property it doesn't have and for an unknown state.
+    #[test]
+    fn state_property_reads_the_registry() {
+        let facts = br#"{"defaults":{"minecraft:air":0,"test:pipe":1},"states":[
+            ["air",true,false,"","minecraft:air"],
+            ["north_gas",false,false,"",{"id":"test:pipe","properties":{"carries":"gas","facing":"north"}}]
+        ]}"#;
+        let registry = horizon_world::registry::BlockRegistry::from_facts_json(&facts[..]).unwrap();
+        use horizon_world::registry::BlockStateId;
+        let (north_gas, unknown) = (BlockStateId(1), BlockStateId(99));
+        assert_eq!(
+            super::state_property(&registry, north_gas, "facing"),
+            Some("north")
+        );
+        assert_eq!(super::state_property(&registry, north_gas, "missing"), None);
+        assert_eq!(super::state_property(&registry, unknown, "facing"), None);
+    }
     /// Both property setters return false for a write that changes nothing:
     /// each goes through `property_change`, none returns true on its own.
     #[test]
@@ -4774,7 +5355,7 @@ mod tests {
             layout_revision: 0,
             key: (0, 0, 0),
             window: 4,
-            block: "gtmod:machine".into(),
+            block: Some("gtmod:machine".into()),
             screen: mod_api::Screen::default(),
             data: Vec::new(),
             extra: None,
@@ -4887,6 +5468,8 @@ mod tests {
                     attacker,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 },
                 &Attack {
                     attacker: 7,
@@ -4914,6 +5497,8 @@ mod tests {
                     attacker: zombie,
                     from: None,
                     attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
                 },
                 &Attack {
                     attacker: 7,

@@ -5,6 +5,7 @@
 //! with a redstone pulse, the comparator output and taking the book).
 use super::{
     Game,
+    api_values::TryIntoApi,
     chat::PLAYER_NAME,
     commands::{Target, execute::Source},
     screen_info,
@@ -59,6 +60,11 @@ fn book_page_box() -> ui::EditBox {
 /// Where a book's text is, from its top left corner, above its page buttons.
 const BOOK_TEXT: [f32; 4] = [36.0, 16.0, 120.0, 136.0];
 
+/// The page and its footer buttons, not the full-screen shade behind them.
+pub(super) fn book_rect(width: f32) -> [f32; 4] {
+    [width / 2.0 - 100.0, 2.0, 200.0, 214.0]
+}
+
 pub(super) enum BookScreen {
     Edit {
         /// Inventory slot of the book (the selected hotbar slot).
@@ -93,7 +99,7 @@ impl BookScreen {
         }
     }
 
-    /// The id the screen hooks see (`ScreenView.id`).
+    /// The screen-opening lifecycle's id (lecterns have their own legacy id).
     pub(super) fn id(&self) -> &'static str {
         match self {
             Self::Edit { signing: true, .. } => "book_sign",
@@ -102,6 +108,13 @@ impl BookScreen {
                 lectern: Some(_), ..
             } => "lectern",
             Self::View { .. } => "book_view",
+        }
+    }
+
+    pub(super) fn editor_id(&self) -> &'static str {
+        match self {
+            Self::View { .. } => "book_view",
+            _ => self.id(),
         }
     }
 }
@@ -127,6 +140,52 @@ fn view_pages(data: Option<&StackData>) -> Vec<Text> {
         .collect()
 }
 impl Game<'_> {
+    pub(super) fn book_overlay_view(&self) -> Option<mod_api::EditorOverlayView> {
+        use mod_api::EditorOverlayView;
+        Some(match self.book.as_ref()? {
+            BookScreen::View {
+                pages,
+                page,
+                lectern,
+            } => EditorOverlayView::BookView {
+                page: *page,
+                page_count: pages.len().max(1),
+                text: pages.get(*page).map(|text| {
+                    text.try_into_api()
+                        .unwrap_or_else(|_| mod_api::Text::literal(text.plain()))
+                }),
+                lectern: lectern.map(|(x, y, z)| mod_api::BlockPos::new(x, y, z)),
+                can_take: lectern.is_some() && self.may_build(),
+            },
+            BookScreen::Edit {
+                signing: true,
+                title_edit,
+                ..
+            } => EditorOverlayView::BookSign {
+                title: title_edit.value.clone(),
+                author: self.book_sign_author().to_owned(),
+                selection: [title_edit.cursor, title_edit.highlight],
+            },
+            BookScreen::Edit {
+                pages,
+                page,
+                page_edit,
+                ..
+            } => EditorOverlayView::BookEdit {
+                page: *page,
+                page_count: pages.len(),
+                text: pages[*page].clone(),
+                selection: [page_edit.cursor, page_edit.highlight],
+            },
+        })
+    }
+
+    fn book_sign_author(&self) -> &str {
+        self.remote
+            .as_ref()
+            .map_or(PLAYER_NAME, |r| r.profile_name.as_str())
+    }
+
     fn book_lines(&self, page: &str) -> Vec<Text> {
         self.page_lines(&Text::untrusted(page))
     }
@@ -483,11 +542,17 @@ impl Game<'_> {
             self.remote_close_container();
         }
         self.book = None;
+        if self.screen == super::Screen::Playing && !self.screen_over_playing() {
+            // Back to no screen (`Gui.setScreen(null)`): resume with the grab.
+            self.audio.resume();
+        }
         self.capture(self.screen == super::Screen::Playing && !self.screen_over_playing());
     }
-    /// `BookEditScreen.saveChanges` and `BookSignScreen`'s Sign and Close:
-    /// trailing empty pages dropped, the book in hand updated here and, on a
-    /// server's client, sent (ServerboundEditBookPacket).
+    /// `BookEditScreen.saveChanges` (Done) and `BookSignScreen.saveChanges`
+    /// (Sign and Close): the book in hand updated here and, on a server's
+    /// client, sent (ServerboundEditBookPacket). Only Done erases the trailing
+    /// empty pages; the Sign button just opens the sign screen, which sends
+    /// the editor's pages as they are.
     fn save_book(&mut self, sign: bool) {
         let Some(BookScreen::Edit {
             slot, pages, title, ..
@@ -496,10 +561,11 @@ impl Game<'_> {
             return;
         };
         let mut pages = pages;
-        while pages.len() > 1 && pages.last().is_some_and(String::is_empty) {
-            pages.pop();
+        if !sign {
+            erase_empty_trailing_pages(&mut pages);
         }
-        let title = sign.then(|| title.trim().to_owned());
+        // BookSignScreen sends `getValue().trim()`: Java's trim, not Unicode's.
+        let title = sign.then(|| horizon_core::java_character::trim(&title).to_owned());
         if self.remote.is_some() {
             self.send(S::EditBook(play::EditBook {
                 slot: slot as i32,
@@ -508,6 +574,7 @@ impl Game<'_> {
             }));
         }
         self.write_book(slot, pages, title);
+        self.audio.resume();
         self.capture(true);
     }
     /// The book and quill at `slot` takes the pages, or with a title becomes
@@ -529,7 +596,7 @@ impl Game<'_> {
             // quill stays renamed and keeps its other components.
             let mut written = stack.transmute("minecraft:written_book", stack.count);
             let data = written.data_mut();
-            data.writable_pages = Vec::new();
+            data.set_writable_pages(Vec::new());
             data.written = Some(WrittenBook {
                 title,
                 author,
@@ -542,11 +609,13 @@ impl Game<'_> {
             });
             *stack = written;
         } else {
-            stack.data_mut().writable_pages = if pages.iter().all(String::is_empty) {
-                Vec::new()
-            } else {
-                pages
-            };
+            stack.data_mut().set_writable_pages(
+                if pages.iter().all(String::is_empty) {
+                    Vec::new()
+                } else {
+                    pages
+                },
+            );
             stack.tidy();
         }
     }
@@ -554,15 +623,6 @@ impl Game<'_> {
     /// hotbar slot or its off hand (`updateBookContents`, `signBook`).
     pub(super) fn lan_edit_book(&mut self, conn: u32, p: play::EditBook) {
         if !((0..9).contains(&p.slot) || p.slot == super::shield::OFFHAND_SLOT as i32) {
-            return;
-        }
-        if let Some(title) = &p.title
-            && !self.chat_filter_text(
-                conn,
-                &[title],
-                horizon_client::lan::hub::chat_filter::Place::Book,
-            )
-        {
             return;
         }
         let menu_slot = if p.slot == super::shield::OFFHAND_SLOT as i32 {
@@ -585,6 +645,15 @@ impl Game<'_> {
                     p.title.is_some(),
                     &mut cancel,
                 );
+                if !cancel {
+                    g.native_player_edit_book_text(
+                        player,
+                        &name,
+                        &p.pages,
+                        p.title.as_deref(),
+                        &mut cancel,
+                    );
+                }
             }
             if cancel {
                 return true;
@@ -615,7 +684,11 @@ impl Game<'_> {
             PhysicalKey::Code(k) => Some(k),
             _ => None,
         };
-        self.book_input(key, event.text.as_deref());
+        let text = event
+            .text
+            .as_deref()
+            .and_then(|text| self.editor_text_pre(text));
+        self.book_input(key, text.as_deref());
     }
     /// A key and the text it typed in the open book (the keyboard, or a
     /// controller's on-screen keyboard).
@@ -991,8 +1064,10 @@ impl Game<'_> {
             self.lectern_button(key, if forward { 2 } else { 1 });
             return;
         }
+        // `PageButton.playDownSound`: `SimpleSoundInstance.forUI(BOOK_PAGE_TURN,
+        // 1.0F)`, on the UI source at 0.25 volume.
         self.audio
-            .play("minecraft:item.book.page_turn", None, 1.0, 1.0);
+            .play_ui("minecraft:item.book.page_turn", 1.0, 0.25);
     }
     fn set_lectern_powered(&mut self, key: (i32, i32, i32), powered: bool) {
         self.set_lectern_property(key, "powered", powered);
@@ -1100,8 +1175,7 @@ impl Game<'_> {
         if has_book {
             return false;
         }
-        let mut one = book.clone();
-        one.count = 1;
+        let mut one = self.one_from_hand(book);
         // `LecternBlockEntity.setBook` from `placeBook`: the placer is the context.
         let placer = match self.lan_acting {
             Some(conn) => Some(Target::Guest(conn)),
@@ -1117,7 +1191,7 @@ impl Game<'_> {
         );
         self.set_lectern_has_book(key, true, self.remote.is_none().then_some(Who::Player));
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         let at = [
             f64::from(pos[0]) + 0.5,
@@ -1132,8 +1206,8 @@ impl Game<'_> {
         }
         true
     }
-    /// `LecternBlock.openScreen`: reading the lectern's book.
-    pub(super) fn open_lectern(&mut self, pos: [i32; 3]) -> bool {
+    /// `LecternBlock.openScreen`: reading the lectern's book (`award_stat` false for a spectator).
+    pub(super) fn open_lectern(&mut self, pos: [i32; 3], award_stat: bool) -> bool {
         let key = (pos[0], pos[1], pos[2]);
         let (stored_page, mut book) = match self.world.block_entities.get_mut(&key) {
             Some(BlockEntity::Lectern(l)) => match l.book.take() {
@@ -1150,7 +1224,7 @@ impl Game<'_> {
         if let Some(BlockEntity::Lectern(l)) = self.world.block_entities.get_mut(&key) {
             l.book = Some(book);
         }
-        self.award_custom_stat("interact_with_lectern", 1);
+        if award_stat { self.award_custom_stat("interact_with_lectern", 1); }
         self.open_book(BookScreen::View {
             pages,
             page,
@@ -1246,7 +1320,7 @@ impl Game<'_> {
                     signing: true,
                     title,
                     ..
-                }) if !title.trim().is_empty() => self.save_book(true),
+                }) if !horizon_core::java_character::is_blank(title) => self.save_book(true),
                 Some(BookScreen::Edit { .. }) => self.set_book_signing(true),
                 _ => return Err("not a book and quill".into()),
             },
@@ -1305,25 +1379,6 @@ impl Game<'_> {
             *page = (value.max(0) as usize).min(pages.len().saturating_sub(1));
         }
     }
-    /// The server closed its lectern menu; false when none is open.
-    pub(super) fn remote_lectern_closed(&mut self) -> bool {
-        if !matches!(
-            self.book,
-            Some(BookScreen::View {
-                lectern: Some(_),
-                ..
-            })
-        ) {
-            return false;
-        }
-        if let Some(r) = self.remote.as_mut() {
-            r.menu.set(None);
-            r.set_menu_title(None);
-        }
-        self.book = None;
-        self.capture(true);
-        true
-    }
     /// `LecternMenu` over the lectern at `key` (the menu engine, for the
     /// local player and LAN guests alike): its book and page.
     pub(super) fn lectern_menu(&self, key: (i32, i32, i32)) -> Option<Menu> {
@@ -1355,12 +1410,7 @@ impl Game<'_> {
             // LecternBlock` schedules a block tick to clear POWERED; the
             // saved tick restores the pulse after a reload or unload.
             self.with_level(|b, level, ticks| {
-                b.schedule_tick(
-                    level,
-                    ticks,
-                    BlockPos::new(key.0, key.1, key.2),
-                    2,
-                )
+                b.schedule_tick(level, ticks, BlockPos::new(key.0, key.1, key.2), 2)
             });
             self.lectern_pulses.push((key, 2));
             self.level_event_at(1043, [key.0, key.1, key.2], 0);
@@ -1437,7 +1487,7 @@ impl Game<'_> {
                 title,
                 ..
             }) => {
-                let blank = title.trim().is_empty();
+                let blank = horizon_core::java_character::is_blank(title);
                 if inside(w / 2.0 - 100.0, 196.0, 98.0, 20.0) && !blank {
                     click(self);
                     self.save_book(true);
@@ -1493,7 +1543,11 @@ impl Game<'_> {
             None => {}
         }
     }
-    pub(super) fn draw_book(&mut self, batch: &mut HudBatch) {
+    pub(super) fn draw_book(
+        &mut self,
+        batch: &mut HudBatch,
+        view: Option<&mod_api::ScreenView<'_>>,
+    ) {
         let mut hovered = None;
         let Some(book) = &self.book else { return };
         let atlas = &self.gui.atlas;
@@ -1509,6 +1563,9 @@ impl Game<'_> {
             r.u1 = r.u0 + 192.0 * du;
             r.v1 = r.v0 + 192.0 * dv;
             batch.rect_uv(left, top, 192.0, 192.0, r, u32::MAX);
+        }
+        if let Some(view) = view {
+            self.native_screen_render_background(batch, view);
         }
         // The page, or the signing title on it: a field to a controller, which opens its keyboard.
         if matches!(book, BookScreen::Edit { .. }) {
@@ -1659,10 +1716,7 @@ impl Game<'_> {
                     );
                 }
                 // BookSignScreen: `owner.getName()`, the account's name on a server.
-                let owner = self
-                    .remote
-                    .as_ref()
-                    .map_or(super::chat::PLAYER_NAME, |r| r.profile_name.as_str());
+                let owner = self.book_sign_author();
                 let by = tr("book.byAuthor", "by %1$s").replace("%1$s", owner);
                 let tw = HudBatch::text_width(atlas, &by);
                 batch.text(
@@ -1697,7 +1751,7 @@ impl Game<'_> {
                     w / 2.0 - 100.0,
                     98.0,
                     &tr("book.finalizeButton", "Sign and Close"),
-                    !title.trim().is_empty(),
+                    !horizon_core::java_character::is_blank(title),
                 );
                 action_button(
                     batch,
@@ -1847,6 +1901,9 @@ impl Game<'_> {
                 hovered = pages.get(*page).and_then(|t| self.book_style_at(t, left));
             }
         }
+        if let Some(view) = view {
+            self.native_screen_render_foreground(batch, view);
+        }
         if let Some(style) = hovered {
             if let Some(cursor) = link_cursor(&style) {
                 horizon_client::widgets::request_cursor(cursor);
@@ -1896,6 +1953,37 @@ pub(super) fn lectern_signal(
             (f * 14.0).floor() as i32 + i32::from(has_book)
         })),
         _ => None,
+    }
+}
+
+/// `BookEditScreen.eraseEmptyTrailingPages`: every empty page at the end
+/// goes, the last one too, so a blank book saves with no pages.
+fn erase_empty_trailing_pages(pages: &mut Vec<String>) {
+    while pages.last().is_some_and(String::is_empty) {
+        pages.pop();
+    }
+}
+
+#[cfg(test)]
+mod erase_trailing_pages_tests {
+    use super::erase_empty_trailing_pages;
+
+    /// Done keeps the empty pages between written ones and erases the rest,
+    /// down to no pages at all for a blank book.
+    #[test]
+    fn done_erases_every_trailing_empty_page() {
+        let mut pages = vec![
+            "a".to_owned(),
+            String::new(),
+            "b".into(),
+            String::new(),
+            String::new(),
+        ];
+        erase_empty_trailing_pages(&mut pages);
+        assert_eq!(pages, ["a", "", "b"]);
+        let mut blank = vec![String::new(), String::new()];
+        erase_empty_trailing_pages(&mut blank);
+        assert!(blank.is_empty(), "a blank book kept {blank:?}");
     }
 }
 
@@ -1973,6 +2061,42 @@ mod lectern_books_tag_tests {
             lectern.book.as_ref().map(|b| &*b.item),
             Some("minecraft:book")
         );
+    }
+}
+
+#[cfg(test)]
+mod page_turn_sound_tests {
+    use super::{BookScreen, Game};
+    use crate::game::game_tests::tests::server_game;
+    use horizon_client::text::Text;
+
+    /// `PageButton.playDownSound`: `SimpleSoundInstance.forUI(BOOK_PAGE_TURN,
+    /// 1.0F)`, a relative sound on the UI source at 0.25 volume, not a Players
+    /// one at full volume.
+    #[test]
+    #[ignore = "daily"]
+    fn a_book_page_button_turns_on_the_ui_source() {
+        let mut resources = None;
+        let mut game: Game<'_> = server_game(&mut resources);
+        game.audio.engine.loaded = true;
+        game.audio.engine.registry.add_file(
+            "minecraft",
+            br#"{"item.book.page_turn": {"sounds": ["page"]}}"#,
+            &|_, _| true,
+        );
+        game.book = Some(BookScreen::View {
+            pages: vec![Text::literal("one"), Text::literal("two")],
+            page: 0,
+            lectern: None,
+        });
+        game.turn_page(true);
+        let turn = (0..=64u64)
+            .filter_map(|id| game.audio.engine.instance(id))
+            .find(|i| i.identifier == "minecraft:item.book.page_turn")
+            .expect("the page button plays the page turn");
+        assert_eq!(horizon_client::settings::SOUND_SOURCES[turn.source], "ui");
+        assert_eq!((turn.volume, turn.pitch), (0.25, 1.0));
+        assert!(turn.relative);
     }
 }
 
@@ -2259,7 +2383,7 @@ mod lectern_reach_tests {
                 page: 0,
             }),
         );
-        assert!(game.open_lectern([8, 64, 8]));
+        assert!(game.open_lectern([8, 64, 8], true));
         assert!(game.book.is_some(), "the lectern screen opened");
 
         game.tick_lecterns();
@@ -2399,7 +2523,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_lectern_resolves_its_books_pages_from_its_own_position() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),
@@ -2444,7 +2569,7 @@ mod lectern_page_resolution_tests {
                 page: 0,
             }),
         );
-        assert!(game.open_lectern([10, 64, 8]));
+        assert!(game.open_lectern([10, 64, 8], true));
         let Some(BlockEntity::Lectern(l)) = game.world.block_entities.get(&saved) else {
             panic!("the saved lectern");
         };
@@ -2465,7 +2590,8 @@ mod lectern_page_resolution_tests {
     #[test]
     #[ignore = "daily"]
     fn a_saved_lecterns_book_resolves_when_its_chunk_loads() {
-        let mut game = server_game();
+        let mut resources = None;
+        let mut game = server_game(&mut resources);
         game.set_allow_commands(true);
         game.player = Some(
             PlayerMotion::new(game.motion, Vec3::new(8.5, 64.0, 10.5)).expect("a player position"),

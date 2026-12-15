@@ -136,7 +136,7 @@ fn render_pack_sky(
     )
     .unwrap_or_else(|e| panic!("pack refused: {:?}", e.notes));
     post.copied |= 1;
-    post.resize(device, [8, 1]);
+    post.resize(device, queue, [8, 1]);
     let mut encoder = device.create_command_encoder(&Default::default());
     {
         let targets = post.targets.as_ref().unwrap();
@@ -288,11 +288,13 @@ fn frame<'a>(
         shadow_cache: Default::default(),
         distance: Default::default(),
         detail_distance: 128.0,
+        world_warp: None,
         depth_far: 1024.0,
         underwater: Default::default(),
         water_plane: Default::default(),
         cave_culling: Default::default(),
         title: Default::default(),
+        gui_only: false,
         sky_blocked: Default::default(),
         skybox: true,
         end_sky: Default::default(),

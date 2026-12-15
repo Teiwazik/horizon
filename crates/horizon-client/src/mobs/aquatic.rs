@@ -311,6 +311,31 @@ fn grow_up(m: &mut Mob, events: &mut Vec<MobEvent>) {
         }
     }
 }
+/// `AbstractFish.aiStep`: flops out-of-water fish and tadpoles before
+/// `super.aiStep()` (so before `travel()`), including when `NoAI` skips
+/// `serverAiStep` and `travel`.
+pub(super) fn pre_ai_step(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    use Species as S;
+    let flop = match m.species() {
+        S::Cod => "entity.cod.flop",
+        S::Salmon => "entity.salmon.flop",
+        S::TropicalFish => "entity.tropical_fish.flop",
+        S::Pufferfish => "entity.puffer_fish.flop",
+        S::Tadpole => "entity.tadpole.flop",
+        _ => return,
+    };
+    if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
+        let (a, b) = (m.random.next_float(), m.random.next_float());
+        m.velocity = Vec3::new(
+            m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
+            m.velocity.y + f64::from(0.4_f32),
+            m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
+        );
+        m.on_ground = false;
+        m.needs_sync = true;
+        m.voice(flop, events);
+    }
+}
 /// Species aiStep additions.
 pub fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
     use Species as S;
@@ -322,40 +347,11 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &
         }
         S::Tadpole => {
             grow_up(m, events);
-            if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
-                let (a, b) = (m.random.next_float(), m.random.next_float());
-                m.velocity = Vec3::new(
-                    m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
-                    m.velocity.y + 0.4,
-                    m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
-                );
-                m.on_ground = false;
-                m.voice("entity.tadpole.flop", events);
-            }
             // Tadpole.aiStep: the age lock's particles, after the age.
             super::ai::make_age_locked_particle(m, events);
         }
-        S::Cod | S::Salmon | S::TropicalFish | S::Pufferfish => {
-            // AbstractFish.aiStep flops on land (applied before travel next tick).
-            if !m.fluids.in_water && m.on_ground && m.vertical_collision_below {
-                let (a, b) = (m.random.next_float(), m.random.next_float());
-                m.velocity = Vec3::new(
-                    m.velocity.x + f64::from((a * 2.0 - 1.0) * 0.05),
-                    m.velocity.y + 0.4,
-                    m.velocity.z + f64::from((b * 2.0 - 1.0) * 0.05),
-                );
-                m.on_ground = false;
-                let flop = match m.species() {
-                    S::Cod => "entity.cod.flop",
-                    S::Salmon => "entity.salmon.flop",
-                    S::TropicalFish => "entity.tropical_fish.flop",
-                    _ => "entity.puffer_fish.flop",
-                };
-                m.voice(flop, events);
-            }
-            if m.species() == S::Pufferfish {
-                sting_touching_mobs(m, w, events);
-            }
+        S::Pufferfish => {
+            sting_touching_mobs(m, w, events);
         }
         S::Dolphin => {
             // Dolphin.tick: moisture out of water, hop on land.
@@ -794,17 +790,31 @@ fn can_be_followed(s: Species, followers: i32) -> bool {
 /// `startFollowing` on a recruit, applied after the recruiter's tick. A fish
 /// another leader took this tick (its snapshot was older) stays with it.
 pub fn start_following(mobs: &mut JoinList<Mob>, fish: u32, leader: u32) {
-    let alive = |mobs: &[Mob], id: u32| mobs.iter().any(|m| m.id == id && m.alive() && !m.removed);
-    let Some(current) = mobs.iter().find(|m| m.id == fish).map(|m| m.extra.leader) else {
+    start_following_slots(mobs, fish, leader);
+}
+pub fn start_following_slots<L: super::mob_slot::MobSlots + ?Sized>(
+    mobs: &mut L,
+    fish: u32,
+    leader: u32,
+) {
+    let alive = |mobs: &L, id: u32| {
+        mobs.iter_mobs()
+            .any(|m| m.id == id && m.alive() && !m.removed)
+    };
+    let Some(current) = mobs
+        .iter_mobs()
+        .find(|m| m.id == fish)
+        .map(|m| m.extra.leader)
+    else {
         return;
     };
     if current.is_some_and(|l| alive(mobs, l)) {
         return;
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == fish) {
+    if let Some(m) = mobs.mob_by_id_mut(fish) {
         m.extra.leader = Some(leader);
     }
-    if let Some(m) = mobs.iter_mut().find(|m| m.id == leader) {
+    if let Some(m) = mobs.mob_by_id_mut(leader) {
         m.extra.followers += 1;
     }
 }
@@ -977,7 +987,8 @@ impl Goal for FollowFlockLeader {
         }
     }
 }
-/// Pufferfish.PufferfishPuffGoal: inflate when a mob or player is within 2.
+/// `Pufferfish.PufferfishPuffGoal`: inflate when a player, a mob or an armor stand is within 2
+/// (`getEntitiesOfClass(LivingEntity.class, ...)` under `TARGETING_CONDITIONS`).
 #[derive(Clone, Debug)]
 pub struct PufferfishPuff;
 impl Goal for PufferfishPuff {
@@ -985,6 +996,7 @@ impl Goal for PufferfishPuff {
     fn flags(&self) -> u8 {
         0
     }
+    /// `Pufferfish.PufferfishPuffGoal.canUse`: any target the conditions pass within 2.
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         let area = m.bounds().inflate(Vec3::new(2.0, 2.0, 2.0));
         let player = cx
@@ -998,7 +1010,14 @@ impl Goal for PufferfishPuff {
                 && !not_scary_for_pufferfish(s.species)
                 && area.intersects(s.bounds)
         });
-        player || mob
+        // An armor stand is a LivingEntity outside `#not_scary_for_pufferfish`: its
+        // `canBeSeenByAnyone` (visible, not a marker) is all the conditions ask of it.
+        let stand = || {
+            cx.w.armor_stands
+                .iter()
+                .any(|(_, s)| area.intersects(s.bounds))
+        };
+        player || mob || stand()
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.extra.counter = 1;
@@ -1056,9 +1075,19 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
     let amp = if m.fluids.in_water { 1.0 } else { 1.5 };
     match m.species() {
         S::Squid | S::GlowSquid => {
+            const TENTACLES: [&str; 8] = [
+                "tentacle0",
+                "tentacle1",
+                "tentacle2",
+                "tentacle3",
+                "tentacle4",
+                "tentacle5",
+                "tentacle6",
+                "tentacle7",
+            ];
             let angle = m.anim.lerp(TENTACLE_ANGLE, s.partial);
-            for i in 0..8 {
-                p.xrot(&format!("tentacle{i}"), angle);
+            for name in TENTACLES {
+                p.xrot(name, angle);
             }
         }
         S::Cod => p.yrot("tail_fin", -amp * 0.45 * (0.6 * s.age).msin()),
@@ -1735,6 +1764,75 @@ mod pufferfish_sting_tests {
             outcomes,
             vec![true, false],
             "a survival player puffs it; a spectator does not"
+        );
+    }
+
+    /// `Pufferfish.PufferfishPuffGoal.canUse` scans every `LivingEntity` within 2, and
+    /// `ArmorStand.canBeSeenByAnyone` passes a visible, non-marker stand: it puffs the fish.
+    #[test]
+    #[ignore = "daily"]
+    fn an_armor_stand_within_two_blocks_puffs_a_pufferfish() {
+        use crate::entities::ArmorStand;
+        use crate::mobs::world::with_test_world;
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:pufferfish"].clone());
+            // A stand one block beside the fish, then one 4 blocks away.
+            for (dx, invisible, marker) in [
+                (1.0, false, false),
+                (1.0, true, false),
+                (1.0, false, true),
+                (4.0, false, false),
+            ] {
+                let mut stand = ArmorStand::new(2, Vec3::new(0.5 + dx, 64.0, 0.5), 0.0);
+                stand.invisible = invisible;
+                stand.marker = marker;
+                let boxes: Vec<_> = [stand]
+                    .iter()
+                    .filter(|s| s.can_be_seen_by_anyone())
+                    .map(|s| {
+                        let bounds = s.bounds();
+                        let target = crate::mobs::TargetInfo {
+                            position: s.position,
+                            eye_y: s.position.y + 1.7775,
+                            bounds,
+                            hitbox: bounds,
+                            alive: true,
+                            can_be_seen_as_enemy: true,
+                            is_player: false,
+                            creative: false,
+                            passenger: false,
+                        };
+                        (s.id, target)
+                    })
+                    .collect();
+                let world = MobWorld {
+                    player: None,
+                    armor_stands: &boxes,
+                    ..w.clone()
+                };
+                let mut fish = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                fish.no_gravity = true;
+                fish.ai.goals.add(1, PufferfishPuff);
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut fish.ai.goals);
+                goals.tick(&mut fish, &mut cx);
+                outcomes.push((goals.is_running("PufferfishPuff"), fish.extra.counter));
+                fish.ai.goals = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            vec![(true, 1), (false, 0), (false, 0), (false, 0)],
+            "a visible stand beside it puffs it; an invisible one, a marker or a far one does not"
         );
     }
 }

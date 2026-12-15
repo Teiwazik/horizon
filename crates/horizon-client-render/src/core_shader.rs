@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use naga::ShaderStage;
-use naga::front::glsl::{Frontend, Options};
+use naga::front::glsl::Options;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 mod glsl_fixups;
@@ -49,6 +49,13 @@ pub struct Glue<'a> {
     pub finish: &'a str,
     /// The expression the pack's `gl_VertexID` and `gl_VertexIndex` read.
     pub vertex_id: &'a str,
+}
+
+/// The engine's colour storage conversion, applied after the pack's fragment stage.
+pub(crate) struct FragmentGlue<'a> {
+    pub prelude: &'a str,
+    /// A GLSL expression of the vanilla colour `hz_color`.
+    pub color: &'a str,
 }
 
 /// A pipeline's two stages, validated.
@@ -90,14 +97,36 @@ pub fn translate_core_with(
     glue: &Glue,
     provided: &dyn Fn(&str) -> bool,
 ) -> Result<CoreProgram, String> {
+    translate_core_mapped(vertex, fragment, defines, include, glue, provided, None)
+}
+
+pub(crate) fn translate_core_mapped(
+    vertex: &str,
+    fragment: &str,
+    defines: &[&str],
+    include: &dyn Fn(&str) -> Option<String>,
+    glue: &Glue,
+    provided: &dyn Fn(&str) -> bool,
+    fragment_glue: Option<&FragmentGlue<'_>>,
+) -> Result<CoreProgram, String> {
     const CORE: &str = "minecraft:shaders/core/";
-    let vertex_text = glsl_fixups::fixups(&strip_comments(&expand(vertex, CORE, include)?));
-    let fragment_text = glsl_fixups::fixups(&strip_comments(&expand(fragment, CORE, include)?));
+    let vertex_text = glsl_fixups::fixups(&strip_null_directives(&strip_comments(&expand(
+        vertex, CORE, include,
+    )?)));
+    let fragment_text = glsl_fixups::fixups(&strip_null_directives(&strip_comments(&expand(
+        fragment, CORE, include,
+    )?)));
     let mut names = Names::default();
-    let vertex_code = rewrite(&vertex_text, ShaderStage::Vertex, glue, &mut names)
+    let vertex_code = rewrite(&vertex_text, ShaderStage::Vertex, glue, &mut names, None)
         .map_err(|e| format!("vertex shader: {e}"))?;
-    let fragment_code = rewrite(&fragment_text, ShaderStage::Fragment, glue, &mut names)
-        .map_err(|e| format!("fragment shader: {e}"))?;
+    let fragment_code = rewrite(
+        &fragment_text,
+        ShaderStage::Fragment,
+        glue,
+        &mut names,
+        fragment_glue,
+    )
+    .map_err(|e| format!("fragment shader: {e}"))?;
     let vertex = compile(ShaderStage::Vertex, &vertex_code, defines, &names, provided)
         .map_err(|e| format!("vertex shader: {e}"))?;
     let fragment = compile(
@@ -124,15 +153,15 @@ pub fn translate_core_with(
     })
 }
 
-/// A bound on a pack's includes, which are pasted every time.
-const MAX_PASTES: u32 = 1024;
-const MAX_EXPANDED: usize = 1 << 20;
+/// A bound on a pack's includes, which are pasted every time (`post_glsl` keeps the same one).
+pub(crate) const MAX_PASTES: u32 = 1024;
+pub(crate) const MAX_EXPANDED: usize = 1 << 20;
 
 /// The file with its includes inlined (`#include <ns:path>`, `#include "relative"` and the same
 /// with `#moj_import`), `#version` and `#extension` lines dropped. An `#include` is pasted every
 /// time, as vanilla's shaderc does (the files' `#ifndef` guards keep one copy); a `#moj_import`
 /// once.
-fn expand(
+pub(crate) fn expand(
     text: &str,
     dir: &str,
     include: &dyn Fn(&str) -> Option<String>,
@@ -209,6 +238,22 @@ fn include_id(target: &str, dir: &str) -> Option<String> {
         }
     }
     Some(format!("{ns}:{}", parts.join("/")))
+}
+
+/// Replace bare `#` null-directive lines (GLSL §3.3) with empty lines, preserving line numbers.
+fn strip_null_directives(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        if line.trim() != "#" {
+            out.push_str(line);
+        }
+        out.push_str(nl);
+    }
+    out
 }
 
 /// Comments as spaces, line breaks kept.
@@ -382,6 +427,7 @@ fn rewrite(
     stage: ShaderStage,
     glue: &Glue,
     names: &mut Names,
+    fragment_glue: Option<&FragmentGlue<'_>>,
 ) -> Result<String, String> {
     let vertex = stage == ShaderStage::Vertex;
     let mut out = String::from("#version 450 core\n");
@@ -392,9 +438,14 @@ fn rewrite(
             writeln!(out, "{ty} {name};").unwrap();
         }
     }
+    if let Some(glue) = fragment_glue {
+        out.push_str(glue.prelude);
+        out.push('\n');
+    }
     // Where the pack's own code starts: the glue above it is left as it is.
     let pack_start = out.len();
     let mut outputs: Vec<&str> = Vec::new();
+    let mut color_output = false;
     let explicit: Vec<u32> = if vertex {
         text.lines()
             .flat_map(declaration_lines)
@@ -530,17 +581,46 @@ fn rewrite(
                             outputs.len() - 1
                         }) as u32
                     });
-                    writeln!(
-                        out,
-                        "layout(location = {location}) out {} {};",
-                        decl.ty, decl.name
-                    )
-                    .unwrap();
+                    let implicit = decl.location.is_none();
+                    if (location == 0 || implicit) && fragment_glue.is_some() {
+                        // Branches (`#ifdef PER_FACE_LIGHTING` ... `#else`) may name different
+                        // outputs, each first in its branch: the preprocessor keeps the first
+                        // active one as the colour.
+                        color_output = true;
+                        writeln!(
+                            out,
+                            "{} {};\n#ifndef hz_pack_color\n#define hz_pack_color {}\n#endif",
+                            decl.ty, decl.name, decl.name
+                        )
+                        .unwrap();
+                    } else {
+                        writeln!(
+                            out,
+                            "layout(location = {location}) out {} {};",
+                            decl.ty, decl.name
+                        )
+                        .unwrap();
+                    }
                 }
             }
         }
     }
     if !vertex {
+        if let Some(glue) = fragment_glue {
+            if !color_output {
+                return Err("no colour output".into());
+            }
+            let pack = rename_main(&out[pack_start..]);
+            let mut code = format!("{}{pack}", &out[..pack_start]);
+            writeln!(
+                code,
+                "layout(location=0) out vec4 hz_out;\n\
+                 void main() {{ hz_main(); vec4 hz_color = hz_pack_color; hz_out = {}; }}",
+                glue.color,
+            )
+            .unwrap();
+            return Ok(code);
+        }
         return Ok(out);
     }
     // The pack's `gl_VertexID` and 26.3's `gl_VertexIndex` both mean vanilla's vertex number
@@ -598,30 +678,8 @@ fn compile(
         let (name, value) = define.split_once(' ').unwrap_or((define, ""));
         options.defines.insert(name.to_owned(), value.to_owned());
     }
-    let module = Frontend::default().parse(&options, code).map_err(|e| {
-        e.errors
-            .iter()
-            .map(|e| {
-                let start = e.meta.to_range().map_or(0, |r| r.start);
-                let line = code[..start.min(code.len())].matches('\n').count() + 1;
-                let source = code.lines().nth(line - 1).unwrap_or("").trim();
-                format!("line {line} ({source}): {}", e.kind)
-            })
-            .collect::<Vec<_>>()
-            .join("; ")
-    })?;
-    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
-        .validate(&module)
-        .map_err(|e| {
-            let inner = e.into_inner();
-            let mut message = inner.to_string();
-            let mut source = std::error::Error::source(&inner);
-            while let Some(s) = source {
-                write!(message, ": {s}").unwrap();
-                source = s.source();
-            }
-            message
-        })?;
+    // Both recurse per level of the shader's nesting: on the stack sized for it.
+    let (module, info) = horizon_shaders::on_glsl_stack(|| parse_and_validate(&options, code))??;
     let entry = info.get_entry_point(0);
     for (handle, global) in module.global_variables.iter() {
         let Some(binding) = global.binding.as_ref().map(|b| b.binding) else {
@@ -638,6 +696,45 @@ fn compile(
         }
     }
     Ok(module)
+}
+
+fn parse_and_validate(
+    options: &Options,
+    code: &str,
+) -> Result<(naga::Module, naga::valid::ModuleInfo), String> {
+    let module = horizon_shaders::parse_glsl(options, code).map_err(|e| {
+        const MAX_ERRORS: usize = 5;
+        let total = e.errors.len();
+        let mut msg = e
+            .errors
+            .iter()
+            .take(MAX_ERRORS)
+            .map(|e| {
+                let start = e.meta.to_range().map_or(0, |r| r.start);
+                let line = code[..start.min(code.len())].matches('\n').count() + 1;
+                let source = code.lines().nth(line - 1).unwrap_or("").trim();
+                format!("line {line} ({source}): {}", e.kind)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if total > MAX_ERRORS {
+            let _ = write!(msg, "; ... (+{} more)", total - MAX_ERRORS);
+        }
+        msg
+    })?;
+    let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .map_err(|e| {
+            let inner = e.into_inner();
+            let mut message = inner.to_string();
+            let mut source = std::error::Error::source(&inner);
+            while let Some(s) = source {
+                write!(message, ": {s}").unwrap();
+                source = s.source();
+            }
+            message
+        })?;
+    Ok((module, info))
 }
 
 /// The locations the entry point reads (`inputs`) or writes.
@@ -990,6 +1087,33 @@ mod tests {
         );
     }
 
+    /// `entity.fsh` in shape: each `PER_FACE_LIGHTING` branch names its own colour output.
+    #[test]
+    fn the_colour_output_follows_the_active_branch() {
+        let fsh = "#version 330\n#include <minecraft:dynamictransforms.glsl>\n\
+            uniform sampler2D Sampler0;\n\
+            layout(location = 2) in vec4 vertexColor;\nlayout(location = 3) in vec2 texCoord0;\n\
+            #ifdef PER_FACE_LIGHTING\nout vec4 litColor;\n#else\nout vec4 culledColor;\n#endif\n\
+            void main() {\n    vec4 color = texture(Sampler0, texCoord0) * vertexColor;\n\
+            #ifdef PER_FACE_LIGHTING\n    litColor = color;\n#else\n    culledColor = color;\n#endif\n}\n";
+        let output = FragmentGlue {
+            prelude: "",
+            color: "hz_color",
+        };
+        for defines in [&["PER_FACE_LIGHTING"][..], &[]] {
+            translate_core_mapped(
+                VANILLA_VSH,
+                fsh,
+                defines,
+                &include,
+                &GLUE,
+                &|_| false,
+                Some(&output),
+            )
+            .unwrap_or_else(|e| panic!("{defines:?}: {e}"));
+        }
+    }
+
     #[test]
     fn includes_resolve_by_id_or_from_the_including_folder() {
         assert_eq!(
@@ -1004,5 +1128,41 @@ mod tests {
             include_id("\"../include/fog.glsl\"", "minecraft:shaders/core/").as_deref(),
             Some("minecraft:shaders/include/fog.glsl")
         );
+    }
+
+    #[test]
+    fn bare_hash_null_directive_lines_are_stripped_preserving_lines() {
+        let src = "#version 330\n#\n   #  \nvoid main() {\n#\n}\n";
+        assert_eq!(
+            strip_null_directives(src),
+            "#version 330\n\n\nvoid main() {\n\n}\n"
+        );
+        let fsh = "#version 330\n#\nout vec4 fragColor;\nvoid main() {\n    #\n    fragColor = vec4(1.0);\n}\n";
+        let vsh =
+            "#version 330\nin vec3 Position;\nvoid main() { gl_Position = vec4(Position, 1.0); }\n";
+        let glue = Glue {
+            inputs: &[("Position", "vec3")],
+            prelude: "layout(location = 0) in vec3 hz_position;",
+            setup: "Position = hz_position;",
+            finish: "",
+            vertex_id: "int(gl_VertexIndex)",
+        };
+        translate_core(vsh, fsh, &[], &include, &glue).unwrap();
+    }
+
+    #[test]
+    fn compile_truncates_errors_beyond_five() {
+        let bad_lines = "#unknown\n".repeat(10);
+        let code = format!("#version 330 core\nvoid main() {{\n{bad_lines}}}\n");
+        let err = compile(
+            ShaderStage::Fragment,
+            &code,
+            &[],
+            &Names::default(),
+            &|_| true,
+        )
+        .unwrap_err();
+        assert!(err.contains("; ... (+"), "{err}");
+        assert_eq!(err.matches("line ").count(), 5, "{err}");
     }
 }

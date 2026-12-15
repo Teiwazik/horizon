@@ -463,7 +463,14 @@ fn migration_leaves_both_files_untouched_when_version_or_instance_data_cannot_be
     // Joined part by part: the errors name the path with the platform's separators.
     let port = game.join("ports").join("family-pack").join("pack.json");
     let registry = game.join("horizon-packs").join("quiet").join("pack.json");
+    put(&game.join("ports/downloads/old.mrpack"), "legacy download");
+    fs::create_dir_all(game.join("horizon-packs/unfinished")).unwrap();
+    fs::create_dir_all(game.join("instances/empty")).unwrap();
     put(&port, "broken Java pack");
+    assert!(modpacks::listed_checked_in(&game.join("ports"))
+        .err()
+        .unwrap()
+        .contains(&port.display().to_string()));
     assert!(absorb_held_selection()
         .unwrap_err()
         .contains(&port.display().to_string()));
@@ -475,7 +482,14 @@ fn migration_leaves_both_files_untouched_when_version_or_instance_data_cannot_be
         ..Default::default()
     };
     put(&port, &serde_json::to_string(&manifest).unwrap());
-    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    let listed = modpacks::listed_checked_in(&game.join("ports")).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].slug, "family-pack");
+
+    put(&registry, "broken registry pack");
+    assert!(registry_pack::list_checked_in(&game.join("horizon-packs"))
+        .unwrap_err()
+        .contains(&registry.display().to_string()));
     assert!(absorb_held_selection()
         .unwrap_err()
         .contains(&registry.display().to_string()));
@@ -486,6 +500,9 @@ fn migration_leaves_both_files_untouched_when_version_or_instance_data_cannot_be
         &registry,
         r#"{"id":"quiet","name":"Quiet","version":"1.0","sha256":"00","mods":[]}"#,
     );
+    let listed = registry_pack::list_checked_in(&game.join("horizon-packs")).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "quiet");
     absorb_held_selection().unwrap();
     assert!(backend::Settings::load().instance_versions_migrated);
     for id in ["port:family-pack", "pack:quiet"] {
@@ -830,6 +847,30 @@ fn a_java_instance_plays_one_minecraft_version_in_its_own_folder() {
 
 /// Delete moves an instance's folder to the Trash and forgets it; one deleted outside the
 /// launcher is forgotten when the list is next read (#horizon-bugs: an instance that stayed).
+/// Groups order case-insensitively (names already did): case variants of
+/// one group sit together instead of ASCII capitals splitting them apart.
+#[test]
+fn groups_sort_case_insensitively_with_their_names() {
+    let root = scratch("group-case");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    for (name, group) in [
+        ("one", "Beta"),
+        ("two", "alpha"),
+        ("three", "Alpha"),
+        ("four", "beta"),
+    ] {
+        create_in(&home, &data, name, None, None).unwrap();
+        edit_in(&home, &data, name, |m| m.group = Some(group.into())).unwrap();
+    }
+    let groups: Vec<String> = list_in(&home, &data)
+        .into_iter()
+        .filter_map(|i| i.group)
+        .collect();
+    assert_eq!(groups, ["Alpha", "alpha", "beta", "Beta"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn deleted_instances_go_to_the_trash_and_are_forgotten() {
     let root = scratch("delete");
@@ -1090,4 +1131,153 @@ fn a_pinned_version_that_is_gone_stays_unresolved() {
     assert_eq!(instance(None, None).missing_pin(&installed), None);
     let java = Some(JavaGame::default());
     assert_eq!(instance(Some("v-a"), java).missing_pin(&installed), None);
+}
+
+/// A sparse file of `len` bytes: it weighs nothing on disk, and reading it whole would allocate.
+fn sparse(path: &Path, len: u64) {
+    fs::File::create(path).unwrap().set_len(len).unwrap();
+}
+
+#[test]
+fn a_file_over_the_cap_is_not_read() {
+    let dir = scratch("capped");
+    let file = dir.join(PICTURE);
+    fs::write(&file, b"abc").unwrap();
+    assert_eq!(read_capped(&file, 3).unwrap(), b"abc");
+    assert!(read_capped(&file, 2).is_err());
+    assert!(read_capped(&dir.join("missing"), 3).is_err());
+    // Just over the cap: refused from its size, without a read of the zeros.
+    sparse(&file, MAX_PICTURE_FILE + 1);
+    assert!(read_capped(&file, MAX_PICTURE_FILE).is_err());
+    sparse(&file, MAX_TEXT_FILE + 1);
+    assert!(read_text_capped(&file, MAX_TEXT_FILE).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_server_folder_at_or_inside_an_instance_is_refused_by_name() {
+    let root = scratch("server-folder");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    fs::create_dir_all(&alpha).unwrap();
+    let refuse = |path: &Path| refuse_server_path_in(path, &game, &data).unwrap_err();
+    // The default instance is the game home itself, and a folder inside it.
+    assert!(refuse(&game).contains("Horizon"));
+    assert!(refuse(&game.join("saves/World/server")).contains("Horizon"));
+    // An own instance, the folder itself and one not made yet inside it.
+    assert!(refuse(&alpha).contains("alpha"));
+    assert!(refuse(&alpha.join("mine")).contains("alpha"));
+    // Pack profiles play from `<work>/home`.
+    assert!(refuse(&game.join("ports/small-pack/home")).contains("Small Pack"));
+    assert!(refuse(&game.join("horizon-packs/cozy/home")).contains("Cozy"));
+    // An instance folder that does not exist yet is still an instance folder.
+    assert!(refuse(&game.join("instances/future/mine")).contains("future"));
+    // Siblings are not inside: a folder beside the game home, and the launcher's own
+    // servers folder beside it, are ordinary server folders.
+    for folder in [root.join("horizon-server"), data.join("servers/mine")] {
+        assert!(
+            refuse_server_path_in(&folder, &game, &data).is_ok(),
+            "{folder:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_server_folder_through_a_link_to_an_instance_is_refused() {
+    let root = scratch("server-folder-link");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    put(&alpha.join("options.txt"), "fov:90\n");
+    let before = files(&alpha);
+    std::os::unix::fs::symlink(&alpha, root.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&game, root.join("game-alias")).unwrap();
+    let refuse = |path: &Path| refuse_server_path_in(path, &game, &data).unwrap_err();
+    assert!(refuse(&root.join("alias")).contains("alpha"));
+    // The leaf does not exist yet: the link in its existing parent gives it away.
+    assert!(refuse(&root.join("alias/mine")).contains("alpha"));
+    assert!(refuse(&root.join("game-alias/mine")).contains("Horizon"));
+    assert_eq!(
+        files(&alpha),
+        before,
+        "nothing was written into the instance"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_segment_before_dotdot_does_not_hide_a_link_to_an_instance() {
+    let root = scratch("server-folder-dotdot-link");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    put(&alpha.join("options.txt"), "fov:90\n");
+    let before = files(&alpha);
+    let safe = root.join("safe");
+    fs::create_dir_all(&safe).unwrap();
+    std::os::unix::fs::symlink(&alpha, safe.join("alias")).unwrap();
+    // `missing` does not exist, so resolving stops at `safe`; folding `..` lexically would
+    // land on the link without following it, and creating `missing` later would reach the
+    // instance through it. The resolved path must follow the link and be refused.
+    let via = safe.join("missing/../alias");
+    let refused = refuse_server_path_in(&via, &game, &data).unwrap_err();
+    assert!(refused.contains("alpha"), "{refused}");
+    assert_eq!(resolved_path(&via), resolved_path(&alpha));
+    assert_eq!(
+        files(&alpha),
+        before,
+        "nothing was written into the instance"
+    );
+    assert!(!safe.join("missing").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_server_program_or_resources_inside_an_instance_is_refused() {
+    let root = scratch("server-paths");
+    let (game, data) = (root.join("horizon"), root.join("launcher"));
+    player_home(&game);
+    let alpha = game.join("instances/alpha");
+    fs::create_dir_all(&alpha).unwrap();
+    let folder = root.join("servers/mine");
+    let program = alpha.join("versions/nightly/horizon-client");
+    let refused = refuse_server_paths_in(&[&folder, &program], &game, &data).unwrap_err();
+    assert!(refused.contains("alpha"), "{refused}");
+    let resources = game.join("horizon-packs/cozy/home/resources");
+    let refused = refuse_server_paths_in(&[&folder, &resources], &game, &data).unwrap_err();
+    assert!(refused.contains("Cozy"), "{refused}");
+    assert!(refuse_server_paths_in(&[&folder], &game, &data).is_ok());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn component_prefix_matching_is_componentwise_and_folds_case_only_on_windows() {
+    assert!(is_within(Path::new("/a/b/c"), Path::new("/a/b")));
+    assert!(is_within(Path::new("/a/b"), Path::new("/a/b")));
+    assert!(!is_within(Path::new("/a/bc"), Path::new("/a/b")));
+    assert!(!is_within(Path::new("/a"), Path::new("/a/b")));
+    #[cfg(windows)]
+    {
+        assert!(is_within(Path::new(r"C:\A\B\c"), Path::new(r"C:\a\b")));
+        assert_eq!(
+            structural_instance(Path::new("INSTANCES/Future/mine")).as_deref(),
+            Some("Future")
+        );
+        assert_eq!(
+            structural_instance(Path::new("Ports/Pack/HOME")).as_deref(),
+            Some("Pack")
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(!is_within(Path::new("/A/B/c"), Path::new("/a/b")));
+        assert_eq!(
+            structural_instance(Path::new("INSTANCES/Future/mine")),
+            None
+        );
+    }
 }

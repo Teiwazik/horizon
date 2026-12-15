@@ -596,6 +596,12 @@ async fn open_backend(
         None
     };
     let dxc_found = dxc.is_some();
+    dx12_compiler::note_fxc_until_asked(dx12_compiler::dxc_on_request(
+        &adapter.get_info(),
+        forced,
+        sm_6_5,
+        dx12_compiler::bundled_dll().is_some(),
+    ));
     let (instance, surface, adapter) = dxc.unwrap_or((instance, surface, adapter));
     if adapter.get_info().backend == wgpu::Backend::Dx12 {
         crate::crash::set_detail(
@@ -642,11 +648,14 @@ async fn open_backend(
                 kind: other.get_info().device_type,
                 presents: surface
                     .as_ref()
-                    .is_some_and(|s| !s.get_capabilities(other).formats.is_empty()),
+                    .is_none_or(|s| !s.get_capabilities(other).formats.is_empty()),
                 tried: tried.contains(&other.get_info()),
             })
             .collect();
-        let Some(next) = pick_adapter(&choices, allow_cpu) else {
+        let next = (tried.len() < others.len())
+            .then(|| pick_adapter(&choices, allow_cpu))
+            .flatten();
+        let Some(next) = next else {
             log::warn!(
                 "Horizon renderer: skipping {} on {name}: {what} ({why}), and no other {name} \
                  adapter can stand in",
@@ -665,16 +674,13 @@ async fn open_backend(
         );
     }
 }
-/// Whether `open_backend` tries another adapter of the backend after `failure`; otherwise the
-/// failure ends the backend. One that can't present to the window gives way (#13493). One whose
-/// device failed to open gives way only on the search's last, software-allowed try:
-/// `request_adapter` hands back the same GPU there, and DirectX 12 tries no other backend
-/// (`device_search`), so without this WARP never stands in for a GPU whose DirectX 12 device
-/// fails to open (#18291).
-fn gives_way(failure: &AdapterFailure, allow_cpu: bool) -> bool {
+/// Whether `open_backend` tries another untried adapter of the backend after `failure`.
+/// One that can't present gives way (#13493), and one whose device failed to open also gives
+/// way so a working integrated GPU (or WARP when `allow_cpu` is true, #18291) can stand in
+/// without looping (`tried` tracks failed adapters).
+fn gives_way(failure: &AdapterFailure, _allow_cpu: bool) -> bool {
     match failure {
-        AdapterFailure::CannotPresent(_) => true,
-        AdapterFailure::Failed(_) => allow_cpu,
+        AdapterFailure::CannotPresent(_) | AdapterFailure::Failed(_) => true,
     }
 }
 /// A surface for `window` (none `offscreen`) and the adapter `open_backend`
@@ -757,18 +763,115 @@ const NO_GPU_DRIVER: &str = "No Metal graphics device found";
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
+
+/// Privacy-safe JSON diagnostic report for `--gpu-diag`: enumerates wgpu adapters,
+/// downlevel capabilities, limits, and host CPU/RAM without user paths or hostnames.
+pub fn gpu_diag_json() -> String {
+    let machine = horizon_system::Machine::detect();
+    let ram = horizon_system::ram_bytes();
+    let workers = horizon_threads::worker_count();
+    let instance = wgpu::Instance::new(instance_descriptor(
+        wgpu::Backends::all(),
+        None,
+        true,
+        wgpu::Dx12Compiler::Fxc,
+    ));
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let adapter_entries: Vec<serde_json::Value> = adapters
+        .iter()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            let limits = adapter.limits();
+            let downlevel = adapter.get_downlevel_capabilities();
+            let features = adapter.features();
+            serde_json::json!({
+                "name": info.name,
+                "vendor": info.vendor,
+                "device": info.device,
+                "device_type": format!("{:?}", info.device_type),
+                "backend": format!("{:?}", info.backend),
+                "driver": info.driver,
+                "driver_info": info.driver_info,
+                "supports_timestamps": features.contains(wgpu::Features::TIMESTAMP_QUERY),
+                "downlevel_flags": format!("{:?}", downlevel.flags),
+                "limits": {
+                    "max_texture_dimension_2d": limits.max_texture_dimension_2d,
+                    "max_texture_array_layers": limits.max_texture_array_layers,
+                    "max_storage_buffers_per_shader_stage": limits.max_storage_buffers_per_shader_stage,
+                    "max_storage_textures_per_shader_stage": limits.max_storage_textures_per_shader_stage,
+                    "max_compute_invocations_per_workgroup": limits.max_compute_invocations_per_workgroup,
+                    "max_buffer_size": limits.max_buffer_size,
+                    "max_storage_buffer_binding_size": limits.max_storage_buffer_binding_size,
+                }
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "system": {
+            "os": machine.os,
+            "arch": machine.arch,
+            "cpu_threads": machine.threads,
+            "cpu_cores": machine.cores,
+            "workers": workers,
+            "ram_bytes": ram,
+        },
+        "adapters": adapter_entries,
+    });
+    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AdapterFailure, gives_way};
-    /// #18291: on DirectX 12's software-allowed last try a GPU whose device fails to open gives way
-    /// to another adapter (WARP); on the GPU tries it ends the backend as before. One that can't
-    /// present always gives way (#13493).
+    use super::{AdapterChoice, AdapterFailure, gives_way, gpu_diag_json, pick_adapter};
+    /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
+    /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
+    /// Already-tried adapters are skipped so the search cannot loop.
     #[test]
-    fn a_device_that_fails_to_open_gives_way_only_on_the_software_try() {
-        let failed = || AdapterFailure::Failed("E_INVALIDARG".into());
-        assert!(gives_way(&failed(), true));
-        assert!(!gives_way(&failed(), false));
+    fn failed_or_non_presenting_adapter_gives_way_without_retrying_itself() {
+        let failed = AdapterFailure::Failed("E_INVALIDARG".into());
+        assert!(gives_way(&failed, true));
+        assert!(gives_way(&failed, false));
         let cannot_present = AdapterFailure::CannotPresent("no formats".into());
         assert!(gives_way(&cannot_present, false));
+
+        // Discrete GPU failed (`tried = true`), integrated GPU untried -> picks iGPU.
+        let choices = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::IntegratedGpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&choices, false), Some(1));
+
+        // Only tried dGPU and a CPU adapter when `allow_cpu = false` -> returns None.
+        let no_other_hw = [
+            AdapterChoice {
+                kind: wgpu::DeviceType::DiscreteGpu,
+                presents: true,
+                tried: true,
+            },
+            AdapterChoice {
+                kind: wgpu::DeviceType::Cpu,
+                presents: true,
+                tried: false,
+            },
+        ];
+        assert_eq!(pick_adapter(&no_other_hw, false), None);
+        assert_eq!(pick_adapter(&no_other_hw, true), Some(1));
+    }
+
+    #[test]
+    fn gpu_diag_json_is_valid_and_contains_system_and_adapters() {
+        let json = gpu_diag_json();
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid diag JSON");
+        assert!(parsed.get("system").is_some());
+        assert!(parsed["adapters"].is_array());
     }
 }

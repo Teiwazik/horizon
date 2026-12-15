@@ -163,10 +163,12 @@ class ParityRunnerTests(unittest.TestCase):
         old = [*parity.artifacts_of(["cargo", "build", "--release", "-p", "horizon-world", "--example", "world_probe"]),
                *parity.artifacts_of(["cargo", "build", "--profile", "release", "--bin", "horizon-parity"]),
                ["bin", "horizon-client", "release", ["-p", "horizon-game"], False]]
-        new = [*parity.artifacts_of(["cargo", "build", "--profile", "fast", "-p", "horizon-world", "--example", "world_probe"]),
-               *parity.artifacts_of(["cargo", "build", "--profile", "fast", "--bin", "horizon-parity"]),
-               *parity.artifacts_of(fast_bins.command("horizon-client"))]
-        self.assertEqual(parity.prebuild_commands(old, packages), parity.prebuild_commands(new, packages))
+        self.assertEqual(parity.prebuild_commands(old, packages), [
+            ["cargo", "build", "--locked", "--profile", "fast", "--bin", "horizon-parity"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "horizon-game", "-p", "horizon-client-lib",
+             "-p", "horizon-server", "-p", "horizon-official", "-p", "horizon-relay", "--bin", "horizon-client"],
+            ["cargo", "build", "--locked", "--profile", "fast", "-p", "horizon-world", "--example", "world_probe"],
+        ])
         tests = [parity.test_selection(["cargo", "test", flag, "-p", "horizon-world", "--lib"])
                  for flag in ("--release", "-r")]
         tests.append(["--profile", "release", "-p", "horizon-world", "--lib"])
@@ -588,15 +590,16 @@ class ParityRunnerTests(unittest.TestCase):
         lines = ["cargo 1/3: dev one: Ns, 0 crates compiled", f"cargo 1/3 {cache}",
                  "cargo 2/3: dev none: Ns, 0 crates compiled", f"cargo 2/3 {cache}",
                  "cargo 3/3: dev three: Ns, 0 crates compiled", f"cargo 3/3 {cache}"]
-        self.assertEqual([untimed(line) for line in
-                          (folder / "prebuild-calls.txt").read_text(encoding="utf-8").splitlines()], lines)
+        *calls, disk = (folder / "prebuild-calls.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([untimed(line) for line in calls], lines)
+        self.assertRegex(disk, r"^disk after the prebuild: \d+\.\d GB free of \d+\.\d GB$", "no build folder yet: no size line")
         printed = self.printed(events)
         self.assertEqual([line for line in printed if "--timings" in line], [])
         self.assertEqual([line.strip() for line in printed if line.strip() in lines], lines)
         missing, = [line for line in printed if "prebuild timings" in line]
         self.assertTrue(missing.startswith("  prebuild timings: no report kept for cargo 2/3 ("), missing)
-        # The text file and the cap come after the compile turn.
-        self.assertEqual(events[-2:], [("released",), ("finish",)])
+        # The disk line, the text file and the cap come after the compile turn.
+        self.assertEqual(events[-3:], [("released",), ("print", f"  {disk}"), ("finish",)])
 
     def test_only_a_fresh_regular_report_within_the_cap_is_kept(self):
         def stale(target, state):
@@ -853,6 +856,9 @@ class ParityRunnerTests(unittest.TestCase):
         self.assertEqual(parity.describe_target_sizes({"debug": 1 << 20, "fast": 3 << 20}),
                          "build folder after the prebuild: 4.0 GB (fast 3.0 GB, debug 1.0 GB)")
         self.assertIsNone(parity.report(lambda: parity.describe_target_sizes({})), "no folder yet: no line")
+        usage = mock.patch.object(parity.shutil, "disk_usage", return_value=SimpleNamespace(total=500 << 30, used=0, free=37 << 29))
+        with usage:
+            self.assertEqual(parity.describe_free_disk(Path("target")), "disk after the prebuild: 18.5 GB free of 500.0 GB")
 
     def test_the_build_folder_is_measured_only_after_a_normal_prebuild(self):
         measured = []
@@ -871,15 +877,17 @@ class ParityRunnerTests(unittest.TestCase):
             (built, _), _, _, state, _ = self.prebuild_with_fake_cargo(["one"], prepare=built_folder)
             self.assertTrue(built)
             folder, = state.iterdir()
-            self.assertIn("build folder after the prebuild: 0.0 GB (fast 0.0 GB)",
+            self.assertIn("build folder after the prebuild: 0.0 GB (fast 0.0 GB)\ndisk after the prebuild: ",
                           (folder / "prebuild-calls.txt").read_text(encoding="utf-8"))
-        # A du that times out leaves the line out, and the reports still publish.
+        # A du that times out leaves its line out, and the reports still publish.
         timeout = mock.patch.object(parity, "target_sizes", side_effect=subprocess.TimeoutExpired("du", 30))
         (built, _), _, _, state, _ = self.prebuild_with_fake_cargo(["one"], prepare=built_folder, patches=[timeout])
         self.assertTrue(built)
         folder, = state.iterdir()
         self.assertEqual(sorted(path.name for path in folder.iterdir()), ["cargo-01.html", "prebuild-calls.txt"])
-        self.assertNotIn("build folder", (folder / "prebuild-calls.txt").read_text(encoding="utf-8"))
+        calls = (folder / "prebuild-calls.txt").read_text(encoding="utf-8")
+        self.assertNotIn("build folder", calls)
+        self.assertIn("disk after the prebuild: ", calls)
 
     def test_a_collection_that_cannot_be_finished_publishes_nothing(self):
         failures = {"the cap": ({}, mock.patch.object(parity.PrebuildTimings, "size",
@@ -2418,10 +2426,11 @@ class KnownFlakyTests(unittest.TestCase):
             results, _ = parity.run(scripts, state, None, "env", [executor], True, rounds, flaky)
         return results, executor.started
 
-    def test_a_known_flaky_failure_runs_once_more_from_scratch_and_says_so(self):
+    def test_a_known_flaky_failure_stays_failed_and_runs_a_diagnostic_retry(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual(results["dedicated_server"]["status"], "pass")
+        self.assertEqual(results["dedicated_server"]["status"], "fail")
         self.assertEqual(results["dedicated_server"]["retried"], "known flaky")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "pass")
         # The first run reused oracle results; a known flaky harness doesn't lose that by flaking.
         self.assertTrue(results["dedicated_server"]["oracle_reuse"])
         self.assertEqual(started, [("dedicated_server", True), ("dedicated_server", False)])
@@ -2429,11 +2438,13 @@ class KnownFlakyTests(unittest.TestCase):
     def test_only_once(self):
         results, started = self.run_harnesses({"dedicated_server": ["fail", "fail"]}, {"dedicated_server": "timer"})
         self.assertEqual(results["dedicated_server"]["status"], "fail")
+        self.assertEqual(results["dedicated_server"]["retry_status"], "fail")
         self.assertEqual(len(started), 2)
 
-    def test_other_harnesses_keep_only_the_reused_oracle_retry(self):
+    def test_reused_oracle_failure_stays_failed_and_clears_reuse_when_fresh_rerun_passes(self):
         results, started = self.run_harnesses({"food": ["fail", "pass"]}, {"dedicated_server": "timer"})
-        self.assertEqual((results["food"]["status"], results["food"]["retried"]), ("pass", "reused oracle results"))
+        self.assertEqual((results["food"]["status"], results["food"]["retried"], results["food"]["retry_status"]),
+                         ("fail", "reused oracle results", "pass"))
         self.assertEqual(started, [("food", True), ("food", False)])
         self.assertFalse(results["food"]["oracle_reuse"])
 
@@ -2449,6 +2460,7 @@ class KnownFlakyTests(unittest.TestCase):
                 (Path(tmp) / "logs/food.log").write_text("the first run")
                 state = {"harnesses": {"food": {"status": "pass", "oracle_reuse": True}}}
                 results, _ = parity.run({"food": ["fail", "pass"]}, state, None, "env", [FakeExecutor()], True)
+                self.assertEqual(results["food"]["status"], "fail")
                 self.assertEqual(results["food"]["retried"], "reused oracle results")
                 self.assertEqual(sorted(path.name for path in (Path(tmp) / "logs").iterdir()), logs)
 
@@ -2462,11 +2474,18 @@ class KnownFlakyTests(unittest.TestCase):
             summary = Path(tmp) / "summary.md"
             with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}), \
                     mock.patch("builtins.print"):
-                parity.report_retries({"dedicated_server": {"status": "pass", "retried": "known flaky"},
-                                       "food": {"status": "pass"}}, {"dedicated_server": "timer"})
+                parity.report_retries(
+                    {"dedicated_server": {"status": "fail", "retried": "known flaky", "retry_status": "pass"},
+                     "food": {"status": "fail", "retried": "reused oracle results", "retry_status": "pass"},
+                     "light": {"status": "pass"}},
+                    {"dedicated_server": "timer"},
+                )
             text = summary.read_text()
-        self.assertIn("RETRIED dedicated_server: failed, then passed on its one retry (known flaky: timer", text)
-        self.assertNotIn("food", text)
+        self.assertIn("RETRIED dedicated_server: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "known flaky: timer", text)
+        self.assertIn("RETRIED food: failed, then passed on its diagnostic rerun (counts as failed; "
+                      "its first run reused oracle results; it no longer reuses them)", text)
+        self.assertNotIn("light", text)
 
     def test_the_known_flaky_list_has_a_reason_per_harness(self):
         flaky = parity.known_flaky(parity.host_config())

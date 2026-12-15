@@ -42,10 +42,11 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
             level,
         )];
         let stack = ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count: 1,
             damage: case["damage"].as_u64().unwrap() as u32,
-            extra: Some(Box::new(extra)),
+            extra: Some(std::sync::Arc::new(extra)),
         };
         let ctx = EffectContext {
             tool: Some(&stack.item),

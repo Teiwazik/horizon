@@ -12,6 +12,8 @@ pub const SORT_KEY: &str = "horizon.sort";
 const SKIN_LAYERS_KEY: &str = "threeDSkinLayers";
 /// The emote wheel's key, here and in the `key_key.emote` line #10092 wrote to `options.txt`.
 const EMOTE_KEY: &str = "emoteKey";
+/// The fullbright toggle's key (`key.fullbright`), which vanilla has no line for at all.
+const FULLBRIGHT_KEY: &str = "fullbrightKey";
 const OLD_EMOTE_LINE: &str = "key_key.emote";
 
 /// The minimap's sizes in GUI pixels, and its zooms in blocks per pixel.
@@ -60,8 +62,6 @@ pub struct Extras {
     /// Modrinth. Off by default: it is Horizon's own and the screen is
     /// otherwise vanilla's (tools/test_pack_screen_parity.py).
     pub pack_browser: bool,
-    /// Make /pregen available in single-player and hosted LAN worlds.
-    pub pregen: bool,
     pub fullbright: bool,
     /// Held, dropped and burning light sources light their surroundings (`dynamic_light`).
     pub dynamic_lights: bool,
@@ -113,8 +113,6 @@ pub struct Extras {
     /// Positional sounds leave a few static sound channels free for UI sounds
     /// and others played to the listener (`sound_engine::HEARD_RESERVE`).
     pub ui_sound_reserve: bool,
-    /// The player's own name tag over its model in third person.
-    pub own_name_tag: bool,
     /// NeoForge's `skipModdedSplashesIfVanillaModified`, on by default: a
     /// pack's own `minecraft` splashes replace every namespace's
     /// (`horizon_client::splashes::pool`). No Extras page entry.
@@ -133,6 +131,9 @@ pub struct Extras {
     /// `Settings::keys`, bound in Controls with the vanilla ones; it is only kept in this file
     /// so that `options.txt` stays vanilla's (`Settings::load` hands it over, `save` takes it back).
     pub emote_key: String,
+    /// Fullbright's key (`key.fullbright`), kept here like `emote_key`: unbound by default, so
+    /// the switch in the Video settings is the only way to it until a player picks a key.
+    pub fullbright_key: String,
     /// A new chat line slides in from the left while it fades in (`Chat::layout`).
     pub chat_animation: bool,
     /// The indicator bar at the left of a chat line (on by default, as vanilla).
@@ -158,6 +159,10 @@ pub struct Extras {
     /// The wheel over a cycle button in the settings changes it (`CycleButton.mouseScrolled`,
     /// on by default as vanilla); off, the wheel only scrolls the list.
     pub wheel_cycles_settings: bool,
+    /// After a minute idle on the title screen, the 3D `"RUST EDITION"` banner smoothly tilts
+    /// toward the cursor (`titleBannerParallax`). Off by default: vanilla's title banner is
+    /// static.
+    pub title_banner_parallax: bool,
     /// The built-in music tracks the Music page turned off (sound ids): they
     /// leave every pool they play in (`musicOff`, empty by default: vanilla's
     /// random selection).
@@ -170,6 +175,12 @@ pub struct Extras {
     /// painted texel of a player's outer layer drawn as a slab
     /// (`horizon_client::mobs::skin_layers`).
     pub three_d_skin_layers: bool,
+    /// Fix reversed hotbar scrolling with Shift held on macOS (MC-266429,
+    /// `macosShiftHotbarScrollFix`, Options, Controls): macOS turns a Shift
+    /// wheel scroll horizontal and vanilla negates that axis, so the hotbar
+    /// runs backwards (`mouse::hotbar_wheel`). Off by default, the scroll is
+    /// vanilla's.
+    pub macos_shift_hotbar_scroll_fix: bool,
     /// The PvP & HUD page's options (`pvp`).
     pub pvp: crate::pvp::Pvp,
 }
@@ -177,7 +188,6 @@ impl Default for Extras {
     fn default() -> Self {
         Self {
             pack_browser: false,
-            pregen: false,
             fullbright: false,
             dynamic_lights: false,
             zoom: false,
@@ -202,7 +212,6 @@ impl Default for Extras {
             minimap_rotate: false,
             auto_reconnect: false,
             ui_sound_reserve: false,
-            own_name_tag: false,
             skip_modded_splashes_if_vanilla_modified: true,
             hide_block_particles: false,
             mouse_tweaks: false,
@@ -210,6 +219,7 @@ impl Default for Extras {
             sort: false,
             sort_key: "key.keyboard.unknown".into(),
             emote_key: crate::keybinds::KeyBinds::default_of("key.emote").into(),
+            fullbright_key: crate::keybinds::KeyBinds::default_of("key.fullbright").into(),
             chat_animation: false,
             chat_indicator: true,
             no_ai: false,
@@ -220,9 +230,11 @@ impl Default for Extras {
             splitscreen_three: 0,
             splitscreen_names: true,
             wheel_cycles_settings: false,
+            title_banner_parallax: false,
             music_off: Vec::new(),
             music_page: false,
             three_d_skin_layers: false,
+            macos_shift_hotbar_scroll_fix: false,
             pvp: Default::default(),
         }
     }
@@ -310,7 +322,6 @@ impl Extras {
             };
             match key.trim() {
                 "packBrowser" => e.pack_browser = flag(e.pack_browser),
-                "pregen" => e.pregen = flag(e.pregen),
                 "fullbright" => e.fullbright = flag(e.fullbright),
                 "dynamicLights" => e.dynamic_lights = flag(e.dynamic_lights),
                 "zoom" => e.zoom = flag(e.zoom),
@@ -356,7 +367,6 @@ impl Extras {
                 "minimapRotate" => e.minimap_rotate = flag(e.minimap_rotate),
                 "autoReconnect" => e.auto_reconnect = flag(e.auto_reconnect),
                 "uiSoundReserve" => e.ui_sound_reserve = flag(e.ui_sound_reserve),
-                "ownNameTag" => e.own_name_tag = flag(e.own_name_tag),
                 "skipModdedSplashesIfVanillaModified" => {
                     e.skip_modded_splashes_if_vanilla_modified =
                         flag(e.skip_modded_splashes_if_vanilla_modified)
@@ -367,6 +377,7 @@ impl Extras {
                 "sort" => e.sort = flag(e.sort),
                 "sortKey" if value.starts_with("key.") => e.sort_key = value.to_owned(),
                 EMOTE_KEY if value.starts_with("key.") => e.emote_key = value.to_owned(),
+                FULLBRIGHT_KEY if value.starts_with("key.") => e.fullbright_key = value.to_owned(),
                 "chatAnimation" => e.chat_animation = flag(e.chat_animation),
                 "chatIndicator" => e.chat_indicator = flag(e.chat_indicator),
                 horizon_core::no_ai::KEY => e.no_ai = flag(e.no_ai),
@@ -381,6 +392,7 @@ impl Extras {
                 "wheelCyclesListSettings" => {
                     e.wheel_cycles_settings = flag(e.wheel_cycles_settings)
                 }
+                "titleBannerParallax" => e.title_banner_parallax = flag(e.title_banner_parallax),
                 "musicOff" => {
                     e.music_off = value
                         .split(',')
@@ -391,6 +403,9 @@ impl Extras {
                 }
                 "musicPage" => e.music_page = flag(e.music_page),
                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
+                "macosShiftHotbarScrollFix" => {
+                    e.macos_shift_hotbar_scroll_fix = flag(e.macos_shift_hotbar_scroll_fix)
+                }
                 key => {
                     e.pvp.parse_line(key, value);
                 }
@@ -400,9 +415,8 @@ impl Extras {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "packBrowser:{}\npregen:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nownNameTag:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\n",
+            "packBrowser:{}\nfullbright:{}\ndynamicLights:{}\nzoom:{}\nzoomKey:{}\nzoomLevel:{}\nzoomSmooth:{}\nzoomSensitivity:{}\nlodZoomDetail:{}\nfps:{}\nfpsCorner:{}\nfpsLows:{}\nkeystrokes:{}\nkeystrokesCorner:{}\nkeystrokesCps:{}\nmovedToMods:{}\nminimap:{}\nminimapCorner:{}\nminimapSize:{}\nminimapShape:{}\nminimapZoom:{}\nminimapRotate:{}\nautoReconnect:{}\nuiSoundReserve:{}\nskipModdedSplashesIfVanillaModified:{}\nhideBlockParticles:{}\nmouseTweaks:{}\nmouseTweaksWheel:{}\nsort:{}\nsortKey:{}\nchatAnimation:{}\nchatIndicator:{}\n{}:{}\nagentControl:{}\nreproKeys:{}\nsplitscreen:{}\nsplitscreenTwo:{}\nsplitscreenThree:{}\nsplitscreenNames:{}\nwheelCyclesListSettings:{}\nmusicOff:{}\nmusicPage:{}\n{}:{}\nspyglassPolarLook:{}\nmacosShiftHotbarScrollFix:{}\ntitleBannerParallax:{}\n",
             bool_text(self.pack_browser),
-            bool_text(self.pregen),
             bool_text(self.fullbright),
             bool_text(self.dynamic_lights),
             bool_text(self.zoom),
@@ -430,7 +444,6 @@ impl Extras {
             bool_text(self.minimap_rotate),
             bool_text(self.auto_reconnect),
             bool_text(self.ui_sound_reserve),
-            bool_text(self.own_name_tag),
             bool_text(self.skip_modded_splashes_if_vanilla_modified),
             bool_text(self.hide_block_particles),
             bool_text(self.mouse_tweaks),
@@ -453,8 +466,11 @@ impl Extras {
             SKIN_LAYERS_KEY,
             bool_text(self.three_d_skin_layers),
             bool_text(self.spyglass_polar_look),
+            bool_text(self.macos_shift_hotbar_scroll_fix),
+            bool_text(self.title_banner_parallax),
         );
         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
+        text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
         self.pvp.serialize(&mut text);
         text
     }
@@ -601,10 +617,6 @@ impl Cps {
         self.clicks.len()
     }
 }
-/// Two players sharing a window (`splitscreen_two`): halves this way.
-pub const SPLIT_TWO: [&str; 3] = ["Auto", "Side by side", "Top and bottom"];
-/// Three players sharing a window (`splitscreen_three`).
-pub const SPLIT_THREE: [&str; 3] = ["One wide on top", "One tall on the left", "Side by side"];
 
 /// The settings the Extras page shows, one per row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,7 +626,6 @@ pub enum Item {
     SpyglassPolarLook,
     Fullbright,
     DynamicLights,
-    OwnNameTag,
     HideBlockParticles,
     AutoReconnect,
     UiSoundReserve,
@@ -638,7 +649,8 @@ pub enum Item {
     WheelCyclesSettings,
     /// The Select Resource Packs screen's Add button (Modrinth).
     PackBrowser,
-    Pregen,
+    /// After a minute idle on the title screen, the 3D banner tilts toward the cursor.
+    TitleBannerParallax,
     /// On the PvP & HUD page (`pvp::rows`).
     Pvp(crate::pvp::Opt),
 }
@@ -652,8 +664,8 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
     vec![
         Err("horizon.extras.header.look"),
         Ok(SpyglassPolarLook),
+        // The own name tag's row (horizon-name-tag, a section: `horizon_hooks::pages`).
         Err("horizon.extras.header.third_person"),
-        Ok(OwnNameTag),
         Err("horizon.extras.header.inventory"),
         Ok(MouseTweaks),
         Ok(MouseTweaksWheel),
@@ -662,8 +674,8 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Err("horizon.extras.header.chat"),
         Ok(ChatAnimation),
         Ok(ChatIndicator),
+        // Chunk pregeneration's row (horizon-pregen, a section).
         Err("horizon.extras.header.world"),
-        Ok(Pregen),
         Err("horizon.extras.header.multiplayer"),
         Ok(AutoReconnect),
         Err("horizon.extras.header.sound"),
@@ -672,6 +684,7 @@ pub fn rows() -> Vec<Result<Item, &'static str>> {
         Err("horizon.extras.header.menus"),
         Ok(WheelCyclesSettings),
         Ok(PackBrowser),
+        Ok(TitleBannerParallax),
     ]
 }
 impl Item {
@@ -681,7 +694,6 @@ impl Item {
             Item::SpyglassPolarLook => "horizon.extras.spyglass_polar_look",
             Item::Fullbright => "horizon.extras.fullbright",
             Item::DynamicLights => "horizon.extras.dynamic_lights",
-            Item::OwnNameTag => "horizon.extras.own_name_tag",
             Item::HideBlockParticles => "horizon.extras.hide_block_particles",
             Item::AutoReconnect => "horizon.extras.auto_reconnect",
             Item::UiSoundReserve => "horizon.extras.ui_sound_reserve",
@@ -698,7 +710,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
             Item::PackBrowser => "horizon.extras.pack_browser",
-            Item::Pregen => "horizon.extras.pregen",
+            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax",
             Item::Pvp(o) => o.caption_key(),
         }
     }
@@ -708,7 +720,6 @@ impl Item {
             Item::SpyglassPolarLook => "horizon.extras.spyglass_polar_look.tooltip",
             Item::Fullbright => "horizon.extras.fullbright.tooltip",
             Item::DynamicLights => "horizon.extras.dynamic_lights.tooltip",
-            Item::OwnNameTag => "horizon.extras.own_name_tag.tooltip",
             Item::HideBlockParticles => "horizon.extras.hide_block_particles.tooltip",
             Item::AutoReconnect => "horizon.extras.auto_reconnect.tooltip",
             Item::UiSoundReserve => "horizon.extras.ui_sound_reserve.tooltip",
@@ -725,7 +736,7 @@ impl Item {
             Item::ChatIndicator => "horizon.extras.chat_indicator.tooltip",
             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
             Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
-            Item::Pregen => "horizon.extras.pregen.tooltip",
+            Item::TitleBannerParallax => "horizon.extras.title_banner_parallax.tooltip",
             Item::Pvp(o) => o.description_key(),
         }
     }
@@ -744,7 +755,6 @@ impl Item {
             Item::SpyglassPolarLook => "Spyglass look at the poles",
             Item::Fullbright => "Fullbright",
             Item::DynamicLights => "Dynamic lights",
-            Item::OwnNameTag => "Own name tag",
             Item::HideBlockParticles => "Hide block-break particles",
             Item::AutoReconnect => "Auto-reconnect",
             Item::UiSoundReserve => "Keep channels for UI sounds",
@@ -761,7 +771,7 @@ impl Item {
             Item::Splitscreen => "Splitscreen",
             Item::WheelCyclesSettings => "Scroll wheel changes settings",
             Item::PackBrowser => "Resource pack browser",
-            Item::Pregen => "Chunk pregeneration",
+            Item::TitleBannerParallax => "3D title banner parallax",
             Item::Pvp(o) => o.caption(),
         }
     }
@@ -774,9 +784,10 @@ impl Item {
             SortKey => Sort,
             ChatIndicator => ChatAnimation,
             Pvp(o) => return o.parent().map(Pvp),
-            Fullbright | DynamicLights | OwnNameTag | HideBlockParticles | MouseTweaks | Sort
+            Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
             | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
-            | WheelCyclesSettings | MusicPage | PackBrowser | Pregen | SpyglassPolarLook => {
+            | WheelCyclesSettings | MusicPage | PackBrowser | TitleBannerParallax
+            | SpyglassPolarLook => {
                 return None;
             }
         })
@@ -787,15 +798,9 @@ impl Item {
             Item::SpyglassPolarLook => {
                 "Looking up or down with a spyglass, the horizontal look gets slower as cos(pitch): this speeds it up by 1/cos(pitch), up to 8× (from 82.8°), so the picture moves sideways about as far as at the horizon. The turn also rolls the picture faster at those angles. Off, the look is vanilla's."
             }
-            Item::Pregen => {
-                "Enables /pregen in your single-player and LAN worlds. With cheats enabled, use /pregen start to generate an area before exploring it. Does not enable the command on servers you join."
-            }
             Item::Fullbright => "Show blocks and entities at full light, even in dark areas.",
             Item::DynamicLights => {
                 "Torches and other light sources held, dropped or on fire light the blocks around them."
-            }
-            Item::OwnNameTag => {
-                "Shows your name above your head in third person, as other players see it. Hidden when the server hides your team's names or you're invisible."
             }
             Item::HideBlockParticles => {
                 "Hides the debris particles that burst from a broken block and crumble off the one you mine. Other particles stay."
@@ -844,6 +849,9 @@ impl Item {
             Item::PackBrowser => {
                 "Select Resource Packs gets an Add button that searches Modrinth and installs a pack into your packs folder. Off, the game never contacts Modrinth."
             }
+            Item::TitleBannerParallax => {
+                "After a minute idle on the title screen, the 3D \"RUST EDITION\" banner smoothly tilts toward the cursor. Off, the banner stays static."
+            }
         }
     }
     /// The frame-time cost the main switch of an extra shows.
@@ -855,15 +863,15 @@ impl Item {
             Item::MusicPage => Some(Cost::None),
             Item::DynamicLights => Some(Cost::Low),
             Item::ChatAnimation => Some(Cost::None),
-            Item::OwnNameTag
-            | Item::HideBlockParticles
+            Item::HideBlockParticles
             | Item::AutoReconnect
             | Item::MouseTweaks
             | Item::Sort
             | Item::Splitscreen
             | Item::WheelCyclesSettings
             | Item::SpyglassPolarLook
-            | Item::PackBrowser => Some(Cost::None),
+            | Item::PackBrowser
+            | Item::TitleBannerParallax => Some(Cost::None),
             _ => None,
         }
     }
@@ -873,7 +881,6 @@ impl Item {
             Item::SpyglassPolarLook => e.spyglass_polar_look,
             Item::Fullbright => e.fullbright,
             Item::DynamicLights => e.dynamic_lights,
-            Item::OwnNameTag => e.own_name_tag,
             Item::HideBlockParticles => e.hide_block_particles,
             Item::AutoReconnect => e.auto_reconnect,
             Item::UiSoundReserve => e.ui_sound_reserve,
@@ -889,7 +896,7 @@ impl Item {
             Item::Splitscreen => e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser,
-            Item::Pregen => e.pregen,
+            Item::TitleBannerParallax => e.title_banner_parallax,
             Item::Pvp(o) => return o.switch(&e.pvp),
             _ => return None,
         })
@@ -912,7 +919,6 @@ impl Item {
             Item::SpyglassPolarLook => e.spyglass_polar_look = !e.spyglass_polar_look,
             Item::Fullbright => e.fullbright = !e.fullbright,
             Item::DynamicLights => e.dynamic_lights = !e.dynamic_lights,
-            Item::OwnNameTag => e.own_name_tag = !e.own_name_tag,
             Item::HideBlockParticles => e.hide_block_particles = !e.hide_block_particles,
             Item::AutoReconnect => e.auto_reconnect = !e.auto_reconnect,
             Item::UiSoundReserve => e.ui_sound_reserve = !e.ui_sound_reserve,
@@ -928,7 +934,7 @@ impl Item {
             Item::Splitscreen => e.splitscreen = !e.splitscreen,
             Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
             Item::PackBrowser => e.pack_browser = !e.pack_browser,
-            Item::Pregen => e.pregen = !e.pregen,
+            Item::TitleBannerParallax => e.title_banner_parallax = !e.title_banner_parallax,
             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
             Item::SortKey => {}
         }
@@ -1013,10 +1019,12 @@ mod tests {
         let d = Extras::default();
         assert!(!d.fullbright && !d.dynamic_lights);
         assert!(!d.zoom && !d.fps && !d.keystrokes && !d.minimap && !d.auto_reconnect);
-        assert!(!d.mouse_tweaks && !d.sort && !d.own_name_tag && !d.ui_sound_reserve);
-        assert!(!d.hide_block_particles && !d.pregen);
+        assert!(!d.mouse_tweaks && !d.sort && !d.ui_sound_reserve);
+        assert!(!d.hide_block_particles);
         assert!(!d.music_page && d.music_off.is_empty());
         assert!(!d.wheel_cycles_settings);
+        assert!(!d.macos_shift_hotbar_scroll_fix);
+        assert!(Extras::parse("macosShiftHotbarScrollFix:true\n").macos_shift_hotbar_scroll_fix);
         assert_eq!(Extras::parse(""), d);
         assert_eq!(Extras::parse(&d.serialize()), d);
         let mut e = d.clone();
@@ -1039,16 +1047,12 @@ mod tests {
         e.minimap_rotate = true;
         e.minimap_corner = Corner::BottomLeft;
         e.auto_reconnect = true;
-        Item::Pregen.cycle(&mut e, false);
-        assert_eq!(Item::Pregen.switch(&e), Some(true));
-        Item::OwnNameTag.cycle(&mut e, false);
-        assert_eq!(Item::OwnNameTag.switch(&e), Some(true));
         assert_eq!(Item::HideBlockParticles.switch(&e), Some(false));
         Item::HideBlockParticles.cycle(&mut e, false);
         assert!(e.hide_block_particles);
         assert_eq!(Item::HideBlockParticles.switch(&e), Some(true));
         let only = Extras::parse("hideBlockParticles:true\n");
-        assert!(only.hide_block_particles && !only.own_name_tag);
+        assert!(only.hide_block_particles && !only.sort);
         e.mouse_tweaks = true;
         e.mouse_tweaks_wheel = false;
         e.sort = true;
@@ -1067,6 +1071,11 @@ mod tests {
         assert!(!e.music_page);
         Item::MusicPage.cycle(&mut e, false);
         assert_eq!(Item::MusicPage.switch(&e), Some(true));
+        assert!(!d.title_banner_parallax);
+        assert!(!e.title_banner_parallax);
+        Item::TitleBannerParallax.cycle(&mut e, false);
+        assert_eq!(Item::TitleBannerParallax.switch(&e), Some(true));
+        e.macos_shift_hotbar_scroll_fix = true;
         assert_eq!(Extras::parse(&e.serialize()), e);
     }
 

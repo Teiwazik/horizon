@@ -48,6 +48,8 @@ pub use players::{FakePlayer, FakePlayers};
 pub use registries::FakeRegistries;
 pub use services::{FakeCommands, FakeMessages};
 
+use std::path::PathBuf;
+
 use crate::item::transaction::{Transaction, TransactionSeal};
 use crate::runtime::Installed;
 use crate::world::ticket_controller::{ControllerInfo, TEST_CONTROLLERS};
@@ -75,6 +77,22 @@ pub fn with_dispatch<R>(mods: Mods, f: impl FnOnce() -> R) -> R {
     }
     let installed = Box::leak(Box::new(Installed::new(mods)));
     let _restore = Restore(TEST_MODS.replace(Some(installed)));
+    f()
+}
+
+/// Run a closure while saving this thread's Parts snapshot and restoring it on exit or unwind.
+///
+/// Nested scopes and panic unwinding restore the preceding snapshot; other threads are unaffected.
+// hidden: API-owned test setup uses this vocabulary fixture, not mod authoring code.
+#[doc(hidden)]
+pub fn with_parts_scope<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<&'static crate::parts::Installed>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::parts::TEST_PARTS.set(self.0);
+        }
+    }
+    let _restore = Restore(crate::parts::TEST_PARTS.get());
     f()
 }
 
@@ -213,6 +231,10 @@ pub struct FakeHost {
     pub game_events: Vec<FakeGameEvent>,
     /// The holders' attachments: a lone map answers for any holder.
     pub attachments: horizon_mod_runtime::attachments::Attachments,
+    /// The world folder answered by [`crate::prelude::ConfigServerHost::world_dir`], if a test
+    /// sets one. Defaults to `None` (no world open). The fake creates nothing on disk; a test
+    /// passes a temporary folder it owns.
+    pub world_dir: Option<PathBuf>,
 }
 
 impl FakeHost {
@@ -433,6 +455,11 @@ impl crate::prelude::ModStateServerHost for FakeHost {
         self.journal.depth_of(tx)
     }
 }
+impl crate::prelude::ConfigServerHost for FakeHost {
+    fn world_dir(&self) -> Option<PathBuf> {
+        self.world_dir.clone()
+    }
+}
 impl crate::prelude::ServicesServerHost for FakeHost {
     fn commands(&mut self) -> &mut dyn Commands {
         &mut self.commands
@@ -444,7 +471,7 @@ impl crate::prelude::ServicesServerHost for FakeHost {
         &self.players
     }
 }
-crate::impl_server_host_areas!(FakeHost, except(mod_state, services));
+crate::impl_server_host_areas!(FakeHost, except(config, mod_state, services));
 impl ClientHost for FakeHost {}
 crate::impl_client_host_areas!(FakeHost);
 
@@ -546,6 +573,9 @@ impl crate::prelude::ItemsBackend for FakeHost {
         // The fake registry models declared containers, not game bundle components.
         None
     }
+    fn item_has_enchantment_effect(&self, stack: &ItemStack, effect: &str) -> bool {
+        self.registries.has_enchantment_effect(stack, effect)
+    }
     fn item_container_slots(&self, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
         self.registries.container_slots(stack)
     }
@@ -620,6 +650,9 @@ impl crate::prelude::PlayersBackend for FakeHost {
     }
     fn player_has_infinite_materials(&self, player: PlayerRef) -> Option<bool> {
         Some(self.players.get(player.uuid())?.infinite_materials)
+    }
+    fn player_is_creative(&self, player: PlayerRef) -> Option<bool> {
+        Some(self.players.get(player.uuid())?.creative)
     }
     fn player_inventory(&self, player: PlayerRef) -> Option<Vec<ItemStack>> {
         let slots = &self.players.get(player.uuid())?.slots;
@@ -760,6 +793,27 @@ impl crate::prelude::ItemsBackendMut for FakeHost {
             .players
             .place(place)
             .map_or(0, |(player, slot)| player.extract(slot, resource, amount)))
+    }
+    fn game_edit(
+        &mut self,
+        place: &ItemPlace,
+        resource: &crate::ItemResource,
+        _: &Transaction,
+    ) -> Result<bool, crate::StackWriteError> {
+        let Some((player, slot)) = self.players.place(place) else {
+            return Ok(false);
+        };
+        let Some(held) = player.slots.get_mut(&slot) else {
+            return Ok(false);
+        };
+        if held.item() != resource.item() {
+            return Ok(false);
+        }
+        let Some(updated) = resource.to_stack(held.count()) else {
+            return Ok(false);
+        };
+        *held = updated;
+        Ok(true)
     }
 }
 impl crate::prelude::FluidsEnergyBackendMut for FakeHost {
@@ -966,3 +1020,45 @@ impl crate::LoopReader for TestReader {
 #[cfg(test)]
 #[path = "testing/handle_level_tests.rs"]
 mod handle_level_tests;
+
+#[cfg(test)]
+mod config_tests {
+    use super::FakeHost;
+    use crate::ServerHost;
+    use std::path::PathBuf;
+
+    #[test]
+    fn fake_host_returns_configured_world_dir_without_creating_files() {
+        let mut host = FakeHost::new();
+        let server: &dyn ServerHost = &host;
+        assert_eq!(server.world_dir(), None);
+
+        let absent = std::env::temp_dir().join(format!(
+            "horizon-fake-host-world-dir-{}-nonexistent",
+            std::process::id()
+        ));
+        assert!(
+            !absent.exists(),
+            "test path should not exist before setting world_dir: {}",
+            absent.display()
+        );
+
+        host.world_dir = Some(absent.clone());
+        let server: &dyn ServerHost = &host;
+        assert_eq!(server.world_dir(), Some(PathBuf::from(&absent)));
+        assert!(
+            !absent.exists(),
+            "FakeHost::world_dir must not create files or directories on disk"
+        );
+    }
+
+    #[test]
+    fn fake_host_other_config_server_methods_still_panic() {
+        let host = FakeHost::new();
+        let server: &dyn ServerHost = &host;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = server.entity_range_percent();
+        }));
+        assert!(panic.is_err());
+    }
+}

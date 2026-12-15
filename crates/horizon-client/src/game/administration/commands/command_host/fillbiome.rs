@@ -6,10 +6,14 @@ impl FillbiomeHost for Game<'_> {
     fn block_pos_arg(&self, ctx: &Context, name: &str) -> R<[i32; 3]> {
         Game::block_pos_arg(self, ctx, name)
     }
-    fn max_block_modifications(&self) -> i32 {
-        self.ui
+    fn max_block_modifications(&mut self) -> i32 {
+        let vanilla_limit = self
+            .ui
             .rules
-            .int_at(horizon_client::gamerules::vanilla::MAX_BLOCK_MODIFICATIONS)
+            .int_at(horizon_client::gamerules::vanilla::MAX_BLOCK_MODIFICATIONS);
+        let mut limit_override = None;
+        self.native_command_block_modification_limit(vanilla_limit, &mut limit_override);
+        limit_override.unwrap_or(vanilla_limit).max(1)
     }
     fn biome_index(&self, name: &str) -> Option<usize> {
         world_biomes!(self).list.iter().position(|b| b.name == name)
@@ -27,8 +31,7 @@ impl FillbiomeHost for Game<'_> {
     }
     fn set_biome_cell_at(&mut self, x: i32, y: i32, z: i32, target: usize) {
         let key = (x >> 4, z >> 4);
-        let qy =
-            ((y - self.world.bottom_y()) >> 2).clamp(0, self.world.layout().height() / 4 - 1);
+        let qy = ((y - self.world.bottom_y()) >> 2).clamp(0, self.world.layout().height() / 4 - 1);
         self.world.chunks.mutate_chunk(key, |chunk| {
             let chunk = std::sync::Arc::make_mut(chunk);
             chunk.set_biome_cell((x & 15) >> 2, qy, (z & 15) >> 2, target as u16);

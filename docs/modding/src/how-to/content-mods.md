@@ -34,10 +34,18 @@ cargo horizon-mod check target/horizon-mod/my_mod.hmod   # the registry's checks
   ([the SDK in a mod project](../reference/sdk/03-in-a-project.md)). Its root `impl Hooks` uses
   `#[mod_api::horizon_mod]`. Compile it with `horizon-launcher native-build <path> --trust-native-code`
   ([writing hooks](../start/writing-hooks.md)). Any other `--template` is refused.
-- `build` packs the checked project into `target/horizon-mod/<id>.hmod`: `horizon-mod.toml`, `assets/`,
-  `data/`, optional `icon.png` and, for code, the root Cargo project. It validates content with the same
-  checks as the game; without `--wasm`, it does not compile code. Native code requires both `Cargo.toml` and `[native]`; inconsistent
-  declarations and a manifest without capability `registries` are refused.
+- `build` removes any earlier `target/horizon-mod/<id>.hmod`, checks the project, and packs it into
+  `target/horizon-mod/<id>.hmod`: `horizon-mod.toml`, `assets/`, `data/`, optional `icon.png` and, for code,
+  the root Cargo project. Without `--wasm`, it does not compile code. Native code requires both `Cargo.toml`
+  and `[native]`; inconsistent declarations and a manifest without capability `registries` are refused.
+- `check` (run in a project folder) and `build` also run offline reference checks on the mod's own namespaces:
+  missing textures or model parents in `models/`, missing models in `blockstates/` or `items/`, undeclared
+  mod ids in `recipe/` or `loot_table/`, undeclared ids in `tags/{block,item,fluid,entity_type}/` and missing
+  nested `#tag` files in those folders plus `tags/worldgen/{biome,structure}/`, declared blocks without a
+  blockstate (unless `render_shape` is `"INVISIBLE"`), and unreadable JSON. Missing local loot tables,
+  `en_us.json` names, item definitions, and registry content declared with `side = "client"` are reported as
+  warnings. Own-id checks are skipped for code mods (which can declare ids in code), and file-existence checks
+  are skipped when `[[jar]]` layers are declared.
 - `run` builds, then starts `horizon-client` (on `PATH`, or `--game PATH`, or `HORIZON_CLIENT`) with
   `--dev-mod target/horizon-mod/<id>.hmod`, always on. Arguments after `--` go to the game. The game reads content once
   at start, so rebuild and run again after an edit.
@@ -45,7 +53,8 @@ cargo horizon-mod check target/horizon-mod/my_mod.hmod   # the registry's checks
   with `--key <public key> --signature <file>.minisig`. It reads `.hmod`, `.hpack`, resource pack `.zip`
   and `.hshader` files.
 - `registry build|review|check|list|release|page` is the registry repository's CI ([the registry index](../reference/registry-index.md)).
-- `use-jar <path>` records an original Java jar as an external asset/data source, without copying it into the mod
+- `use-jar <path> [--take <prefix>]...` records an original Java jar as an external asset/data source (staging its
+  bytes in `<game home>/jars/<sha512>.jar` outside the mod project), optionally layering only the prefixes it takes
   ([Java jars as external assets](#java-jars-as-external-assets)).
 
 ## Declare content in code
@@ -121,6 +130,10 @@ Use `cargo horizon-mod build --wasm` to build a Rust mod as `mod.wasm`. A wasm p
 requires a matching `[wasm]` declaration. Loading refuses an undeclared or missing module, a module
 over 64 MiB, invalid WebAssembly or shared-group structure, or bytes that do not match the declared SHA-512.
 
+Each launch shares one full package validation across code admission, content
+selection and the installed-mod list. Explicit installs and resource reloads
+read the current packages again; the startup result is not a disk cache.
+
 ### Java jars as external assets
 
 From a content or native mod's project folder:
@@ -139,9 +152,33 @@ leaves the file byte-for-byte unchanged; a hash already listed with another ID o
 not another entry. Use `[[jar]]` tables rather than an inline `jar = [...]` array when adding further jars with the command.
 The list is ordered: new references are appended, not sorted.
 
-Jar bytes stay external. The launcher finds the exact hash locally or asks before downloading that exact file from
-Modrinth. Its `assets/` and `data/` are passive pack layers below the Horizon mod's own files; a player-local runtime
-cache is not part of the mod package. Do not copy a jar or its extracted files into the mod's source or `.hmod`.
+To layer only part of the jar, name the prefixes it takes:
+
+```sh
+cargo horizon-mod use-jar /path/to/original-mod.jar --take assets/original_mod --take assets/minecraft/atlases
+```
+
+Each `--take` is checked as the manifest's `take` is, and also against the jar itself: an entry that matches no
+file in it is refused. A jar that takes no `data/` is client-only: servers and headless runs never fetch it
+([Taking part of a jar](../reference/manifest.md#original-java-jar-layers)). Listing a jar already listed with
+another `take` is an error; edit its entry instead.
+
+A file Modrinth does not carry (a CurseForge jar) is named by the address it is downloaded from:
+
+```sh
+cargo horizon-mod use-jar /path/to/original-mod.jar --url https://edge.forgecdn.net/files/1/2/original-mod-1.0.jar
+```
+
+The address must be `https`, with no port and no user info, and the bytes still have to hash to the `sha512`, so
+where a file comes from never decides what is loaded. The launcher fetches such a file when its cache lacks it,
+after asking the player, from that address and no other host; a jar with no `url` is looked up on Modrinth by its
+SHA-512. The game itself never downloads.
+
+Jar bytes stay outside the mod project and `.hmod`: `cargo horizon-mod use-jar` stages the verified jar into
+`<game home>/jars/<sha512>.jar` (`$HORIZON_HOME/jars` when set), and `cargo horizon-mod run` copies staged jars into
+any custom `--home` passed to the game. Its `assets/` and `data/` are passive pack layers below the Horizon mod's own
+files; a player-local runtime cache is not part of the mod package. Do not copy a jar or its extracted files into the
+mod's source or `.hmod`.
 A jar reference supplies assets and data, not the original Java behavior: port that behavior through the mod API.
 
 ### Content mods (API 0.2)
@@ -207,12 +244,44 @@ A block gets a block item of its own id by default. `"item": false` gives it non
 `Block.asItem` is air (what a block drops comes from its loot table). `"block_item": "<item id>"` (with `"item": false`) makes the block
 that other item instead, an item of the mod or a vanilla one, such as `"minecraft:diamond"`: pick-block and
 `Block.asItem` both read it, and the load fails naming the block when no such item exists. `"none"` is not an item id;
-write `"item": false`. A sign's wall form takes its sign's item through `wall_block`, not `block_item`.
+write `"item": false`.
+
+By default, a block's item takes the block's translation key, `block.<namespace>.<path>`
+(`"use_block_description_prefix": true`, matching vanilla's `Item.Properties.useBlockDescriptionPrefix`).
+Setting `"use_block_description_prefix": false` (native: `use_block_description_prefix` on
+`mod_api::Block`) names the block's item with its own key, `item.<namespace>.<path>`, for mods whose
+language files key block items under `item.`. It requires `"item": true`, and an explicit
+`minecraft:item_name` component in `components` (set or removed) still wins.
 
 Pick-block takes the block's item by default. `"pick_item": "<item id>"` names a different one, with any `item` and
 `block_item`: vanilla's `getCloneItemStack`, which lets a mature crop pick its seed while `Block.asItem` stays what it
 is (air for `"item": false`). It is an item of the mod or a vanilla one, and the load fails naming the block when no
-such item exists. A sign's wall form picks its sign's item through `wall_block`, so it declares no `pick_item`.
+such item exists.
+
+#### Floor, wall and ceiling forms
+
+A block with its own item can name a separate wall form, regardless of its template:
+
+```json
+{ "template": "minecraft:torch", "wall_block": "ruby:sconce_wall" }
+```
+
+```json
+{ "template": "minecraft:wall_torch", "item": false }
+```
+
+`wall_block` is the full ID of a distinct block owned by the same mod. It must have
+`"item": false`, no `block_item` or `pick_item`, and cannot be paired with another item
+or name its own wall form. Both forms share the primary block's item for `Block.asItem`
+and the wall form's pick-block; give each form its own loot table as needed.
+
+With `wall_block`, `"attachment_direction": "down"` (the default for non-signs) tries
+the primary form against a floor; `"up"` tries it against a ceiling instead. Horizontal
+directions try the wall form, in the normal placement order. Pairing does not change
+either block's support rules: choose suitable templates and, in native mods, give
+each block its own `state_for_placement` hook to set its properties. Neither hook
+can return a state of the other block. A dispenser ordinarily drops the item, just
+like a vanilla torch; pairing doesn't register dispenser placement.
 
 `push_reaction` sets vanilla's `BlockBehaviour.Properties.pushReaction` to `"PUSH_PULL"`, `"PUSH"`, `"POPPED"`, `"IMMOVEABLE"`, or `"IGNORE_ENTITY"`.
 
@@ -276,7 +345,36 @@ takes one value per declared property too, so a block's default is exactly one
 state of its own. Every combination has to fit in the states a world holds
 (2^20), so a declaration that would not is refused when the mods load.
 
+A `minecraft:simple_block` worldgen feature uses the template's placement rules.
+For example, a block based on `minecraft:sunflower` gets its own lower and upper
+halves when the feature names its lower half. The `minecraft:pale_moss_carpet`
+template follows vanilla's carpet placement routine, which writes vanilla pale
+moss carpet rather than the candidate block.
+
 A block with template `minecraft:farmland` may set `"base_block": "namespace:block"` to choose the block it becomes when it dries out, is trampled, or has a solid block placed above it. The ID must name a registered block; without the key, the template's dirt base is used.
+
+A custom growing-plant head can name its pair so both blocks get the right survival check. Put `growing_plant` on the
+head block only; its `head` id must be that block, and `body` must name another declared block using the matching
+vanilla body template from the same mod (including one of its declared namespaces). The body has no item: set
+`"item": false` and omit `block_item` and `pick_item`. `direction` is `up` or `down`. Set `kelp` to `true` when the plant rejects support blocks tagged
+`minecraft:cannot_support_kelp` (it defaults to `false`). This describes survival checks; it does not add growth or
+placement behavior beyond the chosen vanilla templates.
+
+The generated survival rule for the pair takes precedence over entries for either block in
+`worldgen/blocks/survival-rules.json`.
+
+```json
+{ "template": "minecraft:weeping_vines",
+  "growing_plant": {
+    "head": "ruby:wisteria",
+    "body": "ruby:wisteria_plant",
+    "direction": "down"
+  } }
+```
+
+The body uses `minecraft:weeping_vines_plant` as its template and does not repeat `growing_plant`. The other head/body
+template pairs are `kelp`/`kelp_plant`, `cave_vines`/`cave_vines_plant`, and
+`twisting_vines`/`twisting_vines_plant`.
 
 A block whose template is one of vanilla's signs is a sign, whatever its name: it has vanilla's sign block
 entity, so the text, the editor, dye, glow ink, wax and saving all work as they do on an oak sign, and the
@@ -293,8 +391,9 @@ one with the item names its wall form:
 
 The same goes for `minecraft:oak_hanging_sign` and `minecraft:oak_wall_hanging_sign`. `wall_block` is what the
 sign's item places on a wall, a block of the same mod, declared in its files when the sign is; without it the
-item places the template's wall sign. The wall form has no item of its own, and its sign's item is what picking
-it gives. `wood_type` names the editor's background:
+item places the template's wall sign. Signs still require their matching wall template
+and direction (`"down"` for standing signs, `"up"` for hanging signs).
+`wood_type` names the editor's background:
 `ruby:elm` is `assets/ruby/textures/gui/signs/elm.png` (24x26) and `assets/ruby/textures/gui/hanging_signs/elm.png`
 (16x16), and a bare name is vanilla's, such as `cherry`; without it the template's wood is used. The board is
 the block's model: `minecraft:block/template_sign_rot_0` to `_rot_3` and `template_wall_sign`, and for hanging
@@ -323,8 +422,11 @@ outline passes skylight without attenuation when dry, but attenuates it by 1 whe
 
 Movement collision is independently selectable with `collision_shapes`; it does not change the outline,
 render solidity, occlusion or lighting. Both take the same table format. Boxes are
-`[minX,minY,minZ,maxX,maxY,maxZ]` in block units (one block is 1), at most 16 per shape.
+`[minX,minY,minZ,maxX,maxY,maxZ]` in block units (one block is 1).
 Coordinates must be finite and each minimum must not exceed its maximum. `[]` is an empty shape.
+A block's legacy solid bit (`is_solid`) follows its declared collision shape (`collision_shapes`, else
+`shapes`) unless the template forces solidity on or off; blocks without a declared shape keep their
+template's bit.
 
 ```json
 {
@@ -351,6 +453,13 @@ than silently ignoring a typo. Omitted `shapes` preserves the template outline (
 block's `thickness` outline). Omitted `collision_shapes` preserves the existing behavior: a declared
 outline also becomes collision, otherwise the template collision is retained. An explicit collision
 table can be used without an outline override, and overrides `thickness` collision too.
+
+`"scaffolding_collision": true` (native: `scaffolding_collision` on `mod_api::Block`) gives every state
+of the block the collision of vanilla's supported scaffolding: a full top face to stand on when the
+entity is above it and not sneaking down, and nothing inside, so entities pass through and can descend.
+The flagged states are also climbable, like scaffolding, without adding the block to
+`#minecraft:climbable`. For movement, the flag takes the place of `collision_shapes`; the outline,
+rendering and lighting are unchanged.
 
 ### Entity-context shape declarations
 
@@ -500,12 +609,12 @@ to an item's class, such as a bow's draw or a shield's block, belongs to vanilla
 { "template": "minecraft:fishing_rod", "components": { "minecraft:max_damage": 128 } }
 ```
 
-Native mods can register component types before content loads. A content item
-can set a registered type with a JSON value, such as `"sample:charge": {"charge": 42}`.
+Code mods register component types through the `component_types` hook before content loads.
+A content item can set a registered type with a JSON value, such as `"sample:charge": {"charge": 42}`.
 JSON values become NBT values. Values must fit the network NBT limits and
 round-trip through saved NBT; negative zero is not supported. A key such as
 `"!sample:charge": {}` removes the template's default. Unknown types fail when Horizon builds the content root;
-`cargo horizon-mod check` cannot check native registrations.
+`cargo horizon-mod check` cannot validate types supplied by code at runtime.
 
 `crafting_remainder` names what the item leaves in the crafting grid when a
 recipe uses it, as a milk bucket leaves a bucket (vanilla's
@@ -580,10 +689,30 @@ An optional `sort_order` (an integer) sets where the effect sits among the HUD's
 as NeoForge's `IMobEffectExtension.getSortOrder` does: the lists compare it where vanilla compares the colour, and it
 is the colour when left out. It is fixed per effect, where NeoForge may answer per instance.
 
+An optional `attribute_modifiers` array attaches vanilla-style attribute modifiers (`MobEffect.addAttributeModifier`)
+applied while the effect is active and removed when it expires, scaled by `amplifier + 1`. Each entry gives a known
+namespaced `attribute`, a unique namespaced modifier `id`, a finite `amount`, and an `operation` (`add_value`,
+`add_multiplied_base`, or `add_multiplied_total`):
+
+```json
+{
+  "category": "harmful",
+  "color": 9154528,
+  "attribute_modifiers": [
+    {
+      "attribute": "minecraft:movement_speed",
+      "id": "ruby:effect.bind",
+      "amount": -0.3,
+      "operation": "add_multiplied_total"
+    }
+  ]
+}
+```
+
 It is the effect `<id>:<name>`: `/effect give @s ruby:glow 30` gives it, saves and mobs keep it, and it reaches LAN and
 dedicated server players who run the same mods (its network id follows vanilla's). Its name is the translation
 `effect.<id>.<name>` from the mod's `assets/<id>/lang/`, its icon `assets/<id>/textures/mob_effect/<name>.png` (18x18,
-as vanilla's; without one it draws as the missing texture). The declaration supplies neither tick behaviour nor attribute modifiers. A world opened without the mod drops the effect from its players and mobs. Clients join a server
+as vanilla's; without one it draws as the missing texture). The declaration supplies no tick behaviour. A world opened without the mod drops the effect from its players and mobs. Clients join a server
 only with the same mods' effects, as with its blocks.
 
 Code mods read a registered type's classification with `effect_key.category(host)`,
@@ -639,7 +768,7 @@ baby age scaling and the template's extra baby factors; cube sizes, pufferfish a
 their renderer rules. The usual visibility, 32-block radius cap and distance fade still apply.
 
 A living type copies a mob, the way NeoForge's `EntityType.Builder.of(Zombie::new, ...)` makes a type of a vanilla
-class: `minecraft:zombie`, `minecraft:villager`, `minecraft:wandering_trader`, or one of the tameable mobs
+class: `minecraft:zombie`, `minecraft:skeleton`, `minecraft:drowned`, `minecraft:villager`, `minecraft:wandering_trader`, or one of the tameable mobs
 (`TamableAnimal`), `minecraft:wolf`, `minecraft:cat` and `minecraft:parrot`. A tameable type tames with its template's
 item, then sits, follows and teleports to its owner, and fights for it, as its template does. Its owner, sitting state
 and its template's own fields (a wolf's collar, a cat's or a parrot's variant) save and load under the type's id. A
@@ -652,6 +781,18 @@ only for attributes the template has; one it lacks stops the content root's buil
 
 ```json
 { "template": "minecraft:zombie", "attributes": { "minecraft:max_health": 40.0, "minecraft:movement_speed": 0.3 } }
+```
+
+A living type can declare its own box, `width` and `height` in blocks, as NeoForge's
+`EntityType.Builder.sized(width, height)` does. They come together, each finite and above 0, or the content root's
+build stops naming the file and the field. Its eyes are then vanilla's default for that box, `0.85 * height`. Left out,
+the type keeps its template's box and eyes. The box is what it collides, is hit and fits through gaps with; its model
+is still its template's, drawn at the template's size. A rider sits at the top of the declared box, vanilla's default
+seat for it, unless `passenger_attachments` places the seats; where the type itself rides, it sits as its template
+does:
+
+```json
+{ "template": "minecraft:zombie", "width": 0.6, "height": 1.8 }
 ```
 
 A living type can set `sounds.ambient`, `sounds.hurt`, `sounds.death` and `sounds.step`:
@@ -677,6 +818,35 @@ with the entity and sound slot in the error. These four slots cover ordinary amb
 hurt, death and footstep playback; additional events such as trading interactions or
 projectile attacks keep their existing sounds. Native and wasm packages use this same
 content definition and resource table.
+
+`sounds` can also tune step playback and voice parameters:
+
+```json
+{
+  "template": "minecraft:wandering_trader",
+  "sounds": {
+    "step": { "sound": "bird:step", "volume": 1.0, "pitch": 0.8 },
+    "volume": 0.25,
+    "voice_pitch": 0.5,
+    "ambient_interval": 200
+  }
+}
+```
+
+- `step` accepts `{ "sound": "<namespace:path>", "volume": <number>, "pitch": <number> }` in addition to a plain sound id (which plays at volume `0.15` and pitch `1.0`) or `"none"`.
+- `volume` overrides the mob's overall sound volume (`LivingEntity.getSoundVolume()`).
+- `voice_pitch` overrides the adult base pitch (`1.0` by default); babies scale their template's baby factor by this base.
+- `ambient_interval` overrides the mob's ambient sound interval in ticks (`Mob.getAmbientSoundInterval()`).
+
+`step.volume`, `step.pitch`, `volume` and `voice_pitch` must be finite `f32` numbers, and `ambient_interval` must fit in an `i32`. Omitted keys keep the template's defaults.
+
+A native mod gives a living type rules of its own each tick, as a Java mod overrides `Entity.tick`: attach an
+[entity part](../concepts/parts/entity-parts-and-mob-goals.md) to the type and implement `general_entity_tick`. It
+runs once per tick for each mob of the type that ticked, right after its template's own tick and before its
+`entity_tick_post`, with a `ServerHost` to write with; a mob whose `entity_tick_pre` a mod canceled, or that its own
+tick removed, hears none. A part attached to a vanilla type (`minecraft:wandering_trader`) hears no such tick. Each
+call hands the mob list back to the game for the part, as a per-entity Pre or Post does, so a type with many mobs
+pays for that on each of them.
 
 A code mod can also register an attribute type of its own with `Registrar::declare_attribute(path, default,
 min, max, syncable, sentiment, tooltip)` (vanilla's `RangedAttribute` in the attribute registry). Only both-side
@@ -780,7 +950,18 @@ from (`results`, as a furnace's result slot):
 { "slots": 9, "data_slots": 2, "results": [7, 8] }
 ```
 
-It is the menu type `<id>:<name>`, with its network id after vanilla's. A mod block's container opens it when its
+It is the menu type `<id>:<name>`, with its network id after vanilla's. A content mod's block names the menu it
+opens in its block file, instead of a native mod's `block_container` call:
+
+```json
+{ "template": "minecraft:barrel", "menu": "ruby:press" }
+```
+
+The name must be one of the mod's own `menu/` declarations, or the mod is refused as it loads. Right-clicking the
+block opens that menu on a container of the menu's slots, held by the block's block entity, which a block that has
+never been opened does not have. A block whose template holds items in vanilla (`minecraft:chest`, `barrel`,
+`hopper`, a furnace) needs no `menu` at all: it opens its template's container, as a chest of the mod's own does.
+A mod block's container opens it when its
 `menu` names it with as many slots ([native mods](native-mods.md), `r.block_container(&block, container)`). The menu holds
 its slots, then the player's 36. A shift-click from the inventory goes to the first slots with room, never a result
 slot, and one on the container goes to the inventory, as a chest's does. `results` fence players only: hoppers follow the
@@ -838,7 +1019,8 @@ The fence: files go in the mod's own namespaces (`assets/<id>/`,
 `data/<id>/`, and those its manifest lists), plus additions to vanilla tags
 (`data/minecraft/tags/`), to the convention tags NeoForge and Fabric mods
 share (`data/c/tags/`), to the blocks villagers of each job also work at
-(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), and sources added to vanilla's atlases
+(`data/horizon/tags/block/villager_secondary_poi/<job>.json`), to the golem-head tag
+(`data/horizon/tags/block/golem_heads.json`), and sources added to vanilla's atlases
 (`assets/minecraft/atlases/`), which follow vanilla's own as a reload appends them.
 Templates and `sounds` name vanilla blocks; unknown keys are refused.
 

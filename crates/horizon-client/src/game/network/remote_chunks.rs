@@ -14,7 +14,7 @@ use horizon_core::paletted::{PalettedContainer, Strategy, storage_len};
 use horizon_mod_runtime::attachments::Holder;
 use horizon_protocol::{
     buf::{Reader, bit},
-    chunk::{LightData, Paletted, SectionLight},
+    chunk::{LightData, Paletted, SectionLight, storage_get},
     packets::play::{self, Clientbound as C},
     registry::DimensionType,
 };
@@ -513,6 +513,28 @@ impl ChunkFormat {
         self.column_with_scratch(p, &mut scratch)
     }
 
+    /// One packet heightmap of `kind` (1 `WORLD_SURFACE`, 4 `MOTION_BLOCKING` -- the two
+    /// this client column keeps) as absolute heights, from its `SimpleBitStorage` longs
+    /// (`Heightmap.setRawData`: bits for the dimension's height, values offset from its
+    /// minimum Y). A map of the wrong length is ignored, so the column primes it from its
+    /// sections as vanilla does.
+    fn packet_heightmap(&self, heightmaps: &[(i32, Vec<i64>)], kind: i32) -> Option<[i16; 256]> {
+        let raw = &heightmaps.iter().find(|(t, _)| *t == kind)?.1;
+        let height = self.sections as i32 * 16;
+        let mut bits = 0u8;
+        while (1i64 << bits) < i64::from(height) + 1 {
+            bits += 1;
+        }
+        if bits == 0 || raw.len() != storage_len(bits, 256) {
+            return None;
+        }
+        let mut heights = [0i16; 256];
+        for (i, height) in heights.iter_mut().enumerate() {
+            *height = (self.min_y + storage_get(raw, bits, i) as i32) as i16;
+        }
+        Some(heights)
+    }
+
     fn column_with_scratch(
         &self,
         p: &play::LevelChunkWithLight,
@@ -591,6 +613,14 @@ impl ChunkFormat {
             self.column,
             &mut scratch.sections,
             generation,
+        );
+        // LevelChunk.replaceWithPacketData: the packet's heightmaps are installed
+        // (`ChunkAccess.setHeightmap`) on a new column and a resent one alike -- both
+        // reach `remote_chunk` as this decoded column.
+        chunk.install_packet_heightmaps(
+            self.packet_heightmap(&p.chunk.heightmaps, 1),
+            self.packet_heightmap(&p.chunk.heightmaps, 4),
+            self.min_y,
         );
         chunk.lit = true;
         chunk.light_loaded = true;
@@ -954,6 +984,35 @@ impl ChunkDecoder {
         }
         Next::Decoding
     }
+
+    /// How many of the next `required` submitted packets would deliver now,
+    /// in order, without waiting. A bundle asks for its own chunk count only,
+    /// so it never scans a whole decoded run; a bundle without chunks asks
+    /// for none and returns before touching the retirement lock.
+    pub(super) fn ready_run(&self, required: usize) -> usize {
+        if required == 0 {
+            return 0;
+        }
+        let mut ret = match self.retirement.lock() {
+            Ok(r) => r,
+            Err(_) => return 0,
+        };
+        while let Ok(res) = ret.done.try_recv() {
+            ret.ready.insert(res.seq, (res.packet, res.column));
+        }
+        let mut seq = ret.next_deliver;
+        let mut ready = 0;
+        while ready < required && ret.ready.contains_key(&seq) {
+            seq += 1;
+            ready += 1;
+        }
+        // A dead decoder cannot make progress. Let the bundle through; `next`
+        // reports `Lost` for the missing columns, as it does outside bundles.
+        if self.workers_alive.load(Ordering::Relaxed) == 0 {
+            return usize::MAX;
+        }
+        ready
+    }
 }
 
 impl Drop for ChunkDecoder {
@@ -986,9 +1045,11 @@ impl Game<'_> {
     /// A resident column was freed, whichever route freed it — the last
     /// event for it, its data still there. Tells `client_chunk_unload` and,
     /// when the level stays (`level_stays`), `on_chunk_unloaded`: a level that
-    /// goes takes its block entities with it. Its passages go with it.
+    /// goes takes its block entities with it. Its passages go with it, and its
+    /// jukeboxes' songs stop (`ClientLevel.unload` -> `clearAllBlockEntities`).
     pub(in crate::game) fn client_chunk_unload(&mut self, x: i32, z: i32, level_stays: bool) {
         self.forget_chunk_passages(x, z);
+        self.client_jukeboxes_removed((x, z));
         if mod_api::__private::listened(mod_api::HookId::ClientChunkUnload)
             && let Some(dimension) = self.client_chunk_dimension()
         {
@@ -1049,6 +1110,11 @@ impl Game<'_> {
             });
         } else {
             self.streaming.insert_remote(&mut self.world, chunk);
+        }
+        // LevelChunk.replaceWithPacketData: `clearAllBlockEntities` first, so a resident column's
+        // jukeboxes stop their songs, and the ones the packet sends again stay silent.
+        if resident {
+            self.client_jukeboxes_removed((x, z));
         }
         self.world.block_entities.unload_chunks(&[(x, z)]);
         self.load_block_entities((x, z), &p.chunk.block_entities);
@@ -1191,6 +1257,50 @@ mod tests {
         }))
     }
 
+    /// `SimpleBitStorage` longs for one heightmap of the Overworld dimension (384 high,
+    /// 9 bits, 7 values a long) holding `height` in every column, values offset from -64.
+    fn packed_heightmap(height: i32) -> Vec<i64> {
+        let mut longs = vec![0i64; 37];
+        for i in 0..256 {
+            longs[i / 7] |= i64::from(height + 64) << ((i % 7) * 9);
+        }
+        longs
+    }
+
+    /// `LevelChunk.replaceWithPacketData`: the packet's heightmaps stand on the adopted
+    /// column over the sections' own heights (its sections are state 1 throughout, so the
+    /// derived surface would be 320), a write above them moves them by `Heightmap.update`,
+    /// and a heightmap of the wrong length is dropped for a primed one.
+    #[test]
+    fn packet_heightmaps_are_installed_on_adoption() {
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = ChunkFormat::new(&overworld, vec![0, 7, 9], 2);
+        let mut boxed = packet(0, 1);
+        let C::LevelChunkWithLight(p) = &mut *boxed else {
+            panic!("not a chunk packet");
+        };
+        p.chunk.heightmaps = vec![(1, packed_heightmap(100)), (4, packed_heightmap(90))];
+        let mut chunk = format.column(p).unwrap();
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 100);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 90);
+
+        // Air above both heights moves neither; a counting block there raises both to 151.
+        chunk.set(5, 150, 5, 0);
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 100);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 90);
+        chunk.set(5, 150, 5, 1);
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 151);
+        assert_eq!(chunk.motion_blocking(5, 5, |v| v != 0), 151);
+
+        let mut boxed = packet(0, 1);
+        let C::LevelChunkWithLight(p) = &mut *boxed else {
+            panic!("not a chunk packet");
+        };
+        p.chunk.heightmaps = vec![(1, vec![7])];
+        let chunk = format.column(p).unwrap();
+        assert_eq!(chunk.world_surface(5, 5, |v| v == 0), 320);
+    }
+
     /// Columns come back one per packet, in the order the packets went in,
     /// as the frame would have decoded them itself.
     #[test]
@@ -1250,6 +1360,32 @@ mod tests {
             assert_eq!((column.x, column.z), (x, -3));
         }
         assert!(matches!(decoder.next(), Next::Decoding));
+    }
+
+    /// `ready_run` stops once the caller's count is reached: a bundle asks
+    /// only for its own chunks, not for everything decoded behind them.
+    #[test]
+    fn ready_run_stops_at_the_required_count() {
+        let overworld = DimensionType::vanilla("minecraft:overworld");
+        let format = Arc::new(ChunkFormat::new(&overworld, vec![0, 7, 9], 2));
+        let decoder = ChunkDecoder::new();
+        assert_eq!(decoder.ready_run(0), 0);
+        for x in 0..4 {
+            assert!(decoder.submit(format.clone(), packet(x, 1 + x)).is_none());
+        }
+        let start = std::time::Instant::now();
+        while decoder.ready_run(4) < 4 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the decoder stopped"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(decoder.ready_run(0), 0);
+        assert_eq!(decoder.ready_run(1), 1);
+        assert_eq!(decoder.ready_run(2), 2);
+        assert_eq!(decoder.ready_run(4), 4);
+        assert_eq!(decoder.ready_run(5), 4);
     }
 
     /// `LevelChunk.replaceBiomes`: the packet's containers go to the

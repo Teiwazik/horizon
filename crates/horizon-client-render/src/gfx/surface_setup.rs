@@ -6,6 +6,8 @@ use super::{
     surface_format, timing,
 };
 // Mesh shader capability negotiation on request (spec #17243 step 1).
+#[path = "mesh_autotune.rs"]
+pub(super) mod mesh_autotune;
 #[path = "mesh_shader.rs"]
 pub(super) mod mesh_shader;
 use std::sync::Arc;
@@ -22,9 +24,10 @@ pub(super) const MEMORY_HINTS: wgpu::MemoryHints = wgpu::MemoryHints::Manual {
 };
 
 /// Sets the window surface up on `device`: the swapchain format (`surface_format`), the
-/// copies screenshots and frame generation make, and Mailbox when the surface offers it
-/// (`keep_mode`, a replaced renderer's mode, first). `caps` are the surface's capabilities
-/// on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
+/// copies screenshots and frame generation make, Mailbox when the surface offers it
+/// (`keep_mode`, a replaced renderer's mode, first), and how many frames the swapchain may
+/// hold ahead (`direct_scanout`, a Wayland window: `output_apply::frame_latency`). `caps`
+/// are the surface's capabilities on `adapter`. Errs, instead of wgpu's panic, when the surface can't be configured on
 /// this device: a hybrid laptop's discrete GPU under Wayland accepts the surface in
 /// `request_adapter` and fails only here (#13493).
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +39,7 @@ pub(super) fn set_up_surface(
     caps: wgpu::SurfaceCapabilities,
     size: winit::dpi::PhysicalSize<u32>,
     keep_mode: Option<wgpu::PresentMode>,
+    direct_scanout: bool,
     log_step: bool,
 ) -> std::result::Result<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities), String> {
     let max_side = device.limits().max_texture_dimension_2d;
@@ -47,7 +51,15 @@ pub(super) fn set_up_surface(
         )
         .ok_or("surface has no supported configuration")?;
     config.format = surface_format(&caps.formats, config.format);
-    config.view_formats = vec![config.format.remove_srgb_suffix()];
+    let supports_view_formats = adapter
+        .get_downlevel_capabilities()
+        .flags
+        .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
+    config.view_formats = if supports_view_formats {
+        vec![config.format.remove_srgb_suffix()]
+    } else {
+        Vec::new()
+    };
     // Screenshots copy the presented frame back from the swapchain, frame
     // generation's present thread copies its frames in.
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -65,10 +77,12 @@ pub(super) fn set_up_surface(
                 wgpu::PresentMode::Fifo
             }
         });
+    config.desired_maximum_frame_latency =
+        super::output_apply::frame_latency(config.present_mode, direct_scanout);
     if log_step {
         log_configured(&config, Some("device ready; "));
     }
-    Renderer::configure(device, surface, &config, None, device_lost)?;
+    Renderer::configure(device, surface, &config, None, direct_scanout, device_lost)?;
     Ok((config, caps))
 }
 /// The swapchain's size, format and present mode as last logged.
@@ -94,8 +108,12 @@ pub(super) fn log_configured(config: &wgpu::SurfaceConfiguration, start: Option<
         return;
     }
     let line = format!(
-        "configuring the surface ({}x{} {:?}, {:?})",
-        config.width, config.height, config.format, config.present_mode
+        "configuring the surface ({}x{} {:?}, {:?}, {} frames ahead)",
+        config.width,
+        config.height,
+        config.format,
+        config.present_mode,
+        config.desired_maximum_frame_latency
     );
     match start {
         Some(lead) => startup_step(format_args!("{lead}{line}")),
@@ -145,27 +163,38 @@ pub(super) struct Adapted {
     pub(super) configured: Option<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities)>,
 }
 /// What the device has to offer from its creation: the sprite arrays' `layers`, and ray queries
-/// when the pack picked at startup declares `[ray_tracing]` (`rays`).
+/// (`rays`) when the Ray Tracing setting, `HORIZON_RAY_TRACING` and the pack picked at startup
+/// want them (`rt::query::wanted`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DeviceNeeds {
     pub(super) layers: u32,
     pub(super) rays: bool,
+    pub(super) rays_forced: bool,
+    pub(super) mesh_pipeline: crate::graphics::TerrainPipelineMode,
 }
 impl DeviceNeeds {
-    /// Whether the device will be asked for a Shader Model 6.5 feature: ray queries
-    /// (`HORIZON_RAY_TRACING` and the picked pack, as `rt::query::features` decides) or mesh
-    /// shaders (`HORIZON_MESH_SHADER`). On DirectX 12, FXC can't compile those; DXC can.
+    /// Whether the device will be asked for a Shader Model 6.5 feature: ray queries (`rays`) or
+    /// mesh shaders (`HORIZON_MESH_SHADER` / `Graphics::terrain_pipeline`). On DirectX 12, FXC
+    /// can't compile those; DXC can.
     pub(super) fn shader_model_6_5(self) -> bool {
-        super::rt::query::wanted(super::rt::query::switch(), self.rays)
-            || mesh_shader::switch() == mesh_shader::Switch::On
+        self.rays || mesh_shader::switch_with(self.mesh_pipeline) != mesh_shader::Switch::Off
     }
 }
 impl super::output::FrameRequest {
-    /// What a device opened for this request and `layers` sprite layers needs.
-    pub(super) fn needs(self, layers: u32) -> DeviceNeeds {
+    /// What a device opened for this request, under the `ray_tracing` and `terrain_pipeline`
+    /// settings, with `layers` sprite layers needs.
+    pub(super) fn needs(
+        self,
+        layers: u32,
+        ray_tracing: crate::graphics::RayTracingMode,
+        mesh_pipeline: crate::graphics::TerrainPipelineMode,
+    ) -> DeviceNeeds {
+        let sw = super::rt::query::switch_with(ray_tracing);
         DeviceNeeds {
             layers,
-            rays: self.ray_tracing,
+            rays: super::rt::query::wanted(sw, self.ray_tracing),
+            rays_forced: sw == super::rt::query::Switch::On,
+            mesh_pipeline,
         }
     }
 }
@@ -201,8 +230,8 @@ pub(super) async fn open_adapter(
         | pack_timing::PassTiming::features(adapter)
         | cull::Cull::features(adapter)
         | oit::features(adapter)
-        | super::rt::query::features(adapter, needs.rays)
-        | mesh_shader::features(adapter)
+        | super::rt::query::features(adapter, needs.rays, needs.rays_forced)
+        | mesh_shader::features_for(adapter, needs.mesh_pipeline)
         | (adapter.features()
             & (wgpu::Features::INDIRECT_FIRST_INSTANCE
                 | wgpu::Features::MULTI_DRAW_INDIRECT_COUNT
@@ -214,7 +243,8 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::VERTEX_WRITABLE_STORAGE
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
-                | wgpu::Features::FLOAT32_FILTERABLE));
+                | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::PIPELINE_CACHE));
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
@@ -270,6 +300,7 @@ pub(super) async fn open_adapter(
                 caps,
                 window.inner_size(),
                 None,
+                super::window_on_wayland(window),
                 true,
             )
             .map_err(AdapterFailure::CannotPresent)?,

@@ -159,14 +159,15 @@ pub fn rear_offset(m: &Mob) -> [f64; 3] {
     let scale = f64::from(if m.is_baby() { 0.5_f32 } else { 1.0 });
     [0.0, 0.15 * stand * scale, -0.7 * stand * scale]
 }
-/// `AbstractHorse.isImmobile`: no goals while it eats or rears. A mount its
-/// rider steers still takes their input (`travelRidden`). `Llama.isImmobile`:
-/// only while it eats (a loaded `EatingHaystack`; it never grazes).
+/// `AbstractHorse.isImmobile`: no goals while it eats or rears, rider or
+/// none (`applyInput` has already taken the rider's input by then, and
+/// `travelRidden` reads it again). `Llama.isImmobile`: only while it eats
+/// (a loaded `EatingHaystack`; it never grazes).
 pub fn immobile(m: &Mob) -> bool {
     if super::llama::is_llama(m.species()) {
         return m.extra.flag;
     }
-    can_rear(m.species()) && (m.extra.flag || m.extra.counter > 0) && !controlled(m)
+    can_rear(m.species()) && (m.extra.flag || m.extra.counter > 0)
 }
 /// `AbstractHorse.onElasticLeashPull`: a lead pulled taut ends the horse's
 /// grazing, and `Camel.onElasticLeashPull` stands a sitting camel up.
@@ -227,7 +228,7 @@ pub fn register(m: &mut Mob) {
         g.add(
             9,
             RandomStand {
-                next: -stand_interval,
+                next: stand_interval.wrapping_neg(),
             },
         );
     }
@@ -421,9 +422,23 @@ pub fn moved_by_rider(s: Species) -> bool {
     matches!(s, Species::Pig | Species::Strider) || (is_equine(s) && !super::llama::is_llama(s))
 }
 /// A server's mount that its rider's client moves: `travelRidden` without
-/// `canSimulateMovement` turns it (`tickRidden`) and stops it there.
+/// `canSimulateMovement` turns it (`tickRidden`) and stops it there. A player
+/// is client-authoritative (`Player.isClientAuthoritative`), so every mount
+/// with a player for its controlling passenger is: the equines, pigs and
+/// striders above, a harnessed adult happy ghast that is not held still
+/// (`HappyGhast.getControllingPassenger`) and a saddled nautilus
+/// (`AbstractNautilus.getControllingPassenger`).
 pub fn moved_by_client(m: &Mob) -> bool {
-    moved_by_rider(m.species()) && m.rider.is_some_and(|r| r.client) && controlled(m)
+    if !m.rider.is_some_and(|r| r.client) {
+        return false;
+    }
+    match m.species() {
+        Species::HappyGhast => {
+            super::happy_ghast::controlled(m) && !super::happy_ghast::on_still_timeout(m)
+        }
+        Species::Nautilus | Species::ZombieNautilus => super::nautilus::controlled(m),
+        s => moved_by_rider(s) && controlled(m),
+    }
 }
 /// `ItemBasedSteering.boost`: 140 to 980 ticks of extra speed.
 pub fn boost(m: &mut Mob) -> bool {
@@ -520,6 +535,17 @@ impl Goal for RunAroundLikeCrazy {
         if m.extra.tame || !buck_roll(m) {
             return;
         }
+        // `RunAroundLikeCrazyGoal.tick`: `getFirstPassenger` — nobody aboard
+        // ends the tick, and a passenger who is not a player is ejected (with
+        // `makeMad` and entity event 6) with no temper roll at all. A horse
+        // carries one passenger, so the player rider (`rider`) and a mob
+        // passenger (`extra.rider`) never share its back.
+        if m.rider.is_none() {
+            if m.extra.rider.is_some() {
+                eject_rider(m, cx.events);
+            }
+            return;
+        }
         let temper = temper(m);
         if m.random
             .next_int_bound(max_temper(m.species()))
@@ -537,12 +563,17 @@ impl Goal for RunAroundLikeCrazy {
         refuse_rider(m, cx.events);
     }
 }
+/// `RunAroundLikeCrazyGoal.tick`'s shared tail: `ejectPassengers()` (the
+/// rider thrown off, with entity event 6) and `makeMad`.
+fn eject_rider(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    events.push(MobEvent::Buck { mob: m.id });
+    make_mad(m, events);
+}
 /// `RunAroundLikeCrazyGoal.tick`'s failed taming: `modifyTemper(5)`, the
 /// rider thrown off (with entity event 6) and `makeMad`.
 pub fn refuse_rider(m: &mut Mob, events: &mut Vec<MobEvent>) {
     modify_temper(m, 5);
-    events.push(MobEvent::Buck { mob: m.id });
-    make_mad(m, events);
+    eject_rider(m, events);
 }
 /// `AbstractHorse.standIfPossible`: `setStanding(20)` (which also stops the
 /// eating) when `canPerformRearing`.
@@ -642,9 +673,9 @@ impl Goal for RandomStand {
         0
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        self.next += 1;
+        self.next = self.next.wrapping_add(1);
         if self.next > 0 && m.random.next_int_bound(1000).unwrap_or(1000) < self.next {
-            self.next = -m.kind.ambient_interval;
+            self.next = m.kind.ambient_interval.wrapping_neg();
             return !immobile(m) && m.random.next_int_bound(10).unwrap_or(1) == 0;
         }
         false
@@ -655,10 +686,12 @@ impl Goal for RandomStand {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         stand_if_possible(m);
         // playStandSound: getAmbientStandSound is the ambient sound, plain
-        // playSound(sound) at volume and pitch 1.
+        // playSound(sound) at volume and pitch 1, nothing while silent.
         let sound = super::entity_sounds::voices(m)[0];
-        let at = [m.position.x, m.position.y, m.position.z];
-        cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+        if !m.silent {
+            let at = [m.position.x, m.position.y, m.position.z];
+            cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+        }
     }
 }
 /// Horses that step with `AbstractHorse.playStepSound` (llamas and camels
@@ -857,9 +890,16 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
     if super::camel::is_camel(m.species()) {
         // Camel.tickRidden / getRiddenInput: forward stands it up once a pose
         // transition is over; no input while sitting; the jump is a dash.
+        // `standUp`: its sound and its game event reach the server's level;
+        // the rider's client copy stands up too, but a client level's
+        // `playSound(null, ...)` and `gameEvent` do nothing (the rider hears
+        // the server's sound once).
         if r.forward > 0.0 && super::camel::sitting(m) && !super::camel::in_transition(m) {
             let mut ev = Vec::new();
             super::camel::stand_up(m, &mut ev);
+            if !m.extra.client_side {
+                m.outbox.append(&mut ev);
+            }
         }
         if super::camel::refuse_to_move(m) {
             m.ai.xxa = 0.0;
@@ -915,7 +955,7 @@ pub fn ridden_step(m: &mut Mob, context: &LoopContext) {
             m.velocity.x += f64::from(-0.4 * s * r.jump);
             m.velocity.z += f64::from(0.4 * c * r.jump);
         }
-        crate::motion::native_living_jump(context, m.id, &m.kind.id);
+        crate::motion::fire_living_jump(context, m.id, &m.kind.id, m.velocity);
         if let Some(rider) = m.rider.as_mut() {
             rider.jump = 0.0;
         }
@@ -951,11 +991,13 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.alive() && m.random.next_int_bound(900).unwrap_or(1) == 0 && m.death_time == 0 {
         m.heal(w.loop_context, 1.0);
     }
-    // Grazing (canEatGrass: horses and donkeys alike).
+    // Grazing (canEatGrass: horses and donkeys alike):
+    // `level.getBlockState(blockPosition().below())`, the block under the
+    // feet block -- `floor(y) - 1`, not the block at `y - 0.5`.
     if m.alive() && m.rider.is_none() {
         let below = w.facts.get(w.world.block(
             m.position.x.floor() as i32,
-            (m.position.y - 0.5).floor() as i32,
+            m.position.y.floor() as i32 - 1,
             m.position.z.floor() as i32,
         ));
         if !m.extra.flag
@@ -1043,7 +1085,8 @@ pub fn animate(m: &mut Mob) {
         let s = v[STAND];
         v[STAND] = (s + (0.8 * s * s * s - s) * 0.6 - 0.05).max(0.0);
     }
-    v[MOUTH] = (v[MOUTH] - v[MOUTH] * 0.7 - 0.05).max(0.0);
+    // The mouth runs down over the 30 ticks of `eatingTime`, not in three.
+    v[MOUTH] = (v[MOUTH] - 1.0 / 30.0).max(0.0);
 }
 /// `AbstractHorse.tick` on a client that is not the server: the animations
 /// follow the flags of the synched data (`set_flags`).
@@ -1072,31 +1115,89 @@ pub fn grazes(s: Species) -> bool {
     is_equine(s) && !super::camel::is_camel(s) && !super::llama::is_llama(s)
 }
 /// Body texture and the markings overlay.
-pub fn texture(m: &Mob) -> String {
-    let baby = if m.is_baby() { "_baby" } else { "" };
+pub fn texture(m: &Mob) -> &'static str {
+    let baby = m.is_baby();
     match m.species() {
         Species::Horse => {
-            let c = COLORS[(m.extra.variant as usize).min(6)];
-            format!("entity/horse/horse_{c}{baby}")
+            const ADULT: [&str; 7] = [
+                "entity/horse/horse_white",
+                "entity/horse/horse_creamy",
+                "entity/horse/horse_chestnut",
+                "entity/horse/horse_brown",
+                "entity/horse/horse_black",
+                "entity/horse/horse_gray",
+                "entity/horse/horse_darkbrown",
+            ];
+            const BABY: [&str; 7] = [
+                "entity/horse/horse_white_baby",
+                "entity/horse/horse_creamy_baby",
+                "entity/horse/horse_chestnut_baby",
+                "entity/horse/horse_brown_baby",
+                "entity/horse/horse_black_baby",
+                "entity/horse/horse_gray_baby",
+                "entity/horse/horse_darkbrown_baby",
+            ];
+            let i = (m.extra.variant as usize).min(6);
+            if baby { BABY[i] } else { ADULT[i] }
         }
-        Species::Donkey => format!("entity/horse/donkey{baby}"),
-        Species::Mule => format!("entity/horse/mule{baby}"),
-        Species::SkeletonHorse => format!("entity/horse/horse_skeleton{baby}"),
-        Species::Camel => format!("entity/camel/camel{baby}"),
-        Species::CamelHusk => "entity/camel/camel_husk".into(),
-        _ => format!("entity/horse/horse_zombie{baby}"),
+        Species::Donkey => {
+            if baby {
+                "entity/horse/donkey_baby"
+            } else {
+                "entity/horse/donkey"
+            }
+        }
+        Species::Mule => {
+            if baby {
+                "entity/horse/mule_baby"
+            } else {
+                "entity/horse/mule"
+            }
+        }
+        Species::SkeletonHorse => {
+            if baby {
+                "entity/horse/horse_skeleton_baby"
+            } else {
+                "entity/horse/horse_skeleton"
+            }
+        }
+        Species::Camel => {
+            if baby {
+                "entity/camel/camel_baby"
+            } else {
+                "entity/camel/camel"
+            }
+        }
+        Species::CamelHusk => "entity/camel/camel_husk",
+        _ => {
+            if baby {
+                "entity/horse/horse_zombie_baby"
+            } else {
+                "entity/horse/horse_zombie"
+            }
+        }
     }
 }
-pub fn markings(m: &Mob) -> Option<String> {
+pub fn markings(m: &Mob) -> Option<&'static str> {
     if m.species() != Species::Horse {
         return None;
     }
-    let mk = MARKINGS[(m.extra.variant2 as usize).min(4)];
-    if mk.is_empty() {
-        return None;
-    }
-    let baby = if m.is_baby() { "_baby" } else { "" };
-    Some(format!("entity/horse/horse_markings_{mk}{baby}"))
+    const ADULT: [Option<&str>; 5] = [
+        None,
+        Some("entity/horse/horse_markings_white"),
+        Some("entity/horse/horse_markings_whitefield"),
+        Some("entity/horse/horse_markings_whitedots"),
+        Some("entity/horse/horse_markings_blackdots"),
+    ];
+    const BABY: [Option<&str>; 5] = [
+        None,
+        Some("entity/horse/horse_markings_white_baby"),
+        Some("entity/horse/horse_markings_whitefield_baby"),
+        Some("entity/horse/horse_markings_whitedots_baby"),
+        Some("entity/horse/horse_markings_blackdots_baby"),
+    ];
+    let i = (m.extra.variant2 as usize).min(4);
+    if m.is_baby() { BABY[i] } else { ADULT[i] }
 }
 /// The model key prefix for the species.
 pub fn model_name(s: Species) -> &'static str {
@@ -1331,6 +1432,8 @@ mod tests {
                     ..world.clone()
                 };
                 let mut m = horse(Species::Horse);
+                // A player aboard: `getFirstPassenger instanceof Player`.
+                m.rider = Some(Rider::default());
                 m.extra.equine_temper = 100;
                 m.random = horizon_core::random::EntityRandom::own(LegacyRandom::new(seed));
                 let mut test_level = crate::health::TestLevel::new(0);
@@ -1348,6 +1451,74 @@ mod tests {
         }));
     }
 
+    /// `AbstractHorse.aiStep` grazing: `getBlockState(blockPosition().below())`
+    /// is the block under the feet block, `floor(y) - 1`. A horse whose feet
+    /// sit at a fraction of 0.6 over a grass block starts eating; grass one
+    /// block higher, where a `floor(y - 0.5)` probe would look, is not under
+    /// it and starts nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn grazing_probes_the_block_below_the_feet_block() {
+        use horizon_core::random::{EntityRandom, LegacyRandom, RandomSource};
+        // `aiStep` draws `nextInt(900)` (the healing chance) before
+        // `nextInt(300)` (the grazing chance).
+        let seed = (0..100_000)
+            .find(|seed| {
+                let mut r = LegacyRandom::new(*seed);
+                r.next_int_bound(900).unwrap();
+                r.next_int_bound(300) == Ok(0)
+            })
+            .expect("a seed whose grazing draw lands");
+        let eats = |grass_y: i32| {
+            let mut eating = None;
+            crate::mobs::world::with_built_test_world(
+                &[],
+                |world, registry| {
+                    for (cx, cz) in [
+                        (-1, -1),
+                        (-1, 0),
+                        (-1, 1),
+                        (0, -1),
+                        (0, 0),
+                        (0, 1),
+                        (1, -1),
+                        (1, 0),
+                        (1, 1),
+                    ] {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
+                    let grass = registry.default_state("minecraft:grass_block").unwrap();
+                    let stone = registry.default_state("minecraft:stone").unwrap();
+                    world.set(0, grass_y, 0, grass).unwrap();
+                    world.set(0, 1 - grass_y, 0, stone).unwrap();
+                },
+                |w, _| {
+                    let mut m = horse(Species::Horse);
+                    m.position = Vec3::new(0.5, 1.6, 0.5);
+                    m.random = EntityRandom::own(LegacyRandom::new(seed));
+                    let mut events = Vec::new();
+                    ai_step(&mut m, w, &mut events);
+                    eating = Some(m.extra.flag);
+                },
+            );
+            eating
+        };
+        let Some(on_grass) = eats(0) else {
+            return;
+        };
+        assert!(
+            on_grass,
+            "grass under the feet block at y = 1.6 starts grazing"
+        );
+        assert_eq!(
+            eats(1),
+            Some(false),
+            "grass at y = 1 is not below a horse at y = 1.6"
+        );
+    }
+
     /// A failed taming adds 5 to the temper, up to the species' most, and
     /// throws the rider off before the angry rear.
     #[test]
@@ -1362,6 +1533,55 @@ mod tests {
         m.extra.equine_temper = 98;
         refuse_rider(&mut m, &mut Vec::new());
         assert_eq!(temper(&m), max_temper(Species::Horse));
+    }
+
+    /// `RunAroundLikeCrazyGoal.tick`: the first passenger is not a player, so
+    /// the rider is ejected untamed (`ejectPassengers` + `makeMad` + event 6)
+    /// and no temper is rolled or added, however tameable the horse is.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_rider_is_ejected_untamed_without_a_temper_roll() {
+        use horizon_core::random::{LegacyRandom, RandomSource};
+        assert!(crate::mobs::world::with_test_world(&[], |world, _| {
+            let seed = (0..1000)
+                .find(|seed| LegacyRandom::new(*seed).next_int_bound(50) == Ok(0))
+                .unwrap();
+            let mut m = horse(Species::Horse);
+            m.extra.rider = Some(9);
+            // Below the maximum, so a stray `modifyTemper(5)` cannot hide
+            // behind the clamp at 100.
+            m.extra.equine_temper = 20;
+            m.random.set_seed(seed);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: world,
+                level,
+                events: &mut events,
+            };
+            RunAroundLikeCrazy::new().tick(&mut m, &mut cx);
+            assert!(!m.extra.tame, "a mob rider never tames the horse");
+            assert_eq!(temper(&m), 20, "no temper is added either");
+            assert!(
+                matches!(events.first(), Some(MobEvent::Buck { mob: 1 })),
+                "the rider is ejected: {events:?}"
+            );
+            // Independent expectation, not the `eject_rider` helper under
+            // test: the buck roll, then `makeMad`'s angry-sound pitch (two
+            // `next_float` draws for an adult horse; `standIfPossible`
+            // draws nothing). If the ejection stops calling `makeMad`,
+            // this continuation no longer matches.
+            let mut probe = LegacyRandom::new(seed);
+            assert_eq!(probe.next_int_bound(50).unwrap(), 0);
+            probe.next_float();
+            probe.next_float();
+            assert_eq!(
+                m.random.next_long(),
+                probe.next_long(),
+                "the buck roll and the ejection's draws only, no temper roll"
+            );
+        }));
     }
 
     /// The existing goal reads the loaded counter; only its failed attempt
@@ -1565,6 +1785,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fed_horses_mouth_stays_open_thirty_ticks() {
+        let mut m = equine(1, Species::Horse, "minecraft:horse");
+        m.anim.v[MOUTH] = 1.0;
+        for _ in 0..29 {
+            animate(&mut m);
+        }
+        assert!(m.anim.v[MOUTH] > 0.0, "still open at 29 ticks");
+        animate(&mut m);
+        animate(&mut m);
+        assert_eq!(m.anim.v[MOUTH], 0.0, "shut by 31 ticks");
+    }
+
+    #[test]
     fn the_rear_ends_after_twenty_ticks() {
         // AbstractHorse.tick: standCounter runs down, then clearStanding.
         let mut m = equine(1, Species::Horse, "minecraft:horse");
@@ -1593,6 +1826,24 @@ mod tests {
             m.extra.counter = 5;
             assert!(!immobile(&m), "{id} has no standing");
         }
+    }
+
+    /// `AbstractHorse.isImmobile` is `isEating() || isStanding()` with no
+    /// rider exception: a saddled horse steered by its rider is immobile
+    /// while it eats or rears all the same (its input is taken before the
+    /// zeroing, in `applyInput`).
+    #[test]
+    fn a_ridden_horse_eating_or_rearing_is_immobile() {
+        let mut m = equine(1, Species::Horse, "minecraft:horse");
+        m.rider = Some(Rider::default());
+        m.extra.set_saddled(true);
+        assert!(controlled(&m), "the rider steers it");
+        assert!(!immobile(&m), "at rest");
+        m.extra.flag = true;
+        assert!(immobile(&m), "eating under its rider");
+        m.extra.flag = false;
+        m.extra.counter = 5;
+        assert!(immobile(&m), "rearing under its rider");
     }
 
     #[test]

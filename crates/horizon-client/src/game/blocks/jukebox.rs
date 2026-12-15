@@ -16,7 +16,7 @@ use horizon_core::{
     position::BlockPos,
     random::RandomSource,
 };
-use horizon_world::level::flags as level_flags;
+use horizon_world::level::{LevelEvent, flags as level_flags};
 
 /// The stack's `jukebox_playable` component (`JukeboxPlayable`), else the
 /// item's default one: `None` when it has none (a removed component,
@@ -41,7 +41,10 @@ fn jukebox_playable(
 }
 
 /// `JukeboxSong.fromStack`: the song the disc names, by its id.
-fn song_of_record(record: &ItemStack, items: &horizon_client::items::Items) -> Option<String> {
+pub(in crate::game) fn song_of_record(
+    record: &ItemStack,
+    items: &horizon_client::items::Items,
+) -> Option<String> {
     jukebox_playable(record, items).flatten()
 }
 
@@ -116,7 +119,7 @@ impl Game<'_> {
             b.update_neighbors_at(level, ticks, p, block);
         });
         self.container_changed((pos[0], pos[1], pos[2]));
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
     }
     /// `JukeboxBlockEntity.setTheItem` from a container (a hopper or a dropper
     /// feeding the slot): a disc that lands in a jukebox that is not playing
@@ -219,6 +222,10 @@ impl Game<'_> {
         };
         if matches!(branch, horizon_world::level::UseBranch::WithoutItem) {
             if has_record(state) {
+                // Quarantine keeps a held disc in the jukebox.
+                if self.quarantine_holds_in_block(pos) {
+                    return Some(Answer::Consume);
+                }
                 self.eject_record(pos);
                 return Some(Answer::Success);
             }
@@ -237,12 +244,9 @@ impl Game<'_> {
         let Some(song) = jukebox_playable(stack, self.res.items()) else {
             return Some(Answer::TryWithEmptyHand);
         };
-        let record = ItemStack {
-            count: 1,
-            ..stack.clone()
-        };
+        let record = self.one_from_hand(stack);
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         // `JukeboxBlockEntity.setTheItem`: the slot takes the disc, the block
         // tells its listeners, and the song plays (`play`); a disc already in
@@ -317,6 +321,55 @@ impl Game<'_> {
     pub(super) fn jukebox_stop_event(&mut self, pos: [i32; 3]) {
         self.stop_sound(pos);
         self.notify_record_playing(pos, false);
+    }
+    /// The jukebox positions among the block entities of `column`.
+    fn jukeboxes_in(&self, column: (i32, i32)) -> Vec<[i32; 3]> {
+        let block_entities = &self.world.block_entities;
+        block_entities
+            .in_chunk(column)
+            .filter(|p| matches!(block_entities.get(p), Some(BlockEntity::Jukebox(_))))
+            .map(|&(x, y, z)| [x, y, z])
+            .collect()
+    }
+    /// `JukeboxBlockEntity.setRemoved` on a client's level, for the jukeboxes
+    /// of `column` as `LevelChunk.clearAllBlockEntities` lets them go (the
+    /// column unloads, or a chunk packet replaces it): level event 1011 on
+    /// this client, so each song stops and the parrots by it stop dancing.
+    /// Nothing starts the song again when the column comes back: only level
+    /// event 1010 does.
+    pub(in crate::game) fn client_jukeboxes_removed(&mut self, column: (i32, i32)) {
+        for pos in self.jukeboxes_in(column) {
+            self.jukebox_stop_event(pos);
+        }
+    }
+    /// `JukeboxBlockEntity.setRemoved` on a server, for the jukeboxes of the
+    /// chunks that unload (`ServerLevel.unload` -> `clearAllBlockEntities`):
+    /// `JUKEBOX_STOP_PLAY` at each and level event 1011 to the players around
+    /// it, whether it played or not. The chunks were saved first, so the
+    /// song a save keeps is untouched.
+    pub(in crate::game) fn server_jukeboxes_unloaded(
+        &mut self,
+        chunks: &[std::sync::Arc<horizon_client::chunk::Chunk>],
+    ) {
+        for chunk in chunks {
+            for pos in self.jukeboxes_in((chunk.x, chunk.z)) {
+                // The chunk has left the world's map: its blocks are read from it.
+                let state = chunk.block(pos[0] & 15, pos[1], pos[2] & 15);
+                let at = BlockPos::new(pos[0], pos[1], pos[2]);
+                self.level_events.push(LevelEvent::GameEvent {
+                    pos: at,
+                    event: "minecraft:jukebox_stop_play",
+                    state: Some(state),
+                    sourceless: true,
+                });
+                self.level_events.push(LevelEvent::LevelEvent {
+                    id: 1011,
+                    pos: at,
+                    data: 0,
+                    source: None,
+                });
+            }
+        }
     }
     fn stop_sound(&mut self, pos: [i32; 3]) {
         if let Some(id) = self.jukebox_sounds.remove(&(pos[0], pos[1], pos[2])) {

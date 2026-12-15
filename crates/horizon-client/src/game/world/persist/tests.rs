@@ -3,6 +3,23 @@ use super::*;
 
 include!("position_load_tests.rs");
 
+/// `Entity.entityTags` is a HashSet: a loaded mob's tags are kept once,
+/// in the set's iteration order, which `/data get entity` and saves show
+/// (#15158, mob_command_damage_vibration).
+#[test]
+fn loaded_tags_take_the_hash_set_order() {
+    let s = |v: &str| Tag::String(v.into());
+    let mut tag = Tag::compound([(
+        "Tags",
+        Tag::List(vec![s("h113_actor"), s("h113_stationary"), s("h113_actor")]),
+    )]);
+    Game::normalize_loaded_mob_tags(&mut tag);
+    assert_eq!(
+        tag.get("Tags"),
+        Some(&Tag::List(vec![s("h113_stationary"), s("h113_actor")]))
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn neutral_load_restores_only_the_saved_live_target_with_or_without_listeners() {
@@ -482,7 +499,12 @@ fn deferred_zombie_finalization_keeps_unknown_profession_through_save_and_cure()
             restored.position,
             0.0,
         );
-        super::super::zombie_villagers::convert_to_villager(&restored, &mut cured, false);
+        super::super::zombie_villagers::convert_to_villager(
+            &restored,
+            &mut cured,
+            false,
+            &world_stations!(game).enchantments,
+        );
         assert_eq!(cured.extra.profession.id(), "example:engineer");
     });
 }
@@ -1001,4 +1023,97 @@ fn anger_at_a_mob_not_saved_yet_names_it() {
         Some(named.as_slice()),
         game.persist.uuid_of(2).as_ref().map(|u| &u[..])
     );
+}
+
+/// An orb loaded with repeated names keeps the set in the copy the save overlays,
+/// so the saved compound has one of each.
+#[test]
+#[ignore = "daily"]
+fn a_loaded_orbs_duplicate_tags_save_once() {
+    super::super::native_entity_refs::tests::with_game(|game| {
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let tag = Tag::compound([
+            ("id", Tag::String("minecraft:experience_orb".into())),
+            (
+                "Pos",
+                Tag::List(vec![
+                    Tag::Double(4.5f64.to_bits()),
+                    Tag::Double(70.0f64.to_bits()),
+                    Tag::Double(4.5f64.to_bits()),
+                ]),
+            ),
+            ("UUID", Tag::IntArray(vec![9, 0, 0, 2])),
+            (
+                "Tags",
+                Tag::List(
+                    ["b", "a", "a", "b", "c"]
+                        .map(|tag| Tag::String(tag.into()))
+                        .to_vec(),
+                ),
+            ),
+            ("Value", Tag::Short(1)),
+        ]);
+        game.spawn_loaded_entity((0, 0), tag, None);
+        let index = game
+            .orbs
+            .iter()
+            .position(|o| game.persist.uuids.get(&o.id) == Some(&[9, 0, 0, 2]))
+            .expect("the orb loaded");
+        let keys = HashSet::from([(0, 0)]);
+        let (_, saved) = game.save_orb(index, &keys).expect("the orb saves");
+        let Some(Tag::List(tags)) = saved.get("Tags") else {
+            panic!("no Tags list in the saved orb: {saved:?}");
+        };
+        let mut tags: Vec<String> = tags
+            .iter()
+            .map(|tag| match tag {
+                Tag::String(s) => s.to_string_lossy(),
+                other => panic!("a tag that is not a string: {other:?}"),
+            })
+            .collect();
+        tags.sort();
+        assert_eq!(tags, ["a", "b", "c"]);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn entity_chunks_keep_stack_ids_while_the_network_tick_has_the_hub_out() {
+    // A panic in the network tick saves the world with the hub out of the game
+    // (`stop_after_crash`): the entities saved then still carry their anti-dupe IDs,
+    // as the chunks' block entities do, or the next start mints them again.
+    use horizon_client::{chunk::Chunk, items::ItemStack};
+    use horizon_core::provenance::StackId;
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        game.save.set_provenance(true);
+        game.world
+            .chunks
+            .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+        let mut sword = ItemStack::new("minecraft:diamond_sword", 1);
+        sword.stack_id = StackId::from_raw(77);
+        game.dropped.push(crate::game::ItemEntity::new(
+            71,
+            sword,
+            horizon_core::geometry::Vec3::new(4.5, 64.0, 4.5),
+            horizon_core::geometry::Vec3::ZERO,
+            0.0,
+        ));
+        let hub = game.lan.take();
+        let saved = game.entity_chunks(&std::collections::HashSet::from([(0, 0)]), false);
+        game.lan = hub;
+        let item = saved
+            .iter()
+            .flat_map(|(_, tags)| tags)
+            .find_map(|tag| tag.get("Item"))
+            .expect("the dropped item is saved");
+        assert!(
+            matches!(
+                item.get(horizon_core::provenance::STACK_ID_NBT_KEY),
+                Some(horizon_core::nbt::Tag::Long(77))
+            ),
+            "{item:?}"
+        );
+    });
 }

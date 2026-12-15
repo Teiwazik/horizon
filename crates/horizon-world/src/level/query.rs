@@ -66,6 +66,14 @@ impl Behaviours {
     pub(crate) fn in_set(&self, state: BlockStateId, set: &BlockSet) -> bool {
         set.contains(self.table.block(state))
     }
+    /// `BlockState.is(TagKey)` against the open world's block tags: the tags its data packs
+    /// merged over vanilla's once a world installed them (`set_live_features`), else vanilla's.
+    pub(crate) fn in_world_tag(&self, state: BlockStateId, tag: &str) -> bool {
+        match self.live_features() {
+            Some(features) => features.block_tag_contains(tag, self.table.name(state)),
+            None => self.tag(tag).is_some_and(|set| self.in_set(state, set)),
+        }
+    }
     pub(crate) fn is_block(&self, state: BlockStateId, block: BlockId) -> bool {
         self.table.is(state, block)
     }
@@ -281,6 +289,25 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
         if self.b.is_block(state, self.b.named.moving_piston)
             && let Some(piston) = self.moving_piston(pos)
         {
+            // A finished source supports like the block it is about to place,
+            // as the non-source case below: at progress 1.0 the extended
+            // progress is 0, so an extending head sits in its cell (its front
+            // plate face is full) and a retracting base is home as its
+            // retracted full cube.
+            if piston.source
+                && piston.progress >= 1.0
+                && ((!piston.extending
+                    && (self.b.is_block(piston.moved_state, self.b.named.piston)
+                        || self
+                            .b
+                            .is_block(piston.moved_state, self.b.named.sticky_piston)))
+                    || (piston.extending
+                        && self
+                            .b
+                            .is_block(piston.moved_state, self.b.named.piston_head)))
+            {
+                return piston.moved_state;
+            }
             // `PistonMovingBlockEntity.getCollisionShape`: only a piston base.
             if piston.source
                 && !piston.extending
@@ -419,12 +446,13 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
         self.b.is_water_fluid(self.b.fluid(self.state(pos)).kind())
     }
     pub fn is_redstone_conductor(&self, state: BlockStateId, pos: BlockPos) -> bool {
-        // `BlockState.isRedstoneConductor` reads the live collision shape. A shulker box's
-        // open lid takes it out of the full cube, so it stops conducting while open, even
-        // though the exported state flag still says it is a conductor.
+        // The opening event changes the status before the collision shape grows.
         let block = self.b.block(state);
         if self.b.tags.shulker_boxes.contains(block)
-            && self.level.shulker_is_closed(pos) == Some(false)
+            && self
+                .level
+                .shulker_lid_progress(pos)
+                .is_some_and(|progress| progress > 0.0)
         {
             return false;
         }

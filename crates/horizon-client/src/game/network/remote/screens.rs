@@ -5,11 +5,19 @@ use super::*;
 impl Game<'_> {
     /// The type of the menu a server opened (`MenuType`'s id).
     pub(super) fn remote_menu_type_body(&self) -> Option<&str> {
-        Some(self.remote.as_ref()?.menu.as_ref()?.1.as_str())
+        if let Some(menu) = self.remote.as_ref().and_then(|r| r.menu.as_ref()) {
+            return Some(menu.1.as_str());
+        }
+        // A shown mod screen whose menu the server closed reads the
+        // detached menu's type; gameplay's live menu stays cleared.
+        self.detached_menu().map(|detached| detached.menu.as_str())
     }
     /// The title the server gave the menu it opened.
     pub(super) fn remote_menu_title_body(&self) -> Option<horizon_client::text::Text> {
-        self.remote.as_ref()?.menu_title.clone()
+        if let Some(title) = self.remote.as_ref().and_then(|r| r.menu_title.clone()) {
+            return Some(title);
+        }
+        self.detached_menu().and_then(|detached| detached.title.clone())
     }
     /// A language change reaches the server-sent components too: their titles
     /// are resolved when the packet arrives, with the session's language.
@@ -226,7 +234,11 @@ impl Game<'_> {
         let Some(r) = &self.remote else { return };
         let atlas = &self.gui.atlas;
         let w = batch.width;
+        // DeathScreen draws the styled cause component; the TitleConfirmScreen
+        // replaces the death screen and keeps only its background
+        // (`DeathScreen.handleExitToTitleScreen`).
         if self.screen == Screen::Dead
+            && self.ui.death_confirm.is_none()
             && let Some(message) = &r.death_message
         {
             // DeathScreen draws the styled cause component.
@@ -295,7 +307,8 @@ impl Game<'_> {
             // ServerboundPlayerLoadedPacket sent: the level around the
             // player is ready, and the client ticks and sends its moves.
             "loaded": r.loaded_sent,
-            "status": r.status,
+            // The connection text is progress, not the state of an already loaded level.
+            "status": remote_status_text(r.loaded_sent, &r.status),
             "entity_id": r.entity_id,
             "dimension": r.dimension.name,
             "game_mode": r.game_mode,
@@ -356,5 +369,26 @@ impl Game<'_> {
             "decode_errors": r.decode_errors,
             "chat": r.chat.iter().rev().take(10).rev().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
         }))
+    }
+}
+
+/// Connection or terrain-loading progress reported in `server.status`: empty once the client has
+/// sent `ServerboundPlayerLoadedPacket`.
+fn remote_status_text(loaded_sent: bool, status: &str) -> &str {
+    if loaded_sent { "" } else { status }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::remote_status_text;
+
+    #[test]
+    fn remote_status_text_is_empty_once_loaded_and_kept_before() {
+        assert_eq!(
+            remote_status_text(false, "Loading terrain..."),
+            "Loading terrain..."
+        );
+        assert_eq!(remote_status_text(true, "Loading terrain..."), "");
+        assert_eq!(remote_status_text(false, ""), "");
     }
 }

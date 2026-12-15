@@ -4,6 +4,12 @@
 level, position, block state and `include_data`, true when a creative player picks with Ctrl. Return
 `None` to keep the game's item.
 
+To ask for that same stack from a server mod without giving it to the player or checking reach, call
+`PlayerRef::clone_item_stack(host, level, pos, include_data)`. It returns the block's own clone item
+unless a block part's `clone_item_stack` replaces it (run with that player as the acting player),
+without copying block-entity data onto the stack, and returns `None` for air, an unloaded position,
+a level other than the one in place, a stale or dead player, or a client.
+
 ## Light emission
 
 `BlockPart::light_emission` supplies positional light for blocks that declare
@@ -113,6 +119,15 @@ its original landed state. That guard runs once, so a first write can change the
 without suppressing the next write. SetBlock notifies neighbors and clients; DestroyBlock
 preserves the requested resource-drop flag.
 
+## Swept entity reads
+
+In `BlockPart::entity_inside`, call `host.swept_entity()` to get the entity currently crossing
+the block. Its current and previous positions, velocity and fall distance come from its own
+movement tick, even while the level's entity row is borrowed. A part can distinguish living
+entities, the crouching pose and the separate sneak flag before deciding whether to queue an
+effect. Reading the snapshot grants no writes; use the existing event queues. The method
+returns `None` outside an `entity_inside` callback.
+
 ## Storage changes
 
 `BlockPart::contents_changed(host, event)` observes a world block's storage at `setChanged`,
@@ -176,3 +191,16 @@ of vanilla's `HalfTransparentBlock` class (glass among them) or `LeavesBlock` cl
 template's class. A fluid with no overlay sprite, such as lava, draws its flowing sprite whatever the answer.
 
 With no part answering either method, nothing is asked, the tables are empty and fluids draw exactly as vanilla's.
+
+## Map colour
+
+`BlockPart::map_color` supplies a block's `MapColor` id (`0..=61`) at `event.pos` during server-side map updates (`MapItem.update`). The host is a read-only `Host`, and `event.color` starts with the state's own `MapColor` id (`StateFacts.map_color`).
+
+| Rule | Behavior |
+| --- | --- |
+| Calls | Asked at every place vanilla `MapItem.update` calls `BlockState.getMapColor`: dirt and stone ceiling noise at `[0, 0, 0]`, each step of the downward column scan, the final block (or its fluid's legacy block when not sturdy on top), and bedrock at `[x, 0, z]` for an empty column. |
+| Transparency | Setting `event.color = 0` (`MapColor.NONE`) lets the downward scan keep going past the block, as in vanilla. |
+| Range | Values above 61 are refused with a one-time warning per block, keeping the state's own colour. |
+| Cost | Blocks without a listening part pay one subscription lookup and no event conversion. |
+
+Keep the callback a pure function of the level, position and state.

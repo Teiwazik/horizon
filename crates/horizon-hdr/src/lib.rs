@@ -47,6 +47,26 @@ pub fn open_vulkan_device(
     Some(unsafe { adapter.create_device_from_hal(open, desc) })
 }
 
+/// The most draws one indirect multi-draw may hold on this Vulkan adapter and still be one
+/// command: `maxDrawIndirectCount` with the `multiDrawIndirect` feature, 0 without it. Past that,
+/// or without it, wgpu-hal issues one `vkCmdDrawIndexedIndirect` per draw
+/// (`third_party/wgpu-hal/src/vulkan/command.rs`), and wgpu reports neither. `None` off Vulkan.
+#[cfg(not(target_os = "macos"))]
+pub fn vulkan_multi_draw_limit(adapter: &wgpu::Adapter) -> Option<u32> {
+    use wgpu::hal::api::Vulkan;
+    // Safety: only read from here; dropped before wgpu takes the adapter back.
+    let hal = unsafe { adapter.as_hal::<Vulkan>() }?;
+    let instance = hal.shared_instance().raw_instance();
+    let device = hal.raw_physical_device();
+    // Safety: the adapter's own physical device on its own instance.
+    if unsafe { instance.get_physical_device_features(device) }.multi_draw_indirect == 0 {
+        return Some(0);
+    }
+    // Safety: as above.
+    let limits = unsafe { instance.get_physical_device_properties(device) }.limits;
+    Some(limits.max_draw_indirect_count)
+}
+
 /// wgpu's opt-in to its `EXPERIMENTAL_*` features, which the crates that forbid unsafe code
 /// can't give: hardware ray queries (`gfx/rt/query.rs`) and hardware mesh shaders
 /// (`gfx/mesh_shader.rs`), asked for only when the player turns them on.
@@ -105,6 +125,26 @@ fn metadata(peak: f32, black: f32) -> ash::vk::HdrMetadataEXT<'static> {
         // Unknown (CTA-861.3): the game can't know a frame's average ahead of it, and
         // sky or snow can average above paper white; a display may dim against a low one.
         .max_frame_average_light_level(0.0)
+}
+
+/// Creates an empty driver-managed [`wgpu::PipelineCache`] when `device` supports
+/// `PIPELINE_CACHE`. Safe because `data: None` passes no untrusted serialized cache bytes.
+pub fn empty_pipeline_cache(
+    device: &wgpu::Device,
+    label: Option<&str>,
+) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    // Safety: `data: None` with `fallback: true` allocates a fresh driver-managed cache
+    // without loading any untrusted bytes.
+    Some(unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+            label,
+            data: None,
+            fallback: true,
+        })
+    })
 }
 
 #[cfg(all(test, not(target_os = "macos")))]

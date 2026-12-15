@@ -29,8 +29,9 @@ def tar_members(archive: bytes) -> list[tuple]:
 
 
 # Packing the Linux fixture (`SdkAssetTests.out`) runs a process pool, and Python can't start one on Windows while
-# `sys.platform` says "linux" (it takes the POSIX spawn path). CI runs these on Linux, where the fixture is native.
-packs_the_linux_fixture = unittest.skipIf(os.name == "nt", "packs the Linux fixture through a process pool")
+# `sys.platform` says "linux" (it takes the POSIX spawn path). The fixture's `.so` names and Linux target triple are
+# also only what the tool expects on Linux. CI runs these on Linux, where the fixture is native.
+packs_the_linux_fixture = unittest.skipUnless(sys.platform.startswith("linux"), "packs the Linux fixture")
 
 
 def write_build_data(root: Path, identity: dict | None = None, commit: str = COMMIT) -> None:
@@ -54,6 +55,32 @@ def write_build_data(root: Path, identity: dict | None = None, commit: str = COM
 
 
 class StageToolTests(unittest.TestCase):
+    def test_tracked_blobs_drains_tar_padding_before_waiting_for_git(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive_path = root / "fixture.tar"
+            content = b"tracked file contents"
+            with tarfile.open(archive_path, "w") as archive:
+                member = tarfile.TarInfo("tracked.txt")
+                member.size = len(content)
+                archive.addfile(member, io.BytesIO(content))
+            with archive_path.open("ab") as archive:
+                # Use more padding than a pipe can buffer, so the writer needs the reader to finish.
+                archive.write(bytes(2 * 1024 * 1024))
+
+            pipe_archive = (
+                "from pathlib import Path; import sys; "
+                "sys.stdout.buffer.write(Path(sys.argv[1]).read_bytes())"
+            )
+            real_popen = subprocess.Popen
+
+            def archive_process(_command, **kwargs):
+                return real_popen([sys.executable, "-c", pipe_archive, str(archive_path)],
+                                  stderr=subprocess.DEVNULL, **kwargs)
+
+            with patch.object(prebuilt_game.subprocess, "Popen", side_effect=archive_process):
+                self.assertEqual(list(prebuilt_game.tracked_blobs(root, COMMIT)), [("tracked.txt", content)])
+
     def test_prebuilt_tool_stages_fresh_tracked_copy_without_cargo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -280,8 +307,10 @@ class SdkAssetTests(unittest.TestCase):
 
     def pack(self, out: Path, dist: Path) -> None:
         def run(command, **kwargs):
-            self.assertEqual(command[-3:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json")])
+            self.assertEqual(command[-5:], ["surface", str(prebuilt_game.ROOT), str(dist / "surface.json"),
+                                            "--calls", str(dist / "calls.json")])
             (dist / "surface.json").write_text('{"hash": "ab"}')
+            (dist / "calls.json").write_text('{"schema": 1}')
         with patch.object(prebuilt_game, "head", return_value=COMMIT), patch.object(prebuilt_game, "run", side_effect=run):
             prebuilt_game.pack(out, dist, stage_tool=Path("horizon-stage"))
 
@@ -298,9 +327,10 @@ class SdkAssetTests(unittest.TestCase):
                 with patch.object(sys, "platform", "linux"):
                     self.pack(out, dist)
                 names = sorted(path.name for path in dist.iterdir())
-                self.assertEqual(names, ["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
-                                         "engine-x86_64-unknown-linux-gnu-server.tar.xz",
-                                         "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json"])
+                self.assertEqual(names, sorted(["api-x86_64-unknown-linux-gnu-server.tar.xz", "build-data.tar.xz",
+                                                "engine-x86_64-unknown-linux-gnu-server.tar.xz",
+                                                "runtime-x86_64-unknown-linux-gnu-server.tar.xz", "surface.json",
+                                                "calls.json"]))
                 with tarfile.open(dist / "build-data.tar.xz") as tar:
                     self.assertEqual(tar.getnames(), [".", "./functions.json", "./internals.json", "./loops.json",
                                                       "./points.json"])
@@ -426,7 +456,7 @@ class SdkAssetTests(unittest.TestCase):
             prebuilt_game.gather(legs, root / "dist")
             self.assertEqual(sorted(path.name for path in (root / "dist").iterdir()), sorted(
                 [f"{kind}-x86_64-unknown-linux-gnu{suffix}.tar.xz" for kind in ("api", "engine", "runtime")
-                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json"]))
+                 for suffix in ("", "-server")] + ["build-data.tar.xz", "surface.json", "calls.json"]))
 
             def refused(why, change):
                 broken = root / "broken"
@@ -448,6 +478,7 @@ class SdkAssetTests(unittest.TestCase):
                 prebuilt_game.tar_xz(folder, prebuilt_game.tree(folder), leg / archive)
 
             refused("surface.json differs", lambda leg: (leg / "surface.json").write_text('{"hash": "cd"}'))
+            refused("calls.json differs", lambda leg: (leg / "calls.json").write_text('{"schema": 2}'))
             refused("points.json differ",
                     lambda leg: repack(leg, "build-data.tar.xz", prebuilt_game.POINTS, "{}"))
             # The package's own copy, in the api slice, is checked too.
@@ -956,6 +987,9 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# `start` bundles the installation into a Horizon.app and probes it on macOS, which the stubbed `subprocess.run`
+# these tests give it cannot answer; every other platform takes the plain executable's path.
+@unittest.skipIf(sys.platform == "darwin", "start bundles and probes a Horizon.app on macOS")
 class SmokeStartTests(unittest.TestCase):
     def test_only_expected_missing_resources_exit_is_accepted_and_homes_are_scratch(self):
         from types import SimpleNamespace
@@ -1082,7 +1116,7 @@ class PublicationInventoryTests(unittest.TestCase):
                     prebuilt_game.tar_xz(out, names, dist / f"{kind}-{target}{suffix}.tar.xz")
             for target, suffix in SDK_LEGS:
                 repack(target, suffix)
-            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json"):
+            for name in ("api-source.tar.xz", "build-data.tar.xz", "surface.json", "calls.json"):
                 (dist / name).write_bytes(name.encode())
             def reindex():
                 index = {"build": {"commit": commit}, "package_format": 6, "toolchain": {"rust": "1.99.1"},

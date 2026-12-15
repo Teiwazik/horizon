@@ -4,6 +4,7 @@ use crate::{heightmap::HeightmapType, worldgen::anchor::WorldGenerationContext};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlacementQueryError {
     Unavailable,
+    MissingTopFeature,
     WorkLimit,
     Failed(String),
 }
@@ -12,6 +13,7 @@ impl std::fmt::Display for PlacementQueryError {
         match self {
             Self::WorkLimit => f.write_str("predicate work limit exceeded"),
             Self::Unavailable => f.write_str("placement world query is unavailable"),
+            Self::MissingTopFeature => f.write_str("biome filter requires a top feature"),
             Self::Failed(message) => f.write_str(message),
         }
     }
@@ -284,6 +286,10 @@ pub trait PlacementContext {
     fn unobstructed_block(&mut self, _position: [i32; 3]) -> Result<bool, PlacementQueryError> {
         Err(PlacementQueryError::Unavailable)
     }
+    /// A raw noise-biome cell in the generation palette, before biome zoom.
+    fn noise_biome_is(&mut self, _quart: [i32; 3], _id: &str) -> Result<bool, PlacementQueryError> {
+        Err(PlacementQueryError::Unavailable)
+    }
     fn biome_identity(
         &mut self,
         _position: [i32; 3],
@@ -343,6 +349,11 @@ pub trait PlacementContext {
         Ok(())
     }
     fn generation(&self) -> WorldGenerationContext;
+    /// The block registry this world's state ids belong to, for code that reads state ids by
+    /// name or attaches per-registry data; `None` where the world doesn't carry one.
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        None
+    }
     /// Recreate the generation bounds for a block-predicate invocation. World
     /// adapters may perform fallible level/generator queries here; ordinary
     /// placement retains its already-created immutable generation context.

@@ -125,7 +125,7 @@ impl Run {
             ..Default::default()
         });
         queue.submit([encoder.finish()]);
-        let mut fg = FrameGen::new();
+        let mut fg = FrameGen::new(true);
         let atlas = of::upload(&device, &queue, [1, 1], &[0; 4]);
         fg.track_entities(&device, &atlas, &[], &[], glam::DVec3::ZERO);
         Some(Self {
@@ -141,6 +141,7 @@ impl Run {
                 near: 0.05,
                 far: 512.0,
                 fov_y: 1.2,
+                world_warp: [[0.0; 4]; 2],
             },
             config: wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
@@ -162,22 +163,16 @@ impl Run {
     /// world onto `made`. Whether there is a made frame.
     fn frame(&mut self, pixels: &[[f32; 4]], made: &wgpu::TextureView) -> bool {
         let (device, queue) = (&self.device, &self.queue);
-        let world = self.fg.world(device, &self.post, &self.config, FLOAT);
+        let world = self.fg.world(device, &self.config, FLOAT);
         let mut encoder = device.create_command_encoder(&Default::default());
         let source = upload(device, queue, pixels);
         self.post
             .finish_with(&mut encoder, &world, &self.post.bind(device, &source), None);
-        let made = self.fg.generate(
-            device,
-            queue,
-            &mut encoder,
-            &self.post,
-            made,
-            &self.camera,
-            Some(PEAK),
-        );
+        let made = self
+            .fg
+            .generate(device, queue, &mut encoder, made, &self.camera, Some(PEAK));
         queue.submit([encoder.finish()]);
-        self.camera.reproject = Some(Mat4::IDENTITY);
+        self.camera.reproject = Some((Mat4::IDENTITY, bytemuck::Zeroable::zeroed()));
         made
     }
 }

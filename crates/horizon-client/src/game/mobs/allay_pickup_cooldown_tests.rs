@@ -7,6 +7,7 @@ use horizon_client::chunk::Chunk;
 use horizon_client::mobs::allay;
 use horizon_core::nbt::Tag;
 use horizon_core::position::ChunkPos;
+use horizon_gameplay::mob_level::MobLevel;
 use std::sync::Arc;
 
 const SUPPLIED: &str = "00006096-0000-0000-0000-000000000001";
@@ -217,4 +218,149 @@ fn the_saved_pickup_cooldown_follows_the_model() {
         Some(Tag::compound([("value", Tag::Int(30))])),
         "NoAI keeps it"
     );
+}
+
+/// An allay picks up a wanted item within reach even without line of sight (#20557).
+#[test]
+#[ignore = "daily"]
+fn an_allay_picks_up_wanted_item_in_reach_without_line_of_sight() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        "summon allay 1.5 101 1.5 {PersistenceRequired:1b,NoGravity:1b,UUID:[I;24726,0,0,4]}"
+    ));
+    let i = match game.target_with_uuid([24726, 0, 0, 4]) {
+        Some(super::commands::Target::Mob(id)) => {
+            game.mobs.iter().position(|m| m.id == id).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    game.mobs[i]
+        .extra
+        .set_main_hand_stack(Some(ItemStack::new("minecraft:diamond", 1)));
+    let id = game.mobs[i].id;
+    game.creatures.ticked.insert(id);
+
+    // Place stone at 1, 101, 1 to obstruct line of sight.
+    let stone = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:stone")
+        .unwrap();
+    game.world.set(1, 101, 1, stone).unwrap();
+
+    // Spawn diamond at 0.275, 101.0, 0.875 (anchor position is outside reach,
+    // but item AABB intersects reach).
+    game.spawn_item(
+        ItemStack::new("minecraft:diamond", 1),
+        [0.275, 101.0, 0.875],
+        [0.0; 3],
+        0,
+    );
+
+    // Verify boundary condition: item position is outside reach, but its bounding box intersects reach.
+    let reach = allay::pickup_reach(game.mobs[i].bounds());
+    let drop = &game.dropped[0];
+    assert!(
+        !reach.contains(drop.position),
+        "item position should be outside reach"
+    );
+    assert!(
+        reach.intersects(drop.bounds()),
+        "item bounding box should intersect reach"
+    );
+
+    // Line of sight is obstructed.
+    let w = game.mob_world();
+    let eye = horizon_core::geometry::Vec3::new(1.5, game.mobs[i].eye_y(), 1.5);
+    let at = horizon_core::geometry::Vec3::new(0.275, 101.0 + 0.2125, 0.875);
+    assert!(
+        !w.line_of_sight(eye, at),
+        "line of sight should be obstructed"
+    );
+
+    // The allay picks up the item because it is in reach (#20557).
+    game.tick_allays();
+    assert_eq!(allay::inventory(&game.mobs[i]).map(|s| s.count), Some(1));
+    assert!(game.dropped.is_empty());
+}
+
+/// Taking its item back throws the pocket load from 0.3 below the allay's
+/// eyes toward its own position: zero velocity, default pickup delay
+/// (`BehaviorUtils.throwItem`).
+#[test]
+#[ignore = "daily"]
+fn taking_an_item_back_from_an_allay_throws_it_below_its_eyes() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    assert!(game.run_command(
+        "summon allay 4.5 101 8.5 {PersistenceRequired:1b,NoGravity:1b,UUID:[I;24726,0,0,5]}"
+    ));
+    let i = match game.target_with_uuid([24726, 0, 0, 5]) {
+        Some(super::commands::Target::Mob(id)) => {
+            game.mobs.iter().position(|m| m.id == id).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    let (at, eye_y) = (game.mobs[i].position, game.mobs[i].eye_y());
+    game.mobs[i]
+        .extra
+        .set_main_hand_stack(Some(ItemStack::new("minecraft:diamond", 1)));
+    game.mobs[i]
+        .extra
+        .allay
+        .as_mut()
+        .unwrap()
+        .add(ItemStack::new("minecraft:emerald", 1), 64);
+    game.hand = horizon_client::first_person::Hand::Main;
+    assert!(
+        game.interact_allay(i, None),
+        "the empty hand takes the item back"
+    );
+    let thrown = game
+        .dropped
+        .iter()
+        .find(|e| &*e.stack.item == "minecraft:emerald")
+        .expect("the pocket load is thrown into the level");
+    assert_eq!(
+        thrown.position,
+        horizon_core::geometry::Vec3::new(at.x, eye_y - f64::from(0.3f32), at.z),
+        "spawned 0.3 below the eyes"
+    );
+    assert_eq!(
+        thrown.velocity,
+        horizon_core::geometry::Vec3::ZERO,
+        "thrown toward its own position"
+    );
+    assert_eq!(thrown.pickup_delay, 10, "the default pickup delay");
+    // BehaviorUtils.throwItem sets the thrower: the allay itself, saved.
+    assert_eq!(thrown.thrower, Some([24726, 0, 0, 5]), "the allay threw it");
+    let saved = horizon_client::entity_nbt::item_entity_to_nbt(thrown, [0, 0, 0, 9], None);
+    assert_eq!(
+        saved.get("Thrower"),
+        Some(&Tag::IntArray(vec![24726, 0, 0, 5])),
+        "saved as Thrower"
+    );
+}
+
+/// `AllayAi.getLikedPlayer` accepts only a survival or creative player.
+#[test]
+#[ignore = "daily"]
+fn the_liked_player_lookup_only_accepts_survival_and_creative() {
+    crate::game::native_guest_turn_tests::with_guests(|game| {
+        let uuid = horizon_client::lan::playerdata::uuid_ints(12);
+        let gi = game.guest_index(12).unwrap();
+        for (mode, accepted) in [(0, true), (1, true), (2, false), (3, false)] {
+            game.lan.as_mut().unwrap().hub.guests.update(gi, |guest| {
+                guest.loaded = true;
+                guest.game_mode = mode;
+            });
+            assert_eq!(
+                game.player_by_uuid(uuid).is_some(),
+                accepted,
+                "game mode {mode}"
+            );
+        }
+    });
 }

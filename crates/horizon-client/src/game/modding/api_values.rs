@@ -8,6 +8,7 @@ use horizon_core::nbt::{JavaString, Tag};
 pub(crate) use horizon_gameplay::api_values::{
     BlockEntitySnapshotError, StackReadError, TryIntoApi, TryIntoEngine,
     TryIntoEnginePreservingCount, block_metadata_table, finish_block_entity_writeback, stack_value,
+    with_mod_held,
 };
 use horizon_items::items::{ItemStack as EngineStack, Items};
 use mod_api::item::item_stack::{ItemStack as ApiStack, StackWriteError};
@@ -325,6 +326,13 @@ impl super::Game<'_> {
     ) -> Result<Option<&str>, mod_api::BlockStateError> {
         mod_api::BlockMetadata::property(block_metadata_table()?, state, name)
     }
+    pub(in crate::game) fn block_metadata_visit_properties(
+        &self,
+        state: mod_api::BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), mod_api::BlockStateError> {
+        mod_api::BlockMetadata::visit_properties(block_metadata_table()?, state, visit)
+    }
     pub(in crate::game) fn block_metadata_with(
         &self,
         state: mod_api::BlockStateRecord,
@@ -413,6 +421,18 @@ where
     call_write(call)?
         .try_into_api()
         .map_err(|error| error.into_write_error().into())
+}
+
+/// Convert a successful block-state write answer through its original error channel.
+pub(in crate::game) fn call_state_write<W>(
+    call: impl FnOnce() -> W,
+) -> Result<<W::Value as TryIntoApi>::Api, W::Error>
+where
+    W: IntoWriteResult,
+    W::Value: TryIntoApi<Error = mod_api::BlockStateError>,
+    W::Error: From<mod_api::BlockStateError>,
+{
+    call_write(call)?.try_into_api().map_err(Into::into)
 }
 
 impl TryIntoApi for super::spill::BlockItemDrop {
@@ -536,6 +556,20 @@ pub(crate) fn menu_still_valid(
     let reader = horizon_client_render::api_context::LoopReader(context);
     let context = reader.context();
     mod_api::dispatch_menu_still_valid(&context, player, menu, pos, eye, valid);
+}
+/// Adapt a player's blockless mod menu `stillValid` check; the game asks only for a menu
+/// whose type has a part answering it (`blockless_menu_still_valid_listens`, when it opened).
+pub(crate) fn blockless_menu_still_valid(
+    context: &horizon_world::native_load_context::LoopContext,
+    player: u128,
+    menu: &str,
+    pos: Option<[i32; 3]>,
+    eye: [f64; 3],
+    valid: &mut bool,
+) {
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    let context = reader.context();
+    mod_api::dispatch_blockless_menu_still_valid(&context, player, menu, pos, eye, valid);
 }
 
 pub(crate) fn stacked_on_other(
@@ -869,6 +903,7 @@ mod attribute_boundary_tests {
                 "minecraft:armor_stand",
                 &equipment,
                 &items,
+                &horizon_items::enchant::Enchantments::default(),
                 Vec::new,
             )
             .unwrap();
@@ -1457,8 +1492,7 @@ mod stack_limit_tests {
         removed.set_damage(0);
         assert!(removed.try_into_engine(&items).is_ok());
 
-        items
-            .items
+        std::sync::Arc::make_mut(&mut items.items)
             .get_mut("minecraft:diamond_sword")
             .unwrap()
             .max_damage = u32::MAX;
@@ -1903,6 +1937,17 @@ mod gui_draw_boundary_tests {
             },
             D::Push(vec![PoseOp::Translate(61., 62.), PoseOp::Scale(0.5, 1.5)]),
             D::Pop,
+            D::Texture {
+                id: mod_api::Identifier::parse("test:textures/gui/panel.png").unwrap(),
+                x: 71,
+                y: -72,
+                w: 73,
+                h: 74,
+                uv: [1.5, 2.5],
+                src: [75, -76],
+                tex: [128, 64],
+                color: 0xAABBCCDD,
+            },
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());
@@ -2023,6 +2068,10 @@ pub(in crate::game) fn install_test_platform() {
             profiler_stop: mod_platform::__private::profiler::stop,
             profiler_summary: mod_platform::__private::profiler::summary,
             profiler_firefox_profile: mod_platform::__private::profiler::firefox_profile,
+            profiler_rotate: mod_platform::__private::profiler::rotate,
+            profiler_trace_set: mod_platform::__private::profiler::trace_set,
+            profiler_trace_take: mod_platform::__private::profiler::trace_take,
+            profiler_set_turn: mod_platform::__private::profiler::set_turn,
         });
         assert!(
             result.is_ok()

@@ -75,6 +75,16 @@ impl TryFrom<u32> for EntityTypeKey {
     }
 }
 
+impl EntityTypeKey {
+    /// Reads `EntityType.getCategory()` for this registered type on either side without
+    /// spawning an entity: a mob type's declared category (vanilla's and mods' mob types),
+    /// a mod's general entity type's declared category, `Monster` for the ender dragon,
+    /// and `Misc` for every other registered type. Returns `None` with no backend.
+    pub fn category(self, host: &dyn Host) -> Option<MobCategory> {
+        crate::backend_of(host)?.entity_type_category(self)
+    }
+}
+
 /// A playing sound's channel, for `play_sound_source` and
 /// `play_streaming_source`: an id only, to tell sounds apart across the two
 /// hooks. It gives no control over the channel.
@@ -638,6 +648,57 @@ pub enum DragonPhase {
     Hover,
 }
 
+/// A stage of the ender dragon respawn sequence (`DragonRespawnStage`), in vanilla's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DragonRespawnStage {
+    /// The four portal crystals start the sequence (`START`).
+    Start,
+    /// Charging above the podium before rebuilding the pillars (`PREPARING_TO_SUMMON_PILLARS`).
+    PreparingToSummonPillars,
+    /// Rebuilding each obsidian pillar and its crystal (`SUMMONING_PILLARS`).
+    SummoningPillars,
+    /// Final countdown before the new dragon spawns (`SUMMONING_DRAGON`).
+    SummoningDragon,
+    /// The respawn finishes and the new dragon flies (`END`).
+    End,
+}
+
+/// Snapshot of the End's dragon fight (`EnderDragonFight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct DragonFightState {
+    /// Whether the current fight has been won (`EnderDragonFight.dragonKilled`).
+    pub dragon_killed: bool,
+    /// Whether a dragon of this fight was ever killed (`EnderDragonFight.hasPreviouslyKilledDragon`).
+    pub previously_killed: bool,
+    /// The respawn stage running now, or `None` when no respawn is in progress.
+    pub respawn_stage: Option<DragonRespawnStage>,
+    /// The crystals left on the obsidian pillars from the last scan (`EnderDragonFight.getCrystalsAlive`).
+    pub alive_crystals: i32,
+}
+
+impl DragonFightState {
+    /// Construct a snapshot for the game.
+    // hidden: a game-side helper, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(
+        dragon_killed: bool,
+        previously_killed: bool,
+        respawn_stage: Option<DragonRespawnStage>,
+        alive_crystals: i32,
+    ) -> Self {
+        Self {
+            dragon_killed,
+            previously_killed,
+            respawn_stage,
+            alive_crystals,
+        }
+    }
+}
+
 impl DragonPhase {
     const ALL: [Self; 11] = [
         Self::HoldingPattern,
@@ -753,7 +814,8 @@ impl FishingHookRef {
 }
 
 /// A villager or wandering trader (vanilla's `AbstractVillager`, a `Merchant`),
-/// narrowed from an entity with `host.merchant(entity)`. If a villager's saved
+/// narrowed from an entity with `host.merchant(entity)`, or on a client with
+/// `host.client_merchant(entity)` for what the server syncs of it. If a villager's saved
 /// profession is unresolved, offers read empty and merchant mutations are
 /// refused until its profession is available again; saved offers are retained.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1097,6 +1159,34 @@ impl PlayerRef {
     pub fn uuid(self) -> u128 {
         self.uuid
     }
+    /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
+    /// inputs, baseline result and starting costs, in the same priority and dependency order
+    /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
+    ///
+    /// Returns `Some(edits)` with the listeners' resulting `output`, `xp_cost` and
+    /// `material_cost` when no listener cancelled, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when the player
+    /// handle is stale or unavailable, or when an input stack is refused at the game
+    /// boundary.
+    ///
+    /// Side: both. On the server (`HostSide::Server`), runs in this player's turn so
+    /// `host.players().acting_player()` is this player (real, local or fake). On the
+    /// client (`HostSide::Client`), accepts only the logged-in local player.
+    pub fn anvil_update(
+        self,
+        host: HostSide<'_>,
+        pos: [i32; 3],
+        inputs: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits> {
+        match host {
+            HostSide::Server(host) => {
+                crate::backend::backend_mut_of(host)?.anvil_update_server(self, pos, inputs)
+            }
+            HostSide::Client(host) => {
+                crate::backend::client_backend_mut_of(host)?.anvil_update_client(self, pos, inputs)
+            }
+        }
+    }
 }
 
 impl From<PlayerRef> for EntityRef {
@@ -1349,6 +1439,11 @@ pub enum EffectTickChange {
 }
 
 impl ApplyEffectTickEvent<'_> {
+    /// Whether the holder currently has `effect` active during this tick.
+    pub fn has_effect(&self, effect: EffectKey) -> bool {
+        crate::content::registry_keys::active_tick_has_effect(effect)
+    }
+
     /// Queue `LivingEntity.heal` on the holder.
     pub fn heal(&mut self, amount: f32) {
         self.changes.push(EffectTickChange::Heal(amount));
@@ -1372,6 +1467,97 @@ impl ApplyEffectTickEvent<'_> {
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
         self.changes
             .push(EffectTickChange::Eat(nutrition, saturation_modifier));
+    }
+}
+
+#[cfg(test)]
+mod apply_effect_tick_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn apply_effect_tick_routes_only_to_declaring_mod_and_exposes_has_effect() {
+        struct World;
+        impl crate::Host for World {}
+        crate::impl_host_areas!(World);
+
+        struct Listener {
+            calls: Arc<AtomicUsize>,
+            saw_present: Arc<AtomicBool>,
+            saw_absent: Arc<AtomicBool>,
+            present: EffectKey,
+            absent: EffectKey,
+        }
+        impl crate::Hooks for Listener {
+            fn subscribed(&self) -> &'static [Option<crate::HookId>] {
+                &[Some(crate::HookId::ApplyEffectTick)]
+            }
+            fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.saw_present
+                    .store(event.has_effect(self.present), Ordering::SeqCst);
+                self.saw_absent
+                    .store(event.has_effect(self.absent), Ordering::SeqCst);
+            }
+        }
+
+        let present = EffectKey(1);
+        let absent = EffectKey(2);
+        let owner_calls = Arc::new(AtomicUsize::new(0));
+        let other_calls = Arc::new(AtomicUsize::new(0));
+        let saw_present = Arc::new(AtomicBool::new(false));
+        let saw_absent = Arc::new(AtomicBool::new(true));
+        let mods = Arc::from([
+            crate::ModEntry::new(
+                "owner_mod",
+                Box::new(Listener {
+                    calls: owner_calls.clone(),
+                    saw_present: saw_present.clone(),
+                    saw_absent: saw_absent.clone(),
+                    present,
+                    absent,
+                }),
+            ),
+            crate::ModEntry::new(
+                "other_mod",
+                Box::new(Listener {
+                    calls: other_calls.clone(),
+                    saw_present: Arc::new(AtomicBool::new(false)),
+                    saw_absent: Arc::new(AtomicBool::new(false)),
+                    present,
+                    absent,
+                }),
+            ),
+        ]);
+        let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
+        let mut changes = Vec::new();
+        let mut keep = true;
+        crate::content::registry_keys::set_effect_owner(present, "owner_mod");
+        let _active = crate::content::registry_keys::scope_active_tick_effects(&[present]);
+        crate::testing::with_dispatch(mods, || {
+            crate::dispatch_apply_effect_tick(
+                &World,
+                crate::__private::ApplyEffectTickCall {
+                    effect: present,
+                    dimension: "minecraft:overworld",
+                    entity: Some(42),
+                    amplifier: 0,
+                    holder,
+                    health: 20.0,
+                    max_health: 20.0,
+                    food: None,
+                    changes: &mut changes,
+                    keep: &mut keep,
+                },
+            );
+        });
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+        assert!(saw_present.load(Ordering::SeqCst));
+        assert!(!saw_absent.load(Ordering::SeqCst));
     }
 }
 
@@ -1408,6 +1594,65 @@ impl SidebarLine {
     /// A line with this text and right-hand value.
     pub fn new(text: Text, value: Option<Text>) -> Self {
         Self { text, value }
+    }
+}
+
+/// What one viewer is sent in place of an entity's data (`player_send_entity_data`). Each field
+/// left `None` (and `remove_custom_name` left false) is not sent, so the viewer keeps what it has.
+/// Each field is replaced on its own and the server keeps no per-viewer override: a later change
+/// the server sends for one field (flags, say) shows its real value again while the other fields
+/// replaced here stay as sent.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct EntityViewData {
+    /// A custom name to show (`Entity.DATA_CUSTOM_NAME`).
+    pub custom_name: Option<Text>,
+    /// Shows no custom name at all; with `custom_name` set it refuses as `Conflict`.
+    pub remove_custom_name: bool,
+    /// Whether the name shows at any distance (`Entity.DATA_CUSTOM_NAME_VISIBLE`).
+    pub custom_name_visible: Option<bool>,
+    /// The shared flags byte (`Entity.DATA_SHARED_FLAGS_ID`): bit 0 on fire, 1 crouching,
+    /// 3 sprinting, 4 swimming, 5 invisible, 6 glowing, 7 gliding. The whole byte replaces the
+    /// one the viewer has, so a mod that changes one bit sends the others it wants kept.
+    pub flags: Option<u8>,
+    /// The pose the viewer draws (`Entity.DATA_POSE`).
+    pub pose: Option<Pose>,
+}
+impl EntityViewData {
+    /// Data that changes nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Why `player_send_entity_data` sent nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum EntityViewError {
+    /// The call was made on a client; this is the server's.
+    Client,
+    /// The viewer handle no longer identifies a player in the server's list.
+    Stale,
+    /// The viewer has no connection to send to (a fake player).
+    NoConnection,
+    /// The entity handle no longer names an entity in the world.
+    StaleEntity,
+    /// No field of the data is set.
+    Empty,
+    /// `custom_name` is set together with `remove_custom_name`.
+    Conflict,
+    /// The custom name is a text the boundary refuses (nested too deep, malformed...).
+    Text(TextFormError),
+    /// The custom name would not encode within the network limits (a string over 65,535 bytes of
+    /// modified UTF-8, or more than the client's network NBT quota); the client would drop the
+    /// connection, so nothing is sent.
+    TooLarge,
+}
+impl crate::NoBackend for EntityViewError {
+    fn no_backend() -> Self {
+        Self::Stale
     }
 }
 
@@ -1567,6 +1812,23 @@ impl MoveCause {
     ];
 }
 
+/// Which check refused a player's move, for the `player_move_check` hook (Paper's
+/// `PlayerFailMoveEvent.FailReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MoveFail {
+    /// `moved too quickly!`: the move covers more ground than the packet limit allows
+    /// (`ServerGamePacketListenerImpl.handleMovePlayer`, 100 squared blocks a packet, 300 while
+    /// gliding).
+    TooQuickly,
+    /// `moved wrongly!`: the blocks stopped the move short of where the client claims to be.
+    Wrongly,
+    /// The move would put the player's box into a block it did not already touch
+    /// (`isEntityCollidingWithAnythingNew`): the client is sent back to where it was.
+    ClippedIntoBlock,
+}
+
 /// How a declared attribute's modifier lines read on item tooltips: NeoForge's
 /// `RangedAttribute`, `PercentageAttribute` and `BooleanAttribute`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1612,6 +1874,86 @@ pub enum WantedPositionError {
     NonFiniteSpeed,
 }
 impl NoBackend for WantedPositionError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
+/// A scoreboard team by name, as `team` and `add_team` return it. A handle resolves again on each call:
+/// it reads as `None` or `false` once the team is removed, and for a handle of an earlier open.
+#[derive(horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+// exhaustive: its fields are private, so mods cannot build or destructure it
+pub struct TeamRef {
+    pub(crate) epoch: WorldEpoch,
+    pub(crate) name: String,
+}
+
+/// The sixteen chat colours a team can take (`ChatFormatting` colours, `PlayerTeam.setColor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamColor {
+    /// `black`.
+    Black,
+    /// `dark_blue`.
+    DarkBlue,
+    /// `dark_green`.
+    DarkGreen,
+    /// `dark_aqua`.
+    DarkAqua,
+    /// `dark_red`.
+    DarkRed,
+    /// `dark_purple`.
+    DarkPurple,
+    /// `gold`.
+    Gold,
+    /// `gray`.
+    Gray,
+    /// `dark_gray`.
+    DarkGray,
+    /// `blue`.
+    Blue,
+    /// `green`.
+    Green,
+    /// `aqua`.
+    Aqua,
+    /// `red`.
+    Red,
+    /// `light_purple`.
+    LightPurple,
+    /// `yellow`.
+    Yellow,
+    /// `white`.
+    White,
+}
+
+/// Who or what a team holds: the scoreboard keeps a player by name and any other entity by UUID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum ScoreHolder {
+    /// A player, by their name.
+    Player(PlayerRef),
+    /// An entity, by its UUID (a player's name for a player).
+    Entity(EntityRef),
+    /// A name as written: what `/team join <team> <name>` takes, an offline player's included.
+    Name(String),
+}
+
+/// Why a team call was refused. Nothing changes then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamError {
+    /// The host has no game backend (for example, a mod test double).
+    Unavailable,
+    /// The team handle is stale: the team is gone, or the handle is of an earlier open.
+    Stale,
+    /// A team of that name exists.
+    NameTaken,
+    /// The holder is not a player or entity the scoreboard can key, or is not there.
+    UnknownHolder,
+}
+impl NoBackend for TeamError {
     fn no_backend() -> Self {
         Self::Unavailable
     }

@@ -79,7 +79,7 @@ Vanilla Minecraft: Java Edition 26.3, and nothing else.
 
 ### Portable crates
 
-`horizon-core`, `horizon-world`, `horizon-protocol`, `horizon-items`, `horizon-command`, `horizon-client-core`
+`horizon-core`, `horizon-simd`, `horizon-world`, `horizon-protocol`, `horizon-items`, `horizon-command`, `horizon-client-core`
 and `horizon-assets` hold vanilla's rules and data with no desktop in them. `horizon-threads` and
 `horizon-guest-stack` provide the desktop-free execution plumbing: worker scheduling, sampling and stack
 reservations, and `horizon-java-properties` reads and writes Java-properties files with the standard library alone. These portable crates have no window, GPU, sound, gamepad or clipboard library, no HTTP client,
@@ -99,7 +99,9 @@ public API that mods, desktop-class ports and the Horizon layer build on.
 - **Belongs:** the mod API and mod formats, the native mod host, the shader API and pack formats beyond vanilla
   (OptiFine, Polytone, `shaders/`), HDR, controllers, splitscreen, replay recording and playback, the HUD widget
   framework, UI pages and the settings system, agent control (`horizon-ctl`, MCP), the dedicated server's anticheat and chat
-  filter, modpack porting, the design tokens of non-vanilla screens.
+  filter, native chunk encoding (`horizon-chunk-codec`), the opt-in native chunk store (`horizon-chunk-store`),
+  and its SaveDir backend (`horizon-chunk-native`),
+  modpack porting, the design tokens of non-vanilla screens.
 - **Exposes what vanilla already uses.** FOV changes, potion effects, the player's state, screens, rendering
   hooks and so on become public API with stable types (arismoko/horizon#1608's patterns). Then a mod, a port or a
   Horizon feature builds on them instead of editing or copying engine code.
@@ -117,7 +119,7 @@ Vanilla has none of these, and the engine stays 1:1 vanilla, so they are platfor
 exposes. Ports to consoles and handhelds need them, and other projects can build on them.
 
 - **Controllers:** the pad backend (gilrs), bindings, deadzones and the look curve, button glyphs, the pad's menu
-  navigation and cursor, the controller settings, DualSense and Xbox One output. Today in
+  navigation and cursor, the controller settings, DualSense, Xbox One and DualShock 4 output. Today in
   `horizon-client-input/src/gamepad.rs`, `game/pad.rs`, `game/pad_*.rs` and `game/pad/`, `pad_cursor.rs`,
   `pad_glyph.rs`, `controller_ui.rs`, and `horizon-dualsense`. The engine's hooks:
   - **Actions.** Every input the game reads is an `Action`, vanilla's key mappings (`horizon-client-input/src/actions.rs`),
@@ -127,6 +129,11 @@ exposes. Ports to consoles and handhelds need them, and other projects can build
     keys (today `game/pad.rs` calls `gamepad::move_vector` and `Game::look_turn` itself).
   - **Menu focus.** Screens say which widget has focus and take "move focus" and "press" (today the pad's
     cursor drives vanilla's screens through mouse events).
+  - **Glyphs.** Engine widgets, `hud_kit` hints, the settings shell and the on-screen keyboard ask a
+    registered provider (`pad_glyph::GlyphProvider`, through `horizon_hooks::glyphs`) which glyph shows
+    an action and where its picture comes from; with none registered they draw the printed label on a
+    dark key, as a keyboard label shows. Horizon's own provider is registered at startup today and
+    moves to the platform crate with the rest of the controllers.
 
   The last two become a registered input source, a trait in the engine that the platform's pad code implements,
   in M6. Until then the pad code stays in its own modules, so that move is a pure file move.
@@ -211,7 +218,8 @@ and Parts registration state; it is not yet a stateless or unsafe-free interface
 | A mod hook or host interface | engine + platform | `horizon-mod-vocab` owns the engine vocabulary and dispatch; `horizon-mod-api` re-exports it for mods and owns guest transport |
 | A mod package format | engine + platform | shared engine data in `horizon-mod-package`, exposed to products by `horizon-platform` |
 | A shader or resource pack format vanilla doesn't read | platform | `horizon-shaders`, `horizon-optifine`, `horizon-polytone`, or a new platform crate |
-| A dedicated server option (anticheat, chat filter) | platform | `horizon-anticheat`, `horizon-chat-filter` |
+| A dedicated server option (anticheat, the word list behind `text_allowed`) | platform | `horizon-anticheat`, `horizon-chat-filter` |
+| Moderation policy, such as mutes or a chat filter | mod | server mods: `punishments` and `chat_guard` in horizon-mods ([mutes](mutes.md)) |
 | Controller support: a device, bindings, glyphs, pad menus | platform | the pad modules, on the engine's input hooks ([Controllers](#controllers-splitscreen-replays-and-ui-pages)) |
 | Splitscreen or more players on one machine | platform | the `split` modules, on the engine's compositor |
 | A render pipeline capability vanilla's path doesn't use but a higher layer can't add without rebuilding the pipeline (the compositor) | engine | `gfx.rs` and `gfx/`, doing nothing on vanilla's path |
@@ -269,7 +277,7 @@ it. Mods loaded as WebAssembly run as separate modules, not linked into the exec
 | The links the launcher and the site read (Discord, sponsors, website, official server) | `launcher/links.json` |
 
 These stay without it: builds of this repository from source, horizon-plain, and `packaging/server/install.sh`
-and `install.ps1` (the dedicated server). The server's anticheat and chat filter are platform features.
+and `install.ps1` (the dedicated server). The server's anticheat is a platform feature.
 
 ## How a Horizon crate plugs in
 
@@ -309,7 +317,12 @@ build pays nothing.
 
 The hooks today: `started` (once, when someone plays: not a dedicated server, a benchmark or an automated run),
 `published` (the world opened to or closed from LAN or friends, on change), `shutdown` (the window closed, the
-world saved) and `tunnel` (the resolver of `friend:` addresses, Play with Friends') and `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
+world saved), `tunnel` (the resolver of `friend:` addresses, Play with Friends'), `captures` (Open and Share for saved performance captures, `horizon-perf-share`: with none registered the game offers neither) and a multiplayer connection's
+lifecycle: `connecting` (address, player name, LAN), `joined`, `left` (on purpose) and `ended` (reason, its
+translation key, whether the server sent it). `ended` may return a `Reconnect` (address, name, LAN, when, attempt of
+attempts): the engine shows its countdown on the Disconnected screen, with Cancel, and connects when it is due; every
+hook hears the end and the first plan wins. Auto-reconnect is built on them (`reconnect.rs`); the engine keeps the
+last server itself (`last_server.rs`). **A hook you need and don't find:** add a method with an empty default to `Hooks` and a function in
 `horizon_hooks::engine` that the engine calls where vanilla does the matching thing; give it plain data or a type
 the engine owns, never one from above. A hook that needs engine types the platform doesn't expose yet (a draw
 context for HUD and chat overlays, a settings page) comes with that type's platform API (M6). An extension point
@@ -364,6 +377,8 @@ pub trait Store: Sync {
     fn file(&self) -> &'static str;
     /// Whether a `key:value` line of that file is this store's (a fixed list, or a `<name>.` prefix).
     fn owns(&self, key: &str) -> bool;
+    /// Back to the defaults, for the player whose turn it is, before each load. Nothing by default.
+    fn defaults(&self) {}
     /// One of its lines, as the game loads its settings. Unknown values keep the default.
     fn load(&self, key: &str, value: &str);
     /// Its lines, as the game saves its settings.
@@ -375,7 +390,8 @@ pub trait Store: Sync {
 
 - The engine routes lines in `Settings::load` and `Settings::save`: once per load or save, never per frame.
   Each file is read once. A store's lines come after the engine's own in a shared file. A line nobody owns
-  is kept as it was.
+  is kept as it was. Every store's `defaults` runs first, so a key the file lacks (a splitscreen player's
+  other profile, an older file, no file) loads as its default, as the engine's own extras do.
 - A setting that moves out of `extras.rs` keeps its key and file, so players keep their choice. The engine's
   `Extras` stops reading and writing the key in the same PR.
 - A page that changes a store's setting (below) needs nothing else: the options screen saves on close, as
@@ -464,6 +480,28 @@ pub trait Layer: Sync {
   reads the engine's.
 - Sprites, items and the player's state come with their platform API (M6). They are not in this first
   version.
+
+### Title screen buttons (`horizon_platform::title`)
+
+Full-width buttons a crate above the engine adds to the main title screen below Minecraft Realms, without the
+engine naming the feature itself (the mod host registers the Mods entry here).
+
+```rust
+#[non_exhaustive]
+pub struct Title { pub mods: usize }
+#[non_exhaustive]
+pub enum Opens { Mods }
+pub trait Button: Sync {
+    fn label(&self) -> &'static str;               // translation key
+    fn shown(&self, title: &Title) -> bool { true }
+    fn opens(&self) -> Opens;
+}
+pub fn register(button: &'static dyn Button) -> Result<(), TooLate>;
+```
+
+- Each shown registered button takes a full-width row below Minecraft Realms; the icon row, Options... and Quit
+  Game move down a row per shown button and lift on short screens so they stay clear of the copyright line.
+- With no button shown, the title screen keeps vanilla's exact layout.
 
 ### Look (`horizon_platform::look`)
 
@@ -591,6 +629,8 @@ gives every crate its layer. It fails when:
 - a pull request adds an entry to `allowed` or `optional` for a crate that already had a layer (a crate newly split
   out of another may carry the old crate's exceptions, and an `allowed` entry may move to `optional`);
 - shipped code depends on a tool;
+- two crates listed together in `independent` depend on each other in either direction (e.g. `horizon-gameplay` and
+  `horizon-client-gameplay`);
 - a `portable.pending` crate depends on anything beyond its entry, or a pull request adds to an entry.
 
 Each failure names the section of this page that applies. An `allowed` or `optional` entry that has no dependency
@@ -618,11 +658,20 @@ fails when:
   `--allow-added`, any other difference fails too; with it, added and changed entries are listed and pass:
   `cargo horizon-mod update` already reports signature-hash changes for declared internals;
 - any other generated file differs. With `--allow-added`, a new catalog hook may add its own guest dispatch and update
-  the catalog and its own hook-notes sections (the other sections stay as they were); existing guest dispatch must match
-  after accounting for the new hook and generated helper numbering. A new host call may add its own guest forwarder:
-  a wasm guest links a call by its name and signature hash, so the position numbers of the imports after it may move,
-  and so may the record numbers of the types after one it brings in, as long as they keep their order. Every other
-  forwarder and the hook notes stay as they were.
+  the catalog and its own new hook-notes sections; existing guest dispatch must match after accounting for the new
+  hook and generated helper numbering. A new host call may add its own guest forwarder: a wasm guest links a call
+  by its name and signature hash, so the import positions after it may move, as may the record numbers of the types
+  after one it brings in, as long as they keep their order. A handler trait (a mod's object the game calls back,
+  `Arc<dyn Trait>`) that an added call takes may add its own view line and its methods' dispatch arms; an existing
+  handler's stay as they were. Every other forwarder stays as it was.
+
+A generated registration line for a new `crates/horizon-mod-api/src/parts/<name>.rs` module is accepted with that new source file.
+
+An additive API change may correct existing generated prose if `tools/mod_api_hook_notes_updates.txt` names the
+exact revision: `OLD_SHA256 NEW_SHA256 #ISSUE ## Heading`. Hash each section's UTF-8 text as returned by the
+checker's `note_sections` (include its heading but not trailing newline characters). The preamble, heading and
+order still have to match; new sections still require a new hook. The list does not exempt any catalog or guest
+dispatch changes.
 
 The removal list is the only way an internal may go: one line per path, as `internals.json` writes it, then the issue
 (`horizon_mod_package::manifest::inject::Inject  #19576`). To retire some of a path's entries, name their kind, their
@@ -633,7 +682,7 @@ injection points (`[[inject]]`, #19576) are not compared; the mod API's types an
 
 CI runs it, with `--allow-added`, in `verify (mod API)` on a pull request that can reach the mod API: a change to
 `crates/horizon-client/src/game/`, `game.rs` or `entry.rs`, to the generator's crates (`crates/horizon-mod-*`), to the
-check or its removal list, to a `Cargo.toml`, `Cargo.lock` or the toolchain's config, to a Rust file that may hold a
+check or its review lists, to a `Cargo.toml`, `Cargo.lock` or the toolchain's config, to a Rust file that may hold a
 lower-crate internal `crates/horizon-mod-api-gen/internals.txt` declares, or to a Rust file under `crates/` that mentions
 `replaceable` before or after (`needs_mod_api` in `tools/ci/rust_changes.py`).
 
@@ -674,7 +723,7 @@ Vanilla's endpoints (engine, the same as Java Edition):
 | `discovery.minecraftservices.com`, `api.minecraftservices.com` | services discovery, profile keys, player certificates | `auth.rs`, `horizon-server-files/src/profiles.rs` |
 | `textures.minecraft.net` | skins and capes | `skins.rs` |
 | `pc.realms.minecraft.net`, `java.frontend.realms.minecraft-services.net` | Realms | `realms/client.rs` |
-| `aka.ms/…` | vanilla's help links (accessibility, moderation, EULA, Realms terms), opened only on a click | `game/options.rs`, `game/screens.rs`, `ban_notice.rs`, `realms.rs`, `eula.rs` |
+| `aka.ms/…`, `bugs.mojang.com/…` | vanilla's help links (accessibility, moderation, EULA, Realms terms) and the `bad_respawn_point` death message's bug tracker link, opened only on a click | `game/options.rs`, `game/screens.rs`, `game/combat.rs`, `ban_notice.rs`, `realms.rs`, `eula.rs` |
 | `libraries.minecraft.net`, `piston-meta.mojang.com`, `resources.download.minecraft.net` | the vanilla jars, libraries and assets | `horizon-prepare`, launcher |
 
 Horizon's own and third-party addresses (Horizon layer):
@@ -682,16 +731,17 @@ Horizon's own and third-party addresses (Horizon layer):
 | Address | For | Where today |
 |---|---|---|
 | `play.playhorizon.dev` (status `:24454`), previously `horizon.bunchy7s.dev` | the official server in the list, its status | `horizon-addresses` (#12993), `launcher/links.json` |
-| `cosmetics.playhorizon.dev` | cosmetics, emotes, presence | `horizon-addresses` (#12993) |
+| `cosmetics2.playhorizon.dev` | cosmetics, emotes, presence | `horizon-addresses` (#12993) |
 | `playhorizon.dev/perf`, `playhorizon.dev/api/perf/captures` | the performance viewer Open shows a saved capture in, and the upload behind Share (`HORIZON_PERF_VIEWER`, `HORIZON_PERF_CAPTURES` override them) | `horizon-addresses`, used by `horizon-perf-share` |
 | `telemetry.playhorizon.dev` | opt-in telemetry, the "I'm playing" ping, benchmark uploads | `horizon-addresses` (#12993) |
 | `stun.cloudflare.com`, `stun.l.google.com` | Play with Friends NAT discovery | `horizon-addresses` (#12993) |
 | `afri-network.co.za` | the withdrawn partner server, so the game can remove the entry it added | `horizon-addresses` |
-| `horizon-rust.github.io/horizon-mods`, `github.com/horizon-rust/horizon-mods` | the mod registry index and files: a build of this repository alone asks the player for a registry | `mod_registry.rs`, `horizon-mods/src/index*.rs`, `cargo-horizon-mod` |
+| `horizon-rust.github.io/horizon-mods`, `github.com/horizon-rust/horizon-mods` | the mod registry index and files: a build of this repository alone asks the player for a registry | `horizon-mods/src/index*.rs`, `cargo-horizon-mod` |
 | `api.modrinth.com`, `cdn.modrinth.com` | the in-game resource pack browser, modpack porting | `pack_browser.rs`, `horizon-port-pack` |
 | `github.com`, `raw.githubusercontent.com`, `gitlab.com`, `maven.neoforged.net` | modpack porting's sources | `horizon-port-pack` |
 | `playhorizon.dev` | the download link shown with no resources | `no_resources.rs` |
-| `api.github.com`, `discord.com` | hosting: updates, Discord webhooks | `horizon-server` |
+| `playhorizon.dev/download` | the newest launcher, named when the game refuses a folder its launcher never registered | `horizon-addresses`, given by `horizon-official` |
+| `dl.playhorizon.dev`, `discord.com` | hosting: updates, Discord webhooks | `horizon-server` |
 | `api.github.com`, `uploads.github.com`, `playhorizon.dev` | the registry's submission service | `horizon-mod-registry` |
 | Modrinth, CurseForge, Fabric, Quilt, Forge, NeoForge, GitHub, Microsoft and Xbox sign-in, Tailscale, `discord.gg`, `mclo.gs`, Sculk Hosting, `static.rust-lang.org`, GitHub Sponsors | the launcher's browsers, loaders, sign-in, logs, hosting, partner and sponsor pages | `launcher/src/`, `launcher/links.json` |
 

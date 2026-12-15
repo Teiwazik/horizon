@@ -2,6 +2,14 @@
 //! (`fall_step`) and the item entity it leaves as a drop (`drop_falling_block`, `Entity.spawnAtLocation`).
 use super::*;
 
+/// The most model variants cached for one block state: past it a falling
+/// block rebuilds its model each frame instead of growing the cache. A
+/// state's seeded selection has few distinct outcomes (one for a plain cube).
+const FALLING_CACHE_PER_STATE: usize = 16;
+/// The most falling model variants cached across all states, bounding the
+/// cache however many states a server sends falling blocks of.
+const FALLING_CACHE_TOTAL: usize = 2048;
+
 impl Game<'_> {
     /// Cache only model-dependent work, never an entity's seed, light or pose.
     pub(super) fn falling_model_vertices(
@@ -13,48 +21,51 @@ impl Game<'_> {
         out: &mut Vec<Vertex>,
     ) {
         // `FallingBlockRenderer`: the model is picked by the block's starting position.
+        // The slot list is written into the reused scratch, so a cache hit
+        // allocates nothing; a miss collects the models once to build it.
         let seed = horizon_core::random::position_seed(start_pos);
-        let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
+        let mut slots = self.falling_slots.borrow_mut();
+        if self
+            .pack
+            .render
+            .model_catalog
+            .model_slots_at(state, start_pos, &mut slots)
+            .is_err()
+        {
             return;
-        };
-        // Baked models live at stable addresses until the pack is replaced.
-        // Keep multipart order and duplicates: both affect the emitted vertices.
-        let mut cache = self.falling_vertices.borrow_mut();
-        let entries = cache.entry(state).or_default();
-        let index = entries.iter().position(|(ptrs, _)| {
-            ptrs.iter()
-                .copied()
-                .eq(models.iter().map(|(_, m)| *m as *const _ as usize))
-        });
-        let index = index.unwrap_or_else(|| {
-            let mut vertices = Vec::new();
-            self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
-            // Preserve the original coordinates, including signed zero, rather
-            // than composing an identity transform with the frame's translation.
-            let positions = models.iter().flat_map(|(_, model)| {
-                model
-                    .faces
-                    .iter()
-                    .filter(|face| {
-                        self.pack
-                            .layer_names
-                            .get(&face.layer)
-                            .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
-                    })
-                    .flat_map(|face| face.quad.positions)
-            });
-            for (vertex, pos) in vertices.iter_mut().zip(positions) {
-                vertex.pos = pos;
-            }
-            let ptrs = models
-                .iter()
-                .map(|(_, m)| *m as *const _ as usize)
-                .collect();
-            entries.push((ptrs, vertices));
-            entries.len() - 1
-        });
+        }
+        // Baked-model slots are stable until the pack is replaced, which
+        // clears the cache. Keep multipart order and duplicates: both affect
+        // the emitted vertices. Past the caps a miss is built uncached and
+        // not stored, so the cache stays bounded however many states and
+        // variants a server sends falling blocks of.
         let start = out.len();
-        out.extend_from_slice(&entries[index].1);
+        {
+            let mut cache = self.falling_vertices.borrow_mut();
+            let hit = cache.entries.get(&state).and_then(|entries| {
+                entries
+                    .iter()
+                    .position(|(key, _)| key.as_slice() == slots.as_slice())
+            });
+            match hit {
+                Some(i) => {
+                    let vertices = &cache.entries.get(&state).unwrap()[i].1;
+                    out.extend_from_slice(vertices);
+                }
+                None => {
+                    let vertices = self.falling_model_uncached(state, seed);
+                    let per_state = cache.entries.get(&state).map_or(0, Vec::len);
+                    if per_state < FALLING_CACHE_PER_STATE && cache.total < FALLING_CACHE_TOTAL {
+                        cache.total += 1;
+                        let entry = cache.entries.entry(state).or_default();
+                        entry.push((slots.clone(), vertices));
+                        out.extend_from_slice(&entry.last().unwrap().1);
+                    } else {
+                        out.extend_from_slice(&vertices);
+                    }
+                }
+            }
+        }
         let matrix = glam::Mat4::from_translation(origin);
         for vertex in &mut out[start..] {
             vertex.pos = matrix
@@ -63,6 +74,35 @@ impl Game<'_> {
             vertex.light = light;
         }
         self.lit_entity(start..out.len());
+    }
+
+    /// One falling model's vertices at the origin, as the cache builds them
+    /// on a miss: the seeded models' faces in order, at their own untransformed
+    /// positions.
+    fn falling_model_uncached(&self, state: BlockStateId, seed: i64) -> Vec<Vertex> {
+        let Ok(models) = self.pack.render.model_catalog.collect_seeded(state, seed) else {
+            return Vec::new();
+        };
+        let mut vertices = Vec::new();
+        self.block_model_vertices(state, seed, glam::Mat4::IDENTITY, 0, false, &mut vertices);
+        // Preserve the original coordinates, including signed zero, rather
+        // than composing an identity transform with the frame's translation.
+        let positions = models.iter().flat_map(|(_, model)| {
+            model
+                .faces
+                .iter()
+                .filter(|face| {
+                    self.pack
+                        .layer_names
+                        .get(&face.layer)
+                        .is_some_and(|name| self.gui.atlas.sprites.contains_key(name))
+                })
+                .flat_map(|face| face.quad.positions)
+        });
+        for (vertex, pos) in vertices.iter_mut().zip(positions) {
+            vertex.pos = pos;
+        }
+        vertices
     }
     /// The end of a piston's `Entity.move(MoverType.PISTON, …)` for falling
     /// block `i` after a step of `moved`: `checkFallDamage` adds the drop and,
@@ -288,24 +328,38 @@ impl Game<'_> {
         }
         let y = next.y.floor() as i32;
         let outside = y <= self.world.bottom_y() || y >= self.world.top_y();
-        if !on_ground && (f.age > 100 && outside || f.age > 600) {
+        // isStuckInWater: concrete powder in water lands there like on the
+        // ground (only the server runs this branch).
+        let mut at = [
+            f.position.x.floor() as i32,
+            f.position.y.floor() as i32,
+            f.position.z.floor() as i32,
+        ];
+        let mut stuck_in_water = self.remote.is_none() && self.concrete_stuck_in_water(f.state, at);
+        // moveVec > 1.0: concrete powder faster than a block a tick lands in
+        // the first water source block its path from last tick crossed.
+        if self.remote.is_none()
+            && f.velocity.length_squared() > 1.0
+            && self.is_concrete_powder(f.state)
+            && let Some(water) = self.concrete_water_clip(f)
+        {
+            at = water;
+            stuck_in_water = true;
+        }
+        if !on_ground && !stuck_in_water && (f.age > 100 && outside || f.age > 600) {
             return Ok(if f.drop_item && entity_drops {
                 FallStep::Dropped(next)
             } else {
                 FallStep::Gone
             });
         }
-        if on_ground {
-            let at = [
-                f.position.x.floor() as i32,
-                f.position.y.floor() as i32,
-                f.position.z.floor() as i32,
-            ];
+        if on_ground || stuck_in_water {
             // On the ground the motion is multiplied by (0.7, -0.5, 0.7); in a
             // moving piston's cell the place/drop/discard branch is skipped and
             // the entity goes on to the air drag below.
             let facts = self.res.facts();
-            if &*facts.get(self.world.block(at[0], at[1], at[2])).name != "minecraft:moving_piston" {
+            if &*facts.get(self.world.block(at[0], at[1], at[2])).name != "minecraft:moving_piston"
+            {
                 return Ok(FallStep::Landed(at));
             }
             f.velocity = f.velocity.multiply(Vec3::new(0.7, -0.5, 0.7));
@@ -318,6 +372,73 @@ impl Game<'_> {
             FallStep::Falling
         })
     }
+    /// `FallingBlockEntity.tick`'s `isStuckInWater`: a concrete-powder block
+    /// whose cell `at` holds water stops falling there.
+    pub(in crate::game) fn concrete_stuck_in_water(
+        &self,
+        state: BlockStateId,
+        at: [i32; 3],
+    ) -> bool {
+        self.is_concrete_powder(state)
+            && self
+                .res
+                .facts()
+                .get(self.world.block(at[0], at[1], at[2]))
+                .fluid
+                == horizon_client::blocks::Fluid::Water
+    }
+    /// `FallingBlockEntity.tick`'s `blockState.getBlock() instanceof ConcretePowderBlock`.
+    fn is_concrete_powder(&self, state: BlockStateId) -> bool {
+        self.res
+            .behaviours()
+            .data(state)
+            .is(horizon_world::level::classes::Class::ConcretePowder)
+    }
+    /// `FallingBlockEntity.tick`'s clip for concrete powder moving faster than
+    /// a block a tick: `Level.clip` from last tick's position to this one with
+    /// `ClipContext.Block.COLLIDER` and `ClipContext.Fluid.SOURCE_ONLY`. The
+    /// block it hits, when that block holds water and `f` carries concrete
+    /// powder.
+    fn concrete_water_clip(&self, f: &FallingBlock) -> Option<[i32; 3]> {
+        use horizon_world::world_ray::{RayBlockMode, RayFluidMode, clip_world};
+        let context = CollisionContext::for_entity(
+            CollisionEntity {
+                identity: EntityIdentity(0),
+                kind: horizon_world::collision_context::EntityContextKind::Other,
+                y: f.position.y,
+                descending: false,
+                main_hand: None,
+            },
+            false,
+        );
+        let mut rays = ColliderSourceRays {
+            blocks: super::explosion::ColliderRays {
+                scene: collisions::SceneCollisions {
+                    world: &self.world,
+                    binding: self.collision,
+                    subject: Some(collisions::PowderSnowSubject {
+                        fall_distance: f.fall_distance,
+                        falling_block: true,
+                        ..Default::default()
+                    }),
+                },
+                context,
+                clip_data: None,
+            },
+            fluids: super::boats::OutlineFluidRay(self),
+        };
+        let hit = clip_world(
+            &mut rays,
+            f.previous,
+            f.position,
+            RayBlockMode::Collider,
+            RayFluidMode::SourceOnly,
+            4096,
+        )
+        .ok()?;
+        let at = [hit.hit.block.x, hit.hit.block.y, hit.hit.block.z];
+        (!hit.miss && self.concrete_stuck_in_water(f.state, at)).then_some(at)
+    }
     /// `Entity.spawnAtLocation`: an item entity where the block was.
     pub(super) fn drop_falling_block(&mut self, state: BlockStateId, at: Vec3) {
         // Entity.spawnAtLocation: an item entity where the block was.
@@ -326,6 +447,7 @@ impl Game<'_> {
             // new ItemEntity(level, x, y, z, stack): the motion is from the
             // item's own random, not the level's.
             let stack = ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item,
                 count: 1,
                 damage: 0,
@@ -333,6 +455,58 @@ impl Game<'_> {
             };
             self.spawn_item_own(stack, [at.x, at.y, at.z], 10);
         }
+    }
+}
+
+/// `ClipContext(Block.COLLIDER, Fluid.SOURCE_ONLY, entity)`: the blocks'
+/// collision shapes in the falling block's context, and the source fluids'
+/// shapes.
+struct ColliderSourceRays<'a, 'r> {
+    blocks: super::explosion::ColliderRays<'a, 'r>,
+    fluids: super::boats::OutlineFluidRay<'a, 'r>,
+}
+type SourceFluid<'a, 'r> =
+    <super::boats::OutlineFluidRay<'a, 'r> as horizon_world::world_ray::RayWorld>::Fluid;
+impl<'a, 'r> horizon_world::world_ray::RayWorld for ColliderSourceRays<'a, 'r> {
+    type Error = std::io::Error;
+    type Block = BlockStateId;
+    type Fluid = SourceFluid<'a, 'r>;
+    fn block_state(&mut self, p: BlockPos) -> std::io::Result<BlockStateId> {
+        self.blocks.block_state(p)
+    }
+    fn fluid_state(&mut self, p: BlockPos) -> std::io::Result<Self::Fluid> {
+        self.fluids.fluid_state(p)
+    }
+    fn block_shape(
+        &mut self,
+        state: BlockStateId,
+        p: BlockPos,
+        mode: horizon_world::world_ray::RayBlockMode,
+    ) -> std::io::Result<horizon_core::geometry::VoxelShape> {
+        self.blocks.block_shape(state, p, mode)
+    }
+    fn interaction_shape(
+        &mut self,
+        state: BlockStateId,
+        p: BlockPos,
+    ) -> std::io::Result<horizon_core::geometry::VoxelShape> {
+        self.blocks.interaction_shape(state, p)
+    }
+    fn fluid_is_source(&mut self, s: Self::Fluid) -> std::io::Result<bool> {
+        self.fluids.fluid_is_source(s)
+    }
+    fn fluid_is_empty(&mut self, s: Self::Fluid) -> std::io::Result<bool> {
+        self.fluids.fluid_is_empty(s)
+    }
+    fn fluid_is_water(&mut self, s: Self::Fluid) -> std::io::Result<bool> {
+        self.fluids.fluid_is_water(s)
+    }
+    fn fluid_shape(
+        &mut self,
+        s: Self::Fluid,
+        p: BlockPos,
+    ) -> std::io::Result<horizon_core::geometry::VoxelShape> {
+        self.fluids.fluid_shape(s, p)
     }
 }
 

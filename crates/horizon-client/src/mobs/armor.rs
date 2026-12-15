@@ -55,6 +55,28 @@ fn effective(map: Option<&EntityAttributes>, name: &str, base: f64, bonus: f64) 
     Some(definition.sanitize(map.base_value(key).unwrap_or(base) + bonus))
 }
 
+/// Same as [`effective`], over a built [`crate::living_attributes::Live`] map.
+fn effective_live(
+    live: &crate::living_attributes::Live,
+    name: &str,
+    base: f64,
+    bonus: f64,
+) -> Option<f64> {
+    let key = live.key(name)?;
+    if let Some(handle) = live.lookup(Some(&key))
+        && let Ok(source) = live.instance(&handle)
+    {
+        let mut value = source.clone();
+        value
+            .set_base_value(source.base_value() + bonus, &mut Calculation)
+            .unwrap();
+        return Some(value.value());
+    }
+    let definition = live.catalog().attribute(key.attribute()).definition;
+    let base = live.value(Some(key), ValueKind::Base).unwrap_or(base);
+    Some(definition.sanitize(base + bonus))
+}
+
 /// LivingEntity.getArmorValue floors the effective double before converting
 /// its integer result to float. Toughness converts its effective double directly.
 ///
@@ -83,8 +105,26 @@ pub fn values(mob: &Mob) -> (f32, f32) {
     let map = mob.extra.armor_attributes.as_deref();
     let armor_base =
         finalize::base_value_with(mob, Attr::Armor, || Some(f64::from(mob.kind.armor)));
-    let armor = effective(map, "minecraft:armor", armor_base, 0.0)
-        .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base));
+    // Whether the store took an armor entry (a base or a modifier): its
+    // base as loaded or written, with its modifiers
+    // (`AttributeInstance.value`). A mob whose store never took one answers
+    // from its map or the type's armor field, as before.
+    let modelled_armor = mob.extra.attributes.as_deref().is_some_and(|s| {
+        s.bases.iter().any(|(a, _)| *a == Attr::Armor)
+            || s.modifiers.iter().any(|x| x.attr == Attr::Armor)
+            || s.transient.iter().any(|x| x.attr == Attr::Armor)
+    });
+    // With a store entry the store answers: the command map holds only the
+    // type's defaults and the writes made on it, so it would miss a loaded
+    // base's permanent modifiers (and a cube's size, a shulker's cover)
+    // whenever a mirrored write invalidated the live map. A sulfur cube's
+    // armor stays on its own map.
+    let armor = if modelled_armor && mob.species() != super::Species::SulfurCube {
+        finalize::value(mob, Attr::Armor)
+    } else {
+        effective(map, "minecraft:armor", armor_base, 0.0)
+            .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base))
+    };
     // Without a map, the type's own toughness: its row's value, which nothing
     // writes past the bounds.
     let toughness_base = f64::from(mob.kind.armor_toughness);
@@ -126,6 +166,53 @@ pub fn max_absorption(mob: &Mob) -> f32 {
                 .attribute_bounds
                 .sanitize_max_absorption(default + bonus)
         }) as f32
+}
+
+/// Jump Boost's `safe_fall_distance` modifier (`MobEffects.JUMP_BOOST`:
+/// +1 per level, `ADD_VALUE`) for the effects a mob has.
+pub fn jump_boost_safe_fall_bonus(effects: &[super::StoredEffect]) -> f64 {
+    effects
+        .iter()
+        .find(|e| e.id == "minecraft:jump_boost")
+        .map_or(0.0, |e| f64::from(e.amplifier + 1))
+}
+
+/// `getAttributeValue(Attributes.SAFE_FALL_DISTANCE)` from a mob's attribute
+/// map and Jump Boost's `ADD_VALUE` modifier.
+pub fn safe_fall_distance_of(map: &EntityAttributes, default: f64, bonus: f64) -> Option<f64> {
+    effective(Some(map), "minecraft:safe_fall_distance", default, bonus)
+}
+
+/// A mob's effective `minecraft:safe_fall_distance`, reading its live attribute
+/// map first when built (the same precedence as [`values`]: mod/equipment
+/// modifiers and synced attributes), falling back to a save's or spawn-time
+/// `armor_attributes` map and then the mob type's default, with Jump Boost's
+/// `+1 * (amplifier + 1)` `ADD_VALUE` modifier applied.
+pub fn safe_fall_distance(mob: &Mob) -> f64 {
+    let default = mob
+        .kind
+        .attributes
+        .get("minecraft:safe_fall_distance")
+        .copied()
+        .unwrap_or(mob.kind.safe_fall_distance);
+    let bonus = jump_boost_safe_fall_bonus(&mob.extra.effects);
+    if let Some(value) = mob
+        .extra
+        .live
+        .built()
+        .and_then(|live| effective_live(live, "minecraft:safe_fall_distance", default, bonus))
+    {
+        return value;
+    }
+    if let Some(value) = mob
+        .extra
+        .armor_attributes
+        .as_deref()
+        .and_then(|map| safe_fall_distance_of(map, default, bonus))
+    {
+        return value;
+    }
+    (default + bonus).clamp(-1024.0, 1024.0)
 }
 
 #[cfg(test)]
@@ -235,6 +322,32 @@ mod tests {
         assert_eq!(values(&mob), (7.0, 2.0));
         assert!(mob.extra.live.built().is_none());
     }
+    /// A mob whose store holds armor (a written base and a permanent
+    /// modifier) answers the store even when its command map holds the
+    /// written base alone: a base write mirrors to the store and
+    /// invalidates the live map, and until a read rebuilds it a hit must
+    /// still meet base + modifier, with nothing worn.
+    #[test]
+    fn stored_armor_answers_over_the_command_map_without_a_live_map() {
+        let (mut mob, catalog) = pig(0.0, 8.0);
+        mob.extra.live.invalidate();
+        finalize::set_base(&mut mob, Attr::Armor, 10.0);
+        finalize::add_modifier(
+            &mut mob,
+            Attr::Armor,
+            "test:plate",
+            2.0,
+            finalize::Op::AddValue,
+        );
+        let mut attrs = catalog.create("minecraft:pig").unwrap();
+        let key = catalog.id("minecraft:armor").unwrap();
+        attrs.edit(key, |value, observer| {
+            value.set_base_value(10.0, observer).unwrap();
+        });
+        mob.extra.armor_attributes = Some(Box::new(attrs));
+        assert!(mob.extra.live.built().is_none());
+        assert_eq!(values(&mob).0, 12.0);
+    }
     /// The effect bonus counted in the `ADD_VALUE` phase gives what an
     /// `Instance` carrying it as one more `ADD_VALUE` modifier gives, under
     /// the multiplying operations and the range clamp (the cases the pinned
@@ -340,5 +453,62 @@ mod tests {
             big_before - big.health,
             small_before - small.health
         );
+    }
+
+    #[test]
+    fn safe_fall_distance_prefers_live_map_over_stored_armor_attributes() {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = Arc::new(
+            Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [{
+                    "id": "minecraft:safe_fall_distance",
+                    "default": bits(3.0),
+                    "min": bits(-1024.0),
+                    "max": bits(1024.0),
+                    "syncable": true
+                }],
+                "entities": {"minecraft:pig": {"minecraft:safe_fall_distance": bits(3.0)}}
+            }))
+            .unwrap(),
+        );
+        let key = catalog.id("minecraft:safe_fall_distance").unwrap();
+
+        // Stored armor_attributes holds an older base of 3.0.
+        let mut stored = catalog.create("minecraft:pig").unwrap();
+        stored.edit(key, |value, observer| {
+            value.set_base_value(3.0, observer).unwrap();
+        });
+
+        // Live map holds a newer base of 5.0 and a live-only +0.5 total multiplier.
+        let mut live = crate::living_attributes::LivingAttributes::default();
+        live.edit(
+            &catalog,
+            "minecraft:pig",
+            "minecraft:safe_fall_distance",
+            true,
+            Vec::new,
+            |value, observer| {
+                value.set_base_value(5.0, observer)?;
+                value.add_transient(
+                    Modifier::new("test:live_mul", 0.5, Operation::AddMultipliedTotal).unwrap(),
+                    observer,
+                )
+            },
+        )
+        .unwrap();
+
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        let ty = Arc::make_mut(&mut kind);
+        ty.id = "minecraft:pig".into();
+        ty.safe_fall_distance = 3.0;
+
+        let mut mob = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mob.extra.armor_attributes = Some(Box::new(stored));
+        mob.extra.live = live;
+        mob.add_effect("minecraft:jump_boost", 200, 1); // +2 ADD_VALUE
+
+        // Live map wins over stored armor_attributes: (5.0 + 2.0) * (1.0 + 0.5) = 10.5.
+        assert_eq!(safe_fall_distance(&mob), 10.5);
     }
 }

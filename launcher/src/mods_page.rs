@@ -6,6 +6,7 @@
 //! signed and what it may do), install it with its checksum checked, turn Horizon mods on and
 //! off, and update or remove what was installed (`horizon_launcher::browser`). Imported modpacks
 //! are listed on its Modpacks tab.
+mod installed_cull;
 use super::line_edit::{self, Key, LineEdit};
 use super::*;
 use horizon_launcher::browser::{
@@ -17,7 +18,7 @@ use horizon_launcher::native_status;
 use horizon_port_pack::check::Check;
 use java_instance::Target;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The kinds, as the Mods page's tabs: name and icon.
 const KINDS: [(PackKind, &str, &str); 5] = [
@@ -98,6 +99,35 @@ fn confirm_pack(tx: &Sender<Event>, title: String, reason: &str, action: &'stati
         && answer.recv().unwrap_or(false)
 }
 
+/// The save folder distinguishes worlds with the same in-game name.
+fn world_picker_folder(path: &Path) -> String {
+    let folder = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    trf("Folder: {folder}", &[("folder", &folder)])
+}
+
+fn world_picker_text(name: &str, folder: &str, t: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .child(
+            text(theme::LABEL)
+                .text_color(t.ink)
+                .truncate()
+                .child(name.to_owned()),
+        )
+        .child(
+            text(theme::CAPTION)
+                .text_color(t.muted)
+                .truncate()
+                .child(folder.to_owned()),
+        )
+}
+
 /// Where a Java mod's check is.
 pub(super) enum Checking {
     Running,
@@ -159,11 +189,18 @@ pub(super) struct Mods {
     /// Its worlds (folder, name), the last played first, and the one data packs go into.
     worlds: Vec<(PathBuf, String)>,
     world: Option<PathBuf>,
+    world_picker_open: bool,
     /// The project being installed, and the line and fraction of its download.
     pub(super) busy: Option<(String, String, f32)>,
     pub(super) message: Option<Result<String, String>>,
     pub(super) updates: HashMap<(SourceId, String), String>,
     update_check: u64,
+    /// Generation of the latest background installed-list reload: results
+    /// of older reloads are dropped.
+    reload_gen: u64,
+    /// A reload was asked for while the home lock was busy: the next tick
+    /// runs it in the background instead of blocking the draw on it.
+    reload_pending: bool,
     confirm_remove: Option<String>,
     /// The project the glass look's detail card shows; the first result when none is.
     pub(super) picked: Option<String>,
@@ -209,9 +246,18 @@ impl Mods {
 
     /// The game folder installs go into: the selected instance's, once the page has read it.
     /// Reads what the browser installed in the game folder again, with the versions picked.
+    /// Callers that already hold `try_lock_home` on this thread may use this
+    /// directly (the load's lock is then re-entrant and cannot block);
+    /// everyone else goes through `Launcher::reload_installed_async`.
     pub(super) fn reload_installed(&mut self) {
         let home = self.home();
-        self.installed = installed::Installed::load(&home).entries;
+        match installed::Installed::load(&home) {
+            Ok(list) => self.installed = list.entries,
+            Err(e) => {
+                self.installed.clear();
+                self.message = Some(Err(e));
+            }
+        }
         self.chosen = horizon::chosen(&home);
     }
 
@@ -233,6 +279,11 @@ impl Mods {
         {
             self.world = self.worlds.first().map(|(p, _)| p.clone());
         }
+    }
+
+    fn selected_world(&self) -> Option<&(PathBuf, String)> {
+        let selected = self.world.as_ref()?;
+        self.worlds.iter().find(|(path, _)| path == selected)
     }
 
     /// Whether the Modpacks tab is open (the sidebar marks the pack shown there).
@@ -278,6 +329,7 @@ impl Mods {
             java: None,
             worlds: Vec::new(),
             world: None,
+            world_picker_open: false,
             busy: None,
             message: None,
             native_state: Default::default(),
@@ -290,6 +342,8 @@ impl Mods {
             tracked_native: Default::default(),
             updates: HashMap::new(),
             update_check: 0,
+            reload_gen: 0,
+            reload_pending: false,
             confirm_remove: None,
             picked: None,
             shown: None,
@@ -389,6 +443,7 @@ impl Mods {
         self.everything = false;
         self.browse.filters = Default::default();
         self.browse.open = None;
+        self.world_picker_open = false;
         self.picked = None;
         self.shown = None;
         self.search += 1;
@@ -626,6 +681,9 @@ impl Launcher {
         let mut to_check = Vec::new();
         let mut loaded = Vec::new();
         let mut done = false;
+        if self.mods.reload_pending {
+            self.reload_installed_async(cx);
+        }
         while let Ok(event) = self.mods.rx.try_recv() {
             changed = true;
             let m = &mut self.mods;
@@ -675,7 +733,7 @@ impl Launcher {
                         crate::glass_toast::say(said.clone());
                     }
                     m.message = Some(result);
-                    m.reload_installed();
+                    m.reload_pending = true;
                     m.installed_list.reset();
                     if modpack {
                         // The Modpacks page reads its list again.
@@ -713,8 +771,28 @@ impl Launcher {
                     }
                 }
                 Event::Updates(check, found) if check == m.update_check => {
-                    let current = installed::Installed::load(&m.home());
-                    m.updates = current_offers(found, &current);
+                    // The checked load waits for the home lock, which an
+                    // install holds across its download: read it in the
+                    // background and apply only if home and generation
+                    // are still the ones this check was made for.
+                    let home = m.home();
+                    let task = cx.background_executor().spawn(async move {
+                        let current = installed::Installed::load(&home).unwrap_or_else(|e| {
+                            eprintln!("{e}");
+                            installed::Installed::default()
+                        });
+                        (home, current)
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let (home, current) = task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.mods.update_check == check && this.mods.home() == home {
+                                this.mods.updates = current_offers(found, &current);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
                 }
                 Event::Updates(..) => {}
                 Event::Checked(key, result) => {
@@ -735,13 +813,13 @@ impl Launcher {
                 Event::AutoUpdated(lines) => {
                     if !lines.is_empty() {
                         m.message = Some(Ok(lines.join("\n")));
-                        m.reload_installed();
+                        m.reload_pending = true;
                         m.installed_list.reset();
                     }
                 }
                 Event::TakenDown(lines) => {
                     m.message = Some(Ok(lines.join("\n")));
-                    m.reload_installed();
+                    m.reload_pending = true;
                     m.installed_list.reset();
                 }
             }
@@ -773,11 +851,15 @@ impl Launcher {
         }
         self.mods_check(to_check);
         if done {
-            // A data pack put into a world shows in its list on Home.
+            // Home may already have read these lists before the browser installed a pack.
             self.world_packs.reread();
+            self.game_packs.stale();
         }
         for l in loaded {
             self.mods_loaded(l);
+        }
+        if self.mods.reload_pending {
+            self.reload_installed_async(cx);
         }
         changed
     }
@@ -960,7 +1042,7 @@ impl Launcher {
             std::thread::scope(|s| {
                 for _ in 0..CHECKING {
                     s.spawn(|| {
-                        while let Some(p) = queue.lock().ok().and_then(|mut q| q.next()) {
+                        while let Some(p) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() {
                             let result = browser::source(p.source)
                                 .ok_or_else(|| {
                                     trf("{source} isn't set up.", &[("source", p.source.label())])
@@ -985,6 +1067,39 @@ impl Launcher {
                 }
             });
         });
+    }
+
+    /// Reloads the installed list in the background: the checked load waits
+    /// for the home lock there, not on the draw. The result applies only if
+    /// the home and the reload generation are still current.
+    fn reload_installed_async(&mut self, cx: &mut Context<Self>) {
+        let home = self.mods.home();
+        self.mods.reload_pending = false;
+        self.mods.reload_gen += 1;
+        let gen = self.mods.reload_gen;
+        let task = cx.background_executor().spawn(async move {
+            let list = installed::Installed::load(&home);
+            let chosen = horizon::chosen(&home);
+            (home, list, chosen)
+        });
+        cx.spawn(async move |this, cx| {
+            let (home, list, chosen) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mods.home() != home || this.mods.reload_gen != gen {
+                    return;
+                }
+                match list {
+                    Ok(list) => this.mods.installed = list.entries,
+                    Err(e) => {
+                        this.mods.installed.clear();
+                        this.mods.message = Some(Err(e));
+                    }
+                }
+                this.mods.chosen = chosen;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Looks for newer versions of what the browser installed.
@@ -1238,7 +1353,11 @@ impl Launcher {
             InstallRequest::Installed(..) => None,
         };
         self.mods.message = None;
-        self.mods.busy = Some((id.clone(), format!("Asking {}…", source.label()), 0.));
+        self.mods.busy = Some((
+            id.clone(),
+            trf("Asking {source}…", &[("source", source.label())]),
+            0.,
+        ));
         self.mods.updates.remove(&(source, id.clone()));
         let everything = self.mods.everything || self.mods.browse.filters.other_version();
         // A modpack is ported for the selected version as soon as it is imported.
@@ -1252,10 +1371,7 @@ impl Launcher {
         let instance = self
             .selected_instance()
             .map_or_else(|| "Horizon".to_string(), |i| i.name.clone());
-        let world = self.mods.world.clone().and_then(|path| {
-            let (_, name) = self.mods.worlds.iter().find(|(p, _)| *p == path)?;
-            Some((path, name.clone()))
-        });
+        let world = self.mods.selected_world().cloned();
         std::thread::spawn(move || {
             let last = std::cell::Cell::new(-1);
             let progress = |line: &str, f: f32| {
@@ -1316,7 +1432,7 @@ impl Launcher {
                                 url,
                             );
                         }
-                        return Ok(trf(
+                        let mut text = trf(
                             "Installed {pack} {version} as its own profile with {mods}, each \
                              checked. Play it from the list above.",
                             &[
@@ -1324,11 +1440,22 @@ impl Launcher {
                                 ("version", &pack.version),
                                 ("mods", &pack.mods.join(", ")),
                             ],
-                        ));
+                        )
+                        .to_string();
+                        if !pack.held_off.is_empty() {
+                            text.push_str(&format!(
+                                " {}",
+                                trf(
+                                    "Native mods left off until you allow them: {mods}.",
+                                    &[("mods", &pack.held_off.join(", "))]
+                                )
+                            ));
+                        }
+                        return Ok(text);
                     }
                     if modpack {
-                        let folder = modpacks::ports_dir().join("downloads");
-                        let file = installed::fetch_modpack(&*source, &p, &folder, &|f| {
+                        let folder = modpacks::downloads()?;
+                        let file = installed::fetch_modpack(&*source, &p, folder.path(), &|f| {
                             progress(&p.title, f)
                         })?;
                         let log = |line: String| progress(&line, 1.);
@@ -1418,6 +1545,7 @@ impl Launcher {
         let field = div()
             .id("mods-search")
             .track_focus(&m.focus)
+            .child(crate::pad_nav::field(&m.focus))
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1512,7 +1640,14 @@ impl Launcher {
         }
         if !self.mods.loaded || target_changed {
             self.mods.checked_for = plays;
-            self.mods.reload_installed();
+            // Never wait on the draw's thread: hold a try-lock through the
+            // (re-entrant) reload, or let the next tick reload in the
+            // background if an install holds the lock.
+            if let Some(_lock) = browser::try_lock_home(&self.mods.home()) {
+                self.mods.reload_installed();
+            } else {
+                self.mods.reload_pending = true;
+            }
             self.mods.installed_list.reset();
             self.mods.updates.clear();
             self.mods.confirm_remove = None;
@@ -1727,7 +1862,7 @@ impl Launcher {
     fn mods_target_line(&self, cx: &mut Context<Self>) -> Option<Div> {
         let instance = self.selected_instance()?;
         if self.mods.kind == PackKind::DataPack {
-            return Some(self.mods_world_picker(&instance.name.clone(), cx));
+            return Some(self.mods_world_picker(&instance.name, cx));
         }
         // The glass page's heading already says where installs go.
         if self.mods.kind == PackKind::Modpack || self.theme.glass {
@@ -1750,39 +1885,100 @@ impl Launcher {
     fn mods_world_picker(&self, instance: &str, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let caption = |s: String| text(theme::CAPTION).text_color(t.muted).child(s);
-        if self.mods.worlds.is_empty() {
+        let Some((path, name)) = self.mods.selected_world() else {
             return div().child(caption(trf(
                 "A data pack goes into a world, and {instance} has none yet: create one in the game, then come back.",
                 &[("instance", instance)],
             )));
-        }
-        let mut chips = div().flex().flex_wrap().items_center().gap(px(6.));
-        for (i, (path, name)) in self.mods.worlds.iter().enumerate() {
-            let on = self.mods.world.as_ref() == Some(path);
-            let path = path.clone();
-            chips = chips.child(
-                button(
-                    SharedString::from(format!("mods-world-{i}")),
-                    name.clone(),
-                    if on { Kind::Secondary } else { Kind::Ghost },
-                    &t,
-                )
-                .when(on, |b| b.border_color(t.accent))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.mods.world = Some(path.clone());
-                    cx.notify();
-                })),
-            );
-        }
-        div()
+        };
+        let open = self.mods.world_picker_open;
+        let folder = world_picker_folder(path);
+        let rounding = if t.glass {
+            horizon_theme::glass::radius::ROW
+        } else {
+            theme::RADIUS
+        };
+        let trigger = keyboard(div().id("mods-world-picker"), &t)
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(48.))
+            .px(px(12.))
+            .rounded(px(rounding))
+            .bg(t.plate_soft)
+            .hover(move |s| s.bg(t.plate))
+            .cursor_pointer()
+            .child(world_picker_text(name, &folder, &t))
+            .tooltip(crate::glass_ui::tip(folder))
+            .child(
+                blocks::icon("chevron-down", 16., t.muted).with_transformation(
+                    gpui::Transformation::rotate(gpui::radians(if open {
+                        std::f32::consts::PI
+                    } else {
+                        0.
+                    })),
+                ),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.mods.world_picker_open = !this.mods.world_picker_open;
+                cx.notify();
+            }));
+        let mut picker = div()
+            .id("mods-world-picker-wrap")
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .child(caption(trf(
-                "Installs into a world of {instance}; the game turns the pack on when the world opens.",
-                &[("instance", instance)],
-            )))
-            .child(chips)
+            .gap(px(6.))
+            .w_full()
+            .max_w(px(360.))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.mods.world_picker_open {
+                    this.mods.world_picker_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(caption(tr("Install data packs into this world").into()))
+            .child(trigger);
+        if open {
+            let mut choices = div()
+                .id("mods-world-choices")
+                .flex()
+                .flex_col()
+                .max_h(px(242.))
+                .overflow_y_scroll()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .p(px(4.))
+                .rounded(px(rounding))
+                .bg(t.plate_soft);
+            for (i, (path, name)) in self.mods.worlds.iter().enumerate() {
+                let selected = self.mods.world.as_ref() == Some(path);
+                let folder = world_picker_folder(path);
+                let row = keyboard(div().id(("mods-world", i)), &t)
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(12.))
+                    .h(px(46.))
+                    .px(px(8.))
+                    .rounded(px(rounding))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(t.plate))
+                    .hover(move |s| s.bg(t.plate))
+                    .child(world_picker_text(name, &folder, &t))
+                    .tooltip(crate::glass_ui::tip(folder))
+                    .when(selected, |d| d.child(blocks::icon("check", 16., t.accent)));
+                let path = path.clone();
+                choices = choices.child(row.on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.mods.world = Some(path.clone());
+                        this.mods.world_picker_open = false;
+                        cx.notify();
+                    },
+                )));
+            }
+            picker = picker.child(choices);
+        }
+        div().child(picker)
     }
 
     /// The install under way and the last install's answer.
@@ -1999,8 +2195,11 @@ impl Launcher {
                         .items_center()
                         .gap(px(8.))
                         .cursor_pointer()
-                        // Its id sits under the row's own, so one name serves every row.
-                        .child(switch("mods-switch-knob", on, &t))
+                        // Each row's switch needs its own id: a knob's slide is tracked by id
+                        // alone, so one shared name would slide every row's knob for another
+                        // row's change, leaving on knobs on the left and the off knob on the
+                        // right (#21308).
+                        .child(switch(format!("mods-switch-knob-{}", e.project), on, &t))
                         .child(text(theme::LABEL).text_color(t.ink_soft).child(if on {
                             tr("On")
                         } else {
@@ -2116,15 +2315,13 @@ impl Launcher {
                 }))
             }
         });
-        let list = self.mods.installed_list.column(
+        let list = installed_cull::column(
+            &self.mods.installed_list,
             &self.content_scroll.handle,
-            entries.len() + native_entries.len(),
-            8.,
-            |index| {
-                entries
-                    .get(index)
-                    .is_some_and(|e| self.mods.confirm_remove.as_ref() == Some(&e.project))
-            },
+            &entries,
+            &native_entries,
+            self.mods.confirm_remove.as_deref(),
+            self.github.confirm_remove.as_deref(),
             row,
         );
         Some(
@@ -2417,6 +2614,26 @@ fn reviews_resource_pack(kind: PackKind, source: SourceId, java: Option<&Target>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn same_named_worlds_keep_distinct_data_pack_destinations(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let mut mods = Mods::new(cx);
+            let first = Path::new("saves").join("New World");
+            let second = Path::new("saves").join("New World (1)");
+            mods.worlds = vec![
+                (first.clone(), "New World".into()),
+                (second.clone(), "New World".into()),
+            ];
+
+            mods.world = Some(second.clone());
+            let (path, name) = mods.selected_world().expect("selected world");
+            assert_eq!(path, &second);
+            assert_eq!(name, "New World");
+            assert_ne!(world_picker_folder(&first), world_picker_folder(path));
+            assert!(world_picker_folder(path).contains("New World (1)"));
+        });
+    }
 
     #[test]
     fn stale_discovery_keeps_only_offers_for_the_still_installed_versions() {

@@ -158,6 +158,26 @@ pub struct Proxy {
 }
 
 /// Starts listening on the public address. `dir` is the server folder; `log` receives (level, line).
+/// The address RCON and the query use, and tell clients: the game's own
+/// `server-ip`, unless the proxy rewrote it to loopback for the game alone.
+pub(crate) fn public_ip<'a>(
+    config: &'a horizon_server_launch::config::Config,
+    server_ip: &'a str,
+) -> &'a str {
+    if proxied(config) {
+        config.server.bind.as_str()
+    } else {
+        server_ip
+    }
+}
+
+/// `[proxy] enabled` as the supervisor applies it: with an automatic
+/// `game_port` it allocates one in memory and the stored value stays 0, while
+/// the file the game reads is still rewritten to loopback.
+fn proxied(config: &horizon_server_launch::config::Config) -> bool {
+    config.proxy.enabled
+}
+
 pub fn start(
     dir: &Path,
     config: &Config,
@@ -459,7 +479,10 @@ fn serve(stream: TcpStream, inner: &Arc<Inner>, place: Place) -> Result<(), Stri
     // The timeout above is per read: this one ends the whole handshake and login.
     let deadline = Deadline::start(&c, HANDSHAKE_TIMEOUT, place)?;
     let e = |e: wire::Error| e.to_string();
-    let (id, payload) = c.recv().map_err(e)?;
+    // A port check or a scanner that connects and hangs up is no error.
+    let Some((id, payload)) = recv_unless_closed(&mut c)? else {
+        return Ok(());
+    };
     let hello =
         handshake::decode_intention(id, &payload, handshake::PROXY_HOST_LIMIT).map_err(e)?;
     match hello.intent {
@@ -557,13 +580,26 @@ fn serve_login(
     }
 }
 
+/// The next packet, or None when the client hung up between packets: the normal end of a server list ping
+/// or a port check, which vanilla doesn't log.
+fn recv_unless_closed(c: &mut Connection) -> Result<Option<(i32, Vec<u8>)>, String> {
+    match c.recv() {
+        Ok(packet) => Ok(Some(packet)),
+        Err(err) if err.is_end_of_stream() => Ok(None),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 /// The server list: the game's own answer, or one that says it is restarting.
 fn serve_status(c: &mut Connection, inner: &Arc<Inner>, protocol: i32) -> Result<(), String> {
     let e = |e: wire::Error| e.to_string();
     // Like vanilla: one status request, then pings.
     let mut answered = false;
     loop {
-        let (id, payload) = c.recv().map_err(e)?;
+        // Many server lists close after the answer without a ping, as vanilla allows.
+        let Some((id, payload)) = recv_unless_closed(c)? else {
+            return Ok(());
+        };
         match status::Serverbound::decode(id, &payload).map_err(e)? {
             status::Serverbound::StatusRequest(_) if answered => {
                 return Err("a second status request".into());

@@ -71,6 +71,22 @@ impl LaunchArguments {
         }
     }
 
+    /// Which original jars this run needs ([`crate::manifest::JarRequirement::needed_on`]):
+    /// [`Side::Server`](crate::manifest::Side::Server) for a dedicated server and a
+    /// `--headless` run, which load no client assets, so a jar taking no `data/` is neither
+    /// fetched nor opened; [`Side::Client`](crate::manifest::Side::Client) otherwise.
+    pub fn jar_side(&self) -> crate::manifest::Side {
+        let headless = self
+            .rest
+            .iter()
+            .any(|argument| matches!(argument, Argument::Switch(name) if name == "--headless"));
+        if headless {
+            crate::manifest::Side::Server
+        } else {
+            self.installation_side()
+        }
+    }
+
     /// Snapshot a managed game command before shell/overlay wrappers are applied.
     /// These commands inherit the parent environment, with explicit overrides and removals.
     pub fn for_command(command: &std::process::Command) -> std::io::Result<Self> {
@@ -108,7 +124,7 @@ impl LaunchArguments {
     /// Help and capability replies do not read mod packages or prepare jar data.
     pub fn is_information_request(&self) -> bool {
         self.rest.iter().any(|arg| {
-            matches!(arg, Argument::Switch(name) if matches!(name.as_str(), "--help" | "-h" | "--launch-api"))
+            matches!(arg, Argument::Switch(name) if matches!(name.as_str(), "--help" | "-h" | "--launch-api" | "--gpu-diag"))
         })
     }
 
@@ -133,10 +149,24 @@ impl LaunchArguments {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--dedicated" => {
-                    rest.push(Argument::Dedicated(args.collect()));
+                    let mut server = Vec::new();
+                    while let Some(arg) = args.next() {
+                        match arg.as_str() {
+                            "--game-dir" | "--gameDir" => {
+                                let value = args.next().ok_or_else(|| MissingValue(arg.clone()))?;
+                                context.game_dir = cwd.join(value);
+                            }
+                            "--resources" => {
+                                let value = args.next().ok_or_else(|| MissingValue(arg.clone()))?;
+                                rest.push(Argument::Value(arg, value));
+                            }
+                            _ => server.push(arg),
+                        }
+                    }
+                    rest.push(Argument::Dedicated(server));
                     break;
                 }
-                "--help" | "-h" | "--launch-api" => {
+                "--help" | "-h" | "--launch-api" | "--gpu-diag" => {
                     rest.push(Argument::Switch(arg));
                     break;
                 }
@@ -154,7 +184,8 @@ impl LaunchArguments {
                 | "--server-thread"
                 | "--in-frame"
                 | "--no-server-thread"
-                | "--pregen" => {
+                | "--pregen"
+                | "--warm-cache" => {
                     rest.push(Argument::Switch(arg));
                 }
                 _ => {
@@ -319,5 +350,106 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "missing value after --dev-mod");
+    }
+
+    #[test]
+    fn dedicated_keeps_game_dir_and_resources_before_and_after_marker() {
+        let before = parse(
+            &[
+                "--game-dir",
+                "before-dir",
+                "--resources",
+                "before-res",
+                "--dedicated",
+                "--nogui",
+                "--port",
+                "25570",
+            ],
+            None,
+        );
+        assert_eq!(before.context.game_dir, Path::new("/start/before-dir"));
+        assert_eq!(
+            before.rest,
+            [
+                Argument::Value("--resources".into(), "before-res".into()),
+                Argument::Dedicated(vec!["--nogui".into(), "--port".into(), "25570".into()]),
+            ]
+        );
+
+        let after = parse(
+            &[
+                "--dedicated",
+                "--nogui",
+                "--game-dir",
+                "server",
+                "--resources",
+                "prepared",
+                "--port",
+                "25570",
+            ],
+            None,
+        );
+        assert_eq!(after.context.game_dir, Path::new("/start/server"));
+        assert_eq!(
+            after.rest,
+            [
+                Argument::Value("--resources".into(), "prepared".into()),
+                Argument::Dedicated(vec!["--nogui".into(), "--port".into(), "25570".into()]),
+            ]
+        );
+
+        let overridden = parse(
+            &[
+                "--game-dir",
+                "first",
+                "--resources",
+                "first-res",
+                "--dedicated",
+                "--gameDir",
+                "second",
+                "--resources",
+                "second-res",
+                "--nogui",
+            ],
+            None,
+        );
+        assert_eq!(overridden.context.game_dir, Path::new("/start/second"));
+        assert_eq!(
+            overridden.rest,
+            [
+                Argument::Value("--resources".into(), "first-res".into()),
+                Argument::Value("--resources".into(), "second-res".into()),
+                Argument::Dedicated(vec!["--nogui".into()]),
+            ]
+        );
+
+        for flag in ["--game-dir", "--gameDir", "--resources"] {
+            let error = LaunchArguments::parse(
+                ["--dedicated", flag].into_iter().map(str::to_owned),
+                Path::new("/start"),
+                Path::new("/default"),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), format!("missing value after {flag}"));
+        }
+    }
+
+    #[test]
+    fn dedicated_and_headless_runs_need_only_the_jars_a_server_needs() {
+        use crate::manifest::Side;
+        assert_eq!(parse(&["--creative"], None).jar_side(), Side::Client);
+        assert_eq!(
+            parse(&["--headless", "--world", "w"], None).jar_side(),
+            Side::Server
+        );
+        assert_eq!(
+            parse(&["--dedicated", "--world", "w"], None).jar_side(),
+            Side::Server
+        );
+        assert_eq!(
+            parse(&["--world", "--headless"], None).jar_side(),
+            Side::Client
+        );
     }
 }

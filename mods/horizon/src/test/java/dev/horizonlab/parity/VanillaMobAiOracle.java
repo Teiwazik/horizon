@@ -391,10 +391,13 @@ public final class VanillaMobAiOracle {
         }
 
         static void capture(Packet<?> packet) {
+            // The sound, its volume and pitch, and the SoundSource the packet carries.
             if (packet instanceof ClientboundSoundPacket p) {
-                SOUNDS.add(p.getSound().value().location() + " " + f(p.getVolume()) + " " + f(p.getPitch()));
+                SOUNDS.add(p.getSound().value().location() + " " + f(p.getVolume()) + " " + f(p.getPitch())
+                    + " " + p.getSource().getName());
             } else if (packet instanceof ClientboundSoundEntityPacket p) {
-                SOUNDS.add(p.getSound().value().location() + " " + f(p.getVolume()) + " " + f(p.getPitch()));
+                SOUNDS.add(p.getSound().value().location() + " " + f(p.getVolume()) + " " + f(p.getPitch())
+                    + " " + p.getSource().getName());
             }
         }
 
@@ -646,6 +649,9 @@ public final class VanillaMobAiOracle {
                         case "strength" -> method(net.minecraft.world.entity.animal.equine.Llama.class, "setStrength", int.class)
                             .invoke(mob, Integer.parseInt(v));
                         case "dead" -> mob.setHealth(0.0F);
+                        // An armadillo's state (Armadillo.switchToState): idle, rolling, scared or unrolling.
+                        case "state" -> ((net.minecraft.world.entity.animal.armadillo.Armadillo) mob).switchToState(
+                            net.minecraft.world.entity.animal.armadillo.Armadillo.ArmadilloState.valueOf(v.toUpperCase(java.util.Locale.ROOT)));
                         // effect=<name>:<amplifier>, never running out.
                         case "effect" -> {
                             String[] ea = v.split(":");
@@ -827,6 +833,11 @@ public final class VanillaMobAiOracle {
                     level.tickBlockEntities();
                 } else if (!heartPositions.isEmpty()) level.tickBlockEntities();
                 managerTick.invoke(manager);
+                // `ChunkMap.tick`'s `ServerEntity.sendChanges` after the entity
+                // ticks: `updateDataBeforeSync` flips the shared invisibility
+                // flag from the effects only now, so goals next tick read it
+                // as of this sync (the probe's post-tick step, as production).
+                for (Entity e : ENTS) if (!e.isRemoved()) e.updateDataBeforeSync();
                 // Villagers the tick spawned (babies), the iron golems they summoned and a heart's
                 // creakings tick from the next one, in the order they were added, with a seeded
                 // random of their own. Other newcomers (animal babies, dropped items) are left out,

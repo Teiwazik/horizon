@@ -29,10 +29,10 @@ pub use queued_writer::{PreparedPacket, PreparedPayload};
 #[cfg(test)]
 use std::sync::mpsc::channel;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -49,6 +49,45 @@ use horizon_hooks::tunnel;
 /// `ClientboundCookieRequestPacket`. A `transfer` carries them to the next
 /// connection (`TransferState`), so a proxy's backend switch keeps them.
 pub type Cookies = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+/// The most distinct cookie keys one client keeps, across transfers. A proxy
+/// stores a handful (a session, forwarding data); 256 is generous headroom
+/// and bounds a server minting a fresh key per packet.
+pub const MAX_COOKIES: usize = 256;
+/// The most charged bytes of kept cookies (keys plus payloads). One payload
+/// is already capped at 5120 bytes by the codec; 1 MiB of cookies is ~200
+/// maximum-size payloads, far beyond any proxy's session data.
+pub const MAX_COOKIE_BYTES: usize = 1024 * 1024;
+
+/// Stores one cookie, refusing past [`MAX_COOKIES`] distinct keys or
+/// [`MAX_COOKIE_BYTES`] charged bytes (key plus payload). Replacing a key
+/// with a smaller payload always fits. A refusal changes nothing; the
+/// network thread ends the connection on it.
+fn store_cookie(cookies: &Cookies, key: String, payload: Vec<u8>) -> Result<(), String> {
+    let mut cookies = cookies.lock().unwrap();
+    let new_charge = key.len().saturating_add(payload.len());
+    let replaced = cookies
+        .get(&key)
+        .map_or(0, |old| key.len().saturating_add(old.len()));
+    let total = cookies
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .fold(0usize, usize::saturating_add)
+        .saturating_sub(replaced)
+        .saturating_add(new_charge);
+    if !cookies.contains_key(&key) && cookies.len() >= MAX_COOKIES {
+        return Err(format!(
+            "server stored more than {MAX_COOKIES} distinct cookies"
+        ));
+    }
+    if total > MAX_COOKIE_BYTES {
+        return Err(format!(
+            "server stored more than {MAX_COOKIE_BYTES} bytes of cookies"
+        ));
+    }
+    cookies.insert(key, payload);
+    Ok(())
+}
 
 /// A recording of the session's packets: the tap a replay recorder plugs into. Replay recording is a
 /// platform feature (docs/layers.md, "Controllers, splitscreen, replays and UI pages"); the engine only
@@ -115,7 +154,7 @@ pub enum Event {
     /// the game shows `ServerReconfigScreen` until the server logs it in again.
     Reconfiguring,
     /// The server sent us back to configuration and finished it again.
-    Reconfigured(Arc<Dynamic>),
+    Reconfigured(u64, Arc<Dynamic>),
     /// ClientboundResourcePackPushPacket, in configuration or in play.
     PackPush(cfg::ResourcePackPush),
     /// ClientboundResourcePackPopPacket: one pack, or every pack.
@@ -147,11 +186,28 @@ pub enum Event {
         /// (`reconnect::allowed` classifies by it).
         key: Option<String>,
         from_server: bool,
+        /// The exception that ended it ([`Reason::exception`]): the game writes a disconnect
+        /// report and offers it on the screen.
+        exception: Option<String>,
     },
+    /// A closed server bundle. These travel as one channel item so
+    /// `Session::poll` never hands the game a prefix, and the receiving loop
+    /// applies every contained event before it can process anything after it.
+    Bundle(Box<[Event]>),
 }
 
+/// The play ingress byte budget. Bundle staging (raw payloads and decoded
+/// packets between delimiters) is charged against what is still free here
+/// before it is accepted, so staging cannot grow past the connection budget.
+const INGRESS_BUDGET: usize = horizon_protocol::buf::MAX_PACKET_HEAP;
+
 fn event_channel() -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
-    ingress::channel(96 << 20, Event::ingress_charge).expect("positive incoming byte budget")
+    event_channel_with_capacity(INGRESS_BUDGET)
+}
+fn event_channel_with_capacity(
+    capacity: usize,
+) -> (ingress::Producer<Event>, ingress::Consumer<Event>) {
+    ingress::channel(capacity, Event::ingress_charge).expect("positive incoming byte budget")
 }
 impl Event {
     fn ingress_charge(&self) -> usize {
@@ -182,7 +238,7 @@ impl Event {
                 uuid: _,
                 name,
             } => dynamic(registries).saturating_add(name.capacity()),
-            Self::Reconfigured(registries) => dynamic(registries),
+            Self::Reconfigured(_, registries) => dynamic(registries),
             Self::Packet(packet) => {
                 size_of::<play::Clientbound>().saturating_add(packet.as_ref().owned_heap_bytes())
             }
@@ -196,7 +252,18 @@ impl Event {
                 reason,
                 key,
                 from_server: _,
-            } => reason.capacity().saturating_add(key.owned_heap_bytes()),
+                exception,
+            } => reason
+                .capacity()
+                .saturating_add(key.owned_heap_bytes())
+                .saturating_add(exception.owned_heap_bytes()),
+            Self::Bundle(events) => {
+                let mut bytes = events.len().saturating_mul(size_of::<Self>());
+                for event in events.iter() {
+                    bytes = bytes.saturating_add(event.ingress_charge());
+                }
+                bytes
+            }
         };
         // Layout-derived allowance for a frozen receiving vector, actor backlog,
         // decoder marker and retained receipt, including vector spare capacity.
@@ -213,6 +280,10 @@ pub struct Session {
     /// The connection is in configuration (else in play). Changed only
     /// with `writer` locked, as the packet that switches is sent.
     configuring: Arc<AtomicBool>,
+    /// Monotonic play epoch incremented on `StartConfiguration`.
+    play_epoch: Arc<AtomicU64>,
+    /// Play epoch last acknowledged by the game thread via `Event::Reconfigured`.
+    client_play_epoch: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     pub address: String,
     pub name: String,
@@ -227,6 +298,35 @@ pub struct Session {
     recorder: RecorderSlot,
     /// This connection's number, new for each one ([`Session::serial`]).
     serial: u64,
+    /// How far the connection got ([`Reached`]), set by its network thread.
+    reached: Arc<AtomicU8>,
+    /// Set by [`Session::disconnect`]: the network thread polls it while it
+    /// waits out a session-service rate limit, so Cancelling the connecting
+    /// screen ends that wait instead of leaving a sleeping thread that
+    /// would reconnect behind the player's back.
+    cancelled: Arc<AtomicBool>,
+}
+
+/// How far a connection got before it ended; the disconnect screen's title says which
+/// listener saw the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reached {
+    /// Resolving the address or opening the socket: `ConnectScreen`'s connect thread.
+    Connecting,
+    /// The socket is open and the login has not finished: `ClientHandshakePacketListenerImpl`.
+    Login,
+    /// `ClientboundLoginFinishedPacket` came: the configuration and play listeners
+    /// (`ClientCommonPacketListenerImpl`).
+    LoggedIn,
+}
+impl Reached {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Connecting,
+            1 => Self::Login,
+            _ => Self::LoggedIn,
+        }
+    }
 }
 /// The next [`Session::serial`].
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -240,6 +340,10 @@ impl Session {
     /// is kept by id goes when it changes (`horizon_hooks::players::PlayerModels::connection`).
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+    /// How far the connection got: read after its `Event::Disconnected`, it says where it ended.
+    pub fn reached(&self) -> Reached {
+        Reached::from_u8(self.reached.load(Ordering::Acquire))
     }
     /// The negotiated wire release, once the connection has been established.
     pub fn server_version(&self) -> horizon_protocol::adapter::ServerVersion {
@@ -339,6 +443,8 @@ impl Session {
             events,
             writer: Arc::new(Mutex::new(None)),
             configuring: Arc::new(AtomicBool::new(false)),
+            play_epoch: Arc::new(AtomicU64::new(0)),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             payloads: crate::raw_payloads::Transport::empty(),
             address: "studio-replay".to_owned(),
@@ -349,6 +455,9 @@ impl Session {
             far: Arc::new(crate::lod_net::Inbox::default()),
             recorder: Arc::new(Mutex::new(None)),
             serial: next_serial(),
+            // A recording plays from its world: what ends it ends a world, not a login.
+            reached: Arc::new(AtomicU8::new(Reached::LoggedIn as u8)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
     fn start(
@@ -371,8 +480,10 @@ impl Session {
             .cloned()
             .unwrap_or_else(|_| crate::raw_payloads::Transport::empty());
         let thread_payloads = payloads.clone();
-        let writer = Arc::new(Mutex::new(None));
+        let writer: Arc<Mutex<Option<QueuedWriter>>> = Arc::new(Mutex::new(None));
         let configuring = Arc::new(AtomicBool::new(true));
+        let play_epoch = Arc::new(AtomicU64::new(0));
+        let client_play_epoch = Arc::new(AtomicU64::new(0));
         let counters = Arc::new(Mutex::new(None));
         // Connection.initiateServerboundPlayConnection: a transfer's
         // handshake says so (ClientIntent.TRANSFER).
@@ -381,10 +492,73 @@ impl Session {
         let (thread_writer, thread_counters, thread_cookies) =
             (writer.clone(), counters.clone(), cookies.clone());
         let thread_configuring = configuring.clone();
+        let thread_play_epoch = play_epoch.clone();
         let far = Arc::new(crate::lod_net::Inbox::default());
+        // The samplers' requests go out from their own threads, as `Session::send` does.
+        far.attach({
+            let (writer, configuring, play_epoch, client_play_epoch) = (
+                writer.clone(),
+                configuring.clone(),
+                play_epoch.clone(),
+                client_play_epoch.clone(),
+            );
+            Arc::new(
+                move |data: &[u8], inbox: &crate::lod_net::Inbox, epoch: u64| {
+                    use crate::lod_net::SinkOutcome;
+                    let packet = play::Serverbound::CustomPayload(cfg::CustomPayload {
+                        channel: crate::lod_net::CHANNEL.into(),
+                        data: data.to_vec(),
+                    });
+                    let Ok(body) = packet.try_encode() else {
+                        // Not sent: the game thread's `send` refuses it (with a
+                        // log) rather than the request vanishing here.
+                        return SinkOutcome::Declined;
+                    };
+                    // Sent only inside `send_if_current`, under the writer lock:
+                    // a cancellation (or reset) that completes before this point
+                    // bumps the inbox epoch first, so the stale request is
+                    // declined here and never reaches the (new) server.
+                    inbox.send_if_current(epoch, || {
+                        let mut writer = writer.lock().unwrap();
+                        // Not while the server has the connection back in configuration (a proxy's
+                        // next server): the game thread's `send_far_terrain` finds it there.
+                        // Configuration ends (and this clears) before the game thread
+                        // necessarily handles `Reconfiguring` and resets the inbox, so
+                        // also require, as `Session::send` does, that the game has
+                        // acknowledged the current play epoch: an old-world request
+                        // must not reach the new server in that window.
+                        if configuring.load(Ordering::Relaxed)
+                            || client_play_epoch.load(Ordering::Acquire)
+                                != play_epoch.load(Ordering::Acquire)
+                        {
+                            return SinkOutcome::Declined;
+                        }
+                        match writer.as_mut() {
+                            Some(w) => {
+                                if w.send(&body).is_err() {
+                                    // The writer queue full-closed the transport: this
+                                    // request is gone, not sent. Report it gone so the
+                                    // inbox releases its waiter instead of retrying on
+                                    // the dead writer.
+                                    w.shutdown();
+                                    SinkOutcome::Gone
+                                } else {
+                                    SinkOutcome::Sent
+                                }
+                            }
+                            None => SinkOutcome::Declined,
+                        }
+                    })
+                },
+            )
+        });
         let thread_far = far.clone();
         let recorder = Arc::new(Mutex::new(None));
         let thread_recorder = recorder.clone();
+        let reached = Arc::new(AtomicU8::new(Reached::Connecting as u8));
+        let thread_reached = reached.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let thread_cancelled = cancelled.clone();
         let (address_owned, name_owned) = (address.to_owned(), name.to_owned());
         // Payload handlers of wasm mods run on this thread (the client's network root).
         let thread = horizon_guest_stack::spawn("horizon-net".into(), move || {
@@ -400,6 +574,7 @@ impl Session {
                     &send,
                     &thread_writer,
                     &thread_configuring,
+                    &thread_play_epoch,
                     &thread_counters,
                     &thread_cookies,
                     &thread_far,
@@ -408,6 +583,8 @@ impl Session {
                     lan,
                     &thread_recorder,
                     &thread_payloads,
+                    &thread_reached,
+                    &thread_cancelled,
                 )
             });
             thread_payloads.close();
@@ -435,6 +612,8 @@ impl Session {
             payloads,
             writer,
             configuring,
+            play_epoch,
+            client_play_epoch,
             thread,
             address: address.to_owned(),
             name: name.to_owned(),
@@ -444,6 +623,8 @@ impl Session {
             far,
             recorder,
             serial: next_serial(),
+            reached,
+            cancelled,
         }
     }
     /// Validate an untrusted mod packet once, reserve its physical writer credit,
@@ -518,6 +699,25 @@ impl Session {
         let rec = self.recorder.lock().unwrap().take()?;
         Some(rec.stop())
     }
+    /// Stops recording like [`Self::stop_recording`], but the archive is finished on a thread
+    /// of its own: `finished` runs there with how that ended. Answers at once with the
+    /// recorder's status as it stopped (none: no recording).
+    pub fn stop_recording_in_background(
+        &self,
+        finished: impl FnOnce(std::io::Result<PathBuf>) + Send + 'static,
+    ) -> Option<RecorderStatus> {
+        let recorder = self.recorder.lock().unwrap().take()?;
+        let status = recorder.status();
+        // Should no thread start, `finished` is dropped unrun and the recorder finishes its
+        // archive right here as it drops.
+        let spawned = std::thread::Builder::new()
+            .name("Recording finalizer".into())
+            .spawn(move || finished(recorder.stop()));
+        if let Err(error) = spawned {
+            log::warn!("A recording's archive is finished on the calling thread: {error}");
+        }
+        Some(status)
+    }
     /// Whether recording is currently active.
     pub fn is_recording(&self) -> bool {
         self.recorder
@@ -574,12 +774,18 @@ impl Session {
             .ok_or(mod_api::PayloadSendError::Disconnected)?
             .prepare_payload(body, id)
     }
+    /// Updates the game thread's acknowledged play epoch after `Event::Reconfigured`.
+    pub fn set_client_play_epoch(&self, epoch: u64) {
+        self.client_play_epoch.store(epoch, Ordering::Release);
+    }
     /// Send a play packet; silently dropped once the connection is gone,
-    /// and while the server has the connection back in configuration (a
-    /// proxy switching servers). Vanilla's `handleConfigurationStart` clears
-    /// the level before it acknowledges, so no play packet follows the
-    /// acknowledgement; one that did would reach the server as a
-    /// configuration packet, and Velocity drops such a client.
+    /// while the server has the connection back in configuration (a
+    /// proxy switching servers), or when the game thread has not yet
+    /// processed `Event::Reconfigured` for the current play epoch.
+    /// Vanilla's `handleConfigurationStart` clears the level before it
+    /// acknowledges, so no play packet follows the acknowledgement; one
+    /// that did would reach the server as a configuration packet, and
+    /// Velocity drops such a client.
     pub fn send(&self, packet: play::Serverbound) {
         if self.debug
             && !matches!(
@@ -599,7 +805,10 @@ impl Session {
             }
         };
         let mut writer = self.writer.lock().unwrap();
-        if self.configuring.load(Ordering::Relaxed) {
+        if self.configuring.load(Ordering::Acquire)
+            || self.client_play_epoch.load(Ordering::Acquire)
+                != self.play_epoch.load(Ordering::Acquire)
+        {
             return;
         }
         if let Some(w) = writer.as_mut()
@@ -687,6 +896,7 @@ impl Session {
     /// doesn't wake a read already waiting, so joining it held the window until
     /// the server dropped the connection, many seconds later.
     pub fn disconnect(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         self.payloads.close();
         if let Some(w) = self.writer.lock().unwrap().take() {
             w.shutdown();
@@ -817,12 +1027,25 @@ fn tr(lang: &Language, key: &str) -> String {
 pub struct Reason {
     pub text: String,
     pub key: Option<String>,
+    /// The exception that ended the connection (`Connection.exceptionCaught`), when one did:
+    /// the game writes a disconnect report for it (`storeDisconnectionReport`). None for a
+    /// kick, a timeout, a closed stream or a refusal.
+    pub exception: Option<String>,
 }
 impl Reason {
     fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             key: None,
+            exception: None,
+        }
+    }
+    /// A failure vanilla raises as an exception (a packet that won't decode): the text the
+    /// screen shows, with `error` kept for the disconnect report.
+    fn exception(text: impl Into<String>, error: impl Into<String>) -> Self {
+        Self {
+            exception: Some(error.into()),
+            ..Self::plain(text)
         }
     }
     /// A vanilla key's text in the session's language, with the key.
@@ -830,6 +1053,7 @@ impl Reason {
         Self {
             text: tr(lang, key),
             key: Some(key.to_owned()),
+            exception: None,
         }
     }
     /// A Horizon key's text with a `%s` argument filled.
@@ -838,6 +1062,11 @@ impl Reason {
         r.text = r.text.replacen("%s", arg, 1);
         r
     }
+    /// A peer-state cap refusal (cookies, registries): keyed permanent, so
+    /// auto-reconnect never retries a server that will only hit it again.
+    fn peer_limit(lang: &Language, detail: String) -> Self {
+        Self::keyed_arg("horizon.multiplayer.peer_state_too_large", lang, &detail)
+    }
     /// Wraps the session service's reason in vanilla's login failure message.
     /// Auto-reconnect uses the reason key, treating rate limits like temporary
     /// outages and other plain-text refusals as permanent.
@@ -845,7 +1074,7 @@ impl Reason {
         let wrapper = "disconnect.loginFailedInfo";
         let (reason, key) = match error.reason() {
             Ok(key) => (tr(lang, key), key),
-            Err(message) if matches!(error, crate::auth::JoinError::RateLimited(_)) => (
+            Err(message) if matches!(error, crate::auth::JoinError::RateLimited { .. }) => (
                 message.to_owned(),
                 "disconnect.loginFailedInfo.serversUnavailable",
             ),
@@ -854,6 +1083,7 @@ impl Reason {
         Self {
             text: plain(&translatable(wrapper, &[&reason]), lang),
             key: Some(key.to_owned()),
+            exception: None,
         }
     }
     /// A server's disconnect component: the resolved text and the
@@ -877,6 +1107,7 @@ impl Reason {
                         .get("translate")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned),
+                    exception: None,
                 }
             }
             Err(_) => Self::plain(reason_json),
@@ -897,6 +1128,7 @@ impl Reason {
         Self {
             text: plain(tag, lang),
             key,
+            exception: None,
         }
     }
 }
@@ -932,17 +1164,30 @@ fn connect_tcp(
     port: u16,
     relayed: bool,
     read_timeout: Duration,
-) -> Result<(Connection, String, u16), String> {
+) -> horizon_protocol::Result<(Connection, String, u16)> {
     let (c, host, port) = if relayed {
         Connection::connect(host, port, Duration::from_secs(10)).map(|c| (c, host.to_owned(), port))
     } else {
         Connection::connect_server_with_address(host, port, Duration::from_secs(10))
-    }
-    .map_err(|e| e.to_string())?;
-    c.reader
-        .set_read_timeout(Some(read_timeout))
-        .map_err(|e| e.to_string())?;
+    }?;
+    c.reader.set_read_timeout(Some(read_timeout))?;
     Ok((c, host, port))
+}
+
+/// Why opening the socket failed. `ConnectScreen.startConnecting`: an address that resolves to
+/// nothing ends with `disconnect.genericReason` around `disconnect.unknownHost` ("Unknown host"
+/// in the player's language); any other failure keeps its message.
+fn connect_failed(e: &horizon_protocol::Error, lang: &Language) -> Reason {
+    if e.is_unknown_host() {
+        let unknown = tr(lang, "disconnect.unknownHost");
+        Reason {
+            text: plain(&translatable("disconnect.genericReason", &[&unknown]), lang),
+            key: Some("disconnect.unknownHost".to_owned()),
+            exception: None,
+        }
+    } else {
+        Reason::plain(e.to_string())
+    }
 }
 
 /// Whether joining servers of older releases is on (roadmap `older-servers`): on by default;
@@ -963,53 +1208,168 @@ fn older_server(address: &str) -> Option<horizon_protocol::adapter::ServerVersio
     if !older_servers_enabled() {
         return None;
     }
-    let (json, _) = ping(address, Duration::from_secs(5)).ok()?;
-    let protocol = i32::try_from(json["version"]["protocol"].as_i64()?).ok()?;
-    ServerVersion::from_protocol(protocol).filter(|v| *v != ServerVersion::Current)
+    let (json, _) = match ping(address, Duration::from_secs(5)) {
+        Ok(res) => res,
+        Err(e) => {
+            log::warn!("older_server ping failed for {address}: {e}");
+            return None;
+        }
+    };
+    let Some(protocol) = json["version"]["protocol"]
+        .as_i64()
+        .and_then(|p| i32::try_from(p).ok())
+    else {
+        log::warn!("older_server ping for {address} returned no valid protocol number");
+        return None;
+    };
+    let Some(version) = ServerVersion::from_protocol(protocol) else {
+        log::warn!("older_server ping for {address} returned unrecognized protocol {protocol}");
+        return None;
+    };
+    (version != ServerVersion::Current).then_some(version)
 }
 
 /// `Connection.exceptionCaught`: a read that timed out ends with
 /// `disconnect.timeout`, any other failure with `disconnect.genericReason`
-/// ("Internal Exception: ..."); a stream the server closed ends with
-/// `disconnect.endOfStream` (`Connection.channelInactive`).
-fn connection_lost(e: horizon_protocol::Error, lang: &Language) -> String {
+/// ("Internal Exception: ...") and the exception kept for its report
+/// (`ClientCommonPacketListenerImpl.createDisconnectionInfo`); a stream the server closed ends
+/// with `disconnect.endOfStream` (`Connection.channelInactive`).
+fn connection_lost(e: horizon_protocol::Error, lang: &Language) -> Reason {
     if e.is_timed_out() {
-        tr(lang, "disconnect.timeout")
+        Reason::plain(tr(lang, "disconnect.timeout"))
     } else if e.is_end_of_stream() {
-        tr(lang, "disconnect.endOfStream")
+        Reason::plain(tr(lang, "disconnect.endOfStream"))
     } else {
-        plain(
-            &translatable(
-                "disconnect.genericReason",
-                &[&format!("Internal Exception: {e}")],
+        Reason::exception(
+            plain(
+                &translatable(
+                    "disconnect.genericReason",
+                    &[&format!("Internal Exception: {e}")],
+                ),
+                lang,
             ),
-            lang,
+            e.to_string(),
         )
     }
 }
 
-/// `ClientHandshakePacketListenerImpl.handleHello`: the whole connection.
-/// Ok: why it ended for good (the server's reason, or
-/// a refusal no retry fixes); Err: the connection failed.
-fn run(
+/// How many times one login waits out a session-service 429 before the
+/// disconnect stands (auto-reconnect, when the player enabled that extra,
+/// may then retry the whole connection on its own back-off).
+const RATE_LIMIT_MAX_WAITS: usize = 3;
+/// The waits when a 429 carried no readable `Retry-After`.
+const RATE_LIMIT_BACKOFF: [Duration; RATE_LIMIT_MAX_WAITS] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+/// No wait is shorter than this, however small the header's ask: a
+/// `Retry-After: 0` would otherwise spin straight back into the limit.
+const RATE_LIMIT_MIN_WAIT: Duration = Duration::from_secs(1);
+/// How often a rate-limit wait re-checks for cancellation.
+const RATE_LIMIT_POLL: Duration = Duration::from_millis(100);
+
+/// The next rate-limit wait (`waits_done` waits already made for this
+/// login): the header's ask, clamped, else the back-off for this-many-th
+/// wait. None once the waits are used up.
+fn next_rate_limit_wait(retry_after: Option<Duration>, waits_done: usize) -> Option<Duration> {
+    if waits_done >= RATE_LIMIT_MAX_WAITS {
+        return None;
+    }
+    Some(match retry_after {
+        Some(wait) => wait.clamp(RATE_LIMIT_MIN_WAIT, crate::auth::MAX_RETRY_AFTER),
+        None => RATE_LIMIT_BACKOFF[waits_done.min(RATE_LIMIT_BACKOFF.len() - 1)],
+    })
+}
+
+/// Sleep out `delay` in [`RATE_LIMIT_POLL`] chunks, reporting what is left
+/// before each, so a cancellation lands within one chunk instead of after
+/// the whole wait. Err(()) is that cancellation.
+fn wait_cancellable(
+    delay: Duration,
+    cancelled: &AtomicBool,
+    mut sleep: impl FnMut(Duration),
+    mut progress: impl FnMut(Duration),
+) -> Result<(), ()> {
+    let mut remaining = delay;
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(());
+        }
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        progress(remaining);
+        let chunk = remaining.min(RATE_LIMIT_POLL);
+        sleep(chunk);
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
+/// The reason a cancelled login ends with (`connect_screen_click`'s
+/// `connect.aborted`); the disconnect is already shown by then, so this
+/// text only stands if the session survived the cancel.
+fn aborted(lang: &Language) -> Reason {
+    Reason::keyed("connect.aborted", lang)
+}
+
+/// Wait out one 429 on the connecting screen, counting down in its status
+/// text (its Cancel button stays up the whole time); Err is the player's
+/// cancel, which ends the wait at once.
+fn wait_out_rate_limit(
+    lang: &Language,
+    send: &ingress::Producer<Event>,
+    delay: Duration,
+    cancelled: &AtomicBool,
+) -> Result<(), Reason> {
+    let template = tr(lang, "horizon.multiplayer.session_rate_limited");
+    let mut shown: Option<u64> = None;
+    wait_cancellable(delay, cancelled, std::thread::sleep, |remaining| {
+        let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        if shown != Some(secs) {
+            shown = Some(secs);
+            status(send, &template.replacen("%s", &secs.to_string(), 1));
+        }
+    })
+    .map_err(|()| aborted(lang))
+}
+
+/// How one login attempt on a fresh socket ended ([`login_once`]).
+enum LoginAttempt {
+    /// Logged in: the connection and its profile, for the configuration
+    /// phase [`run`] drives next.
+    LoggedIn(Connection, login::GameProfile),
+    /// The login ended for good with this result (a server disconnect).
+    Ended(Result<Reason, Reason>),
+    /// The session service answered 429: the socket is dropped as this
+    /// returns, and [`run`] waits, then starts a fresh handshake.
+    RateLimited(crate::auth::JoinError),
+}
+
+/// One login on one socket (`ClientHandshakePacketListenerImpl.handleHello`):
+/// connect, handshake, and log in. Err is a
+/// terminal failure; Ok says how the attempt ended. A 429 the caller
+/// should wait out and retry on a fresh socket comes back as
+/// [`LoginAttempt::RateLimited`] with `c` dropped; over a local pipe,
+/// which cannot be reopened, the join is instead waited out and retried
+/// in place. `rate_limit_waits` counts the waits already made for this
+/// login, across attempts.
+fn login_once(
     local: Option<horizon_protocol::connection::Pipe>,
     address: &str,
     name: &str,
     auth: Option<&AuthSession>,
-    info: cfg::ClientInformation,
     lang: &Language,
     send: &ingress::Producer<Event>,
-    shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
-    configuring: &Arc<AtomicBool>,
     shared_counters: &Mutex<Option<Arc<Counters>>>,
     cookies: &Cookies,
-    far: &crate::lod_net::Inbox,
     transferred: bool,
-    resources: &ItemData,
     lan: bool,
-    recorder: &RecorderSlot,
-    payloads: &Arc<crate::raw_payloads::Transport>,
-) -> Result<Reason, Reason> {
+    reached: &AtomicU8,
+    cancelled: &AtomicBool,
+    rate_limit_waits: &mut usize,
+) -> Result<LoginAttempt, Reason> {
+    let fresh_socket = local.is_none();
     let (host, port, mut c) = if let Some(pipe) = local {
         (address.to_owned(), 0, Connection::local(pipe))
     } else {
@@ -1030,14 +1390,27 @@ fn run(
                         address,
                     ));
                 };
-                status(send, &tr(lang, "connect.connecting"));
+                status(
+                    send,
+                    &tr(
+                        lang,
+                        if transferred {
+                            "connect.transferring"
+                        } else {
+                            "connect.connecting"
+                        },
+                    ),
+                );
                 log_connecting(&target.0, target.1);
                 (target.0, target.1, Vec::new())
             }
         };
         let (mut c, host, port) =
             connect_tcp(&host, port, address.starts_with(FRIEND), READ_TIMEOUT)
-                .map_err(Reason::plain)?;
+                .map_err(|e| connect_failed(&e, lang))?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(aborted(lang));
+        }
         // The tunnel's port takes only the client that sends its token first.
         if !token.is_empty() {
             c.writer
@@ -1052,8 +1425,11 @@ fn run(
         }
         (host, port, c)
     };
+    // ConnectScreen's connect thread hands the open connection to
+    // ClientHandshakePacketListenerImpl: an end from here on is a failed login.
+    reached.store(Reached::Login as u8, Ordering::Release);
     *shared_counters.lock().unwrap() = Some(c.reader.counters.clone());
-    let e = |e: horizon_protocol::Error| Reason::plain(connection_lost(e, lang));
+    let e = |e: horizon_protocol::Error| connection_lost(e, lang);
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: PROTOCOL_VERSION,
@@ -1078,17 +1454,23 @@ fn run(
         .encode(),
     )
     .map_err(e)?;
+    let mut rate_limited: Option<crate::auth::JoinError> = None;
     let profile = loop {
         let (id, payload) = c.recv().map_err(e)?;
         match login::Clientbound::decode(id, &payload).map_err(e)? {
             login::Clientbound::Compression(p) => c.set_compression(p.threshold),
             login::Clientbound::LoginFinished(p) => {
+                // handleLoginFinished: the configuration listener takes over.
+                reached.store(Reached::LoggedIn as u8, Ordering::Release);
                 c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
                     .map_err(e)?;
-                break p.profile;
+                break Some(p.profile);
             }
             login::Clientbound::Disconnect(p) => {
-                return Ok(Reason::component(&p.reason_json, lang));
+                return Ok(LoginAttempt::Ended(Ok(Reason::component(
+                    &p.reason_json,
+                    lang,
+                ))));
             }
             login::Clientbound::Hello(hello) => {
                 status(send, &tr(lang, "connect.authorizing"));
@@ -1097,19 +1479,54 @@ fn run(
                 let secret = generate_secret().map_err(e)?;
                 if hello.should_authenticate {
                     let signed_in = auth.is_some();
-                    let authenticated = auth
-                        .ok_or_else(|| Reason::keyed("horizon.multiplayer.not_signed_in", lang))
-                        .and_then(|account| {
-                            let hash = server_hash(&hello.server_id, &secret, &hello.public_key);
-                            crate::auth::join_server(account, &hash)
-                                .map_err(|error| Reason::login_failure(error, lang))
-                        });
-                    if let Err(reason) = authenticated {
-                        if !continues_after_failed_join(lan, signed_in) {
-                            return Err(reason);
+                    let Some(account) = auth else {
+                        // No account: nothing joins, LAN included.
+                        return Err(Reason::keyed("horizon.multiplayer.not_signed_in", lang));
+                    };
+                    let hash = server_hash(&hello.server_id, &secret, &hello.public_key);
+                    // Join the server, waiting out a 429 where one is owed:
+                    // on a fresh socket the wait (and the fresh handshake
+                    // after it) is the caller's; over a local pipe, which
+                    // cannot be reopened, this hello retries the join in
+                    // place. A LAN entry that goes on after a failed join
+                    // keeps doing so at once, rate limit included.
+                    loop {
+                        if cancelled.load(Ordering::Acquire) {
+                            return Err(aborted(lang));
                         }
-                        log::warn!("Authentication failed: {}", reason.text);
+                        match crate::auth::join_server(account, &hash) {
+                            Ok(()) => break,
+                            Err(error) => {
+                                let retry_after = error.retry_after();
+                                if matches!(error, crate::auth::JoinError::RateLimited { .. })
+                                    && !continues_after_failed_join(lan, signed_in)
+                                    && let Some(delay) =
+                                        next_rate_limit_wait(retry_after, *rate_limit_waits)
+                                {
+                                    if fresh_socket {
+                                        rate_limited = Some(error);
+                                        break;
+                                    }
+                                    wait_out_rate_limit(lang, send, delay, cancelled)?;
+                                    *rate_limit_waits += 1;
+                                    continue;
+                                }
+                                let reason = Reason::login_failure(error, lang);
+                                if !continues_after_failed_join(lan, signed_in) {
+                                    return Err(reason);
+                                }
+                                log::warn!("Authentication failed: {}", reason.text);
+                                break;
+                            }
+                        }
                     }
+                }
+                if rate_limited.is_some() {
+                    // The caller waits this out, then reopens the login.
+                    break None;
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(aborted(lang));
                 }
                 status(send, &tr(lang, "connect.encrypting"));
                 c.send(
@@ -1148,6 +1565,79 @@ fn run(
             login::Clientbound::Unknown(..) => {}
         }
     };
+    match profile {
+        Some(profile) => Ok(LoginAttempt::LoggedIn(c, profile)),
+        None => Ok(LoginAttempt::RateLimited(
+            rate_limited.expect("a login that broke without a profile was rate limited"),
+        )),
+    }
+}
+
+/// `ClientHandshakePacketListenerImpl.handleHello`: the whole connection.
+/// Ok: why it ended for good (the server's reason, or
+/// a refusal no retry fixes); Err: the connection failed.
+fn run(
+    local: Option<horizon_protocol::connection::Pipe>,
+    address: &str,
+    name: &str,
+    auth: Option<&AuthSession>,
+    info: cfg::ClientInformation,
+    lang: &Language,
+    send: &ingress::Producer<Event>,
+    shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
+    configuring: &Arc<AtomicBool>,
+    play_epoch: &Arc<AtomicU64>,
+    shared_counters: &Mutex<Option<Arc<Counters>>>,
+    cookies: &Cookies,
+    far: &crate::lod_net::Inbox,
+    transferred: bool,
+    resources: &ItemData,
+    lan: bool,
+    recorder: &RecorderSlot,
+    payloads: &Arc<crate::raw_payloads::Transport>,
+    reached: &AtomicU8,
+    cancelled: &AtomicBool,
+) -> Result<Reason, Reason> {
+    // A 429 from the session service ends the login, not the connection:
+    // wait it out on the connecting screen (cancellable there), then start
+    // a fresh handshake on a fresh socket. A connection over a local pipe
+    // has no fresh socket to reopen, so its login waits and retries the
+    // join in place instead ([`login_once`]).
+    let mut local = local;
+    let mut rate_limit_waits = 0usize;
+    let (mut c, profile) = loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(aborted(lang));
+        }
+        match login_once(
+            local.take(),
+            address,
+            name,
+            auth,
+            lang,
+            send,
+            shared_counters,
+            cookies,
+            transferred,
+            lan,
+            reached,
+            cancelled,
+            &mut rate_limit_waits,
+        )? {
+            LoginAttempt::LoggedIn(c, profile) => break (c, profile),
+            LoginAttempt::Ended(result) => return result,
+            LoginAttempt::RateLimited(error) => {
+                let Some(delay) = next_rate_limit_wait(error.retry_after(), rate_limit_waits)
+                else {
+                    return Err(Reason::login_failure(error, lang));
+                };
+                reached.store(Reached::Connecting as u8, Ordering::Release);
+                wait_out_rate_limit(lang, send, delay, cancelled)?;
+                rate_limit_waits += 1;
+            }
+        }
+    };
+    let e = |e: horizon_protocol::Error| connection_lost(e, lang);
     status(send, &tr(lang, "connect.joining"));
     // ClientHandshakePacketListenerImpl.handleLoginFinished: the brand, then
     // the client information.
@@ -1189,6 +1679,7 @@ fn run(
         &mut reader,
         shared_writer,
         configuring,
+        play_epoch,
         lang,
         send,
         cookies,
@@ -1199,10 +1690,105 @@ fn run(
     )
 }
 
+/// One still-open bundle packet: wire id, raw frame bytes and the decoded value.
+type BundleEntry = (i32, Vec<u8>, play::Clientbound);
+
+/// Bytes an open bundle retains per packet: the raw frame, the decoded packet,
+/// the entry slot and the event the packet will become. The final `Event::Bundle`
+/// is charged the sum of its events' [`Event::ingress_charge`]s, so this keeps
+/// the pre-acceptance check on the same order as the channel's own accounting.
+fn bundle_entry_bytes(payload_capacity: usize, packet: &play::Clientbound) -> usize {
+    use std::mem::size_of;
+    payload_capacity
+        .saturating_add(size_of::<play::Clientbound>())
+        .saturating_add(packet.owned_heap_bytes())
+        .saturating_add(size_of::<Event>())
+        .saturating_add(size_of::<BundleEntry>())
+        .saturating_add(8 * size_of::<(Event, ingress::ReceiveLease<Event>, usize, usize)>())
+}
+
+/// Route one game event either straight to the channel or into the open
+/// bundle. A bundle is published once, after its closing delimiter, so the
+/// game can only ever receive it whole.
+fn emit(send: &ingress::Producer<Event>, batch: &mut Option<Vec<Event>>, event: Event) -> bool {
+    match batch {
+        Some(events) => {
+            events.push(event);
+            true
+        }
+        None => send.send(event).is_ok(),
+    }
+}
+
+fn bundle_refusal(refused: ingress::Refused<Event>) -> Reason {
+    match refused.reason {
+        ingress::Refusal::Pressure => Reason::plain("bundle exceeds the incoming byte budget"),
+        ingress::Refusal::Closed => Reason::plain("Disconnected"),
+    }
+}
+
+/// Route one event the game must not lose: into the open bundle, or waiting
+/// for room outside one, as `deliver` does (#18380).
+fn emit_waiting(
+    send: &ingress::Producer<Event>,
+    lang: &Language,
+    batch: &mut Option<Vec<Event>>,
+    event: Event,
+) -> Result<(), Reason> {
+    match batch {
+        Some(events) => {
+            events.push(event);
+            Ok(())
+        }
+        None => deliver(send, lang, event),
+    }
+}
+
+/// Publish a closed bundle as one channel item. Waiting for room keeps a
+/// stalled game from turning a bundle into a connection failure (#18380); a
+/// refusal still means the game never received it.
+fn publish_bundle(send: &ingress::Producer<Event>, events: Vec<Event>) -> Result<(), Reason> {
+    send.send_waiting(Event::Bundle(events.into_boxed_slice()))
+        .map_err(bundle_refusal)
+}
+
+/// Defensive fallback for 1.21.1-layout `player_position` packets (`34..=38` bytes:
+/// `x: f64, y: f64, z: f64, yaw: f32, pitch: f32, flags: u8, teleport: VarInt`).
+fn decode_legacy_player_position(payload: &[u8]) -> Option<play::PlayerPosition> {
+    if !(34..=38).contains(&payload.len()) {
+        return None;
+    }
+    let mut r = horizon_protocol::buf::Reader::new(payload);
+    let x = r.f64().ok()?;
+    let y = r.f64().ok()?;
+    let z = r.f64().ok()?;
+    let yaw = r.f32().ok()?;
+    let pitch = r.f32().ok()?;
+    let flags = r.u8().ok()?;
+    let teleport = r.varint().ok()?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !yaw.is_finite() || !pitch.is_finite()
+    {
+        return None;
+    }
+    let f = i32::from(flags);
+    Some(play::PlayerPosition {
+        teleport,
+        position: [x, y, z],
+        delta: [0.0; 3],
+        yaw,
+        pitch,
+        relatives: f | ((f & 7) << 5),
+    })
+}
+
 fn receive_play(
     reader: &mut ConnReader,
     shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
     configuring: &Arc<AtomicBool>,
+    play_epoch: &Arc<AtomicU64>,
     lang: &Language,
     send: &ingress::Producer<Event>,
     cookies: &Cookies,
@@ -1211,37 +1797,109 @@ fn receive_play(
     recorder: &RecorderSlot,
     payloads: &Arc<crate::raw_payloads::Transport>,
 ) -> Result<Reason, Reason> {
+    // PacketBundlePacker.decode / BundlerInfo.startPacketBundling: a delimiter
+    // opens a bundle, and the closing one hands every packet between them on
+    // together. Vanilla holds at most 4096 sub-packets. While a bundle is open
+    // its raw payloads and decoded packets are outside the ingress channel, so
+    // they are counted against the channel's remaining budget before they are
+    // kept; the closed bundle then travels as one channel item.
+    let mut pending: VecDeque<BundleEntry> = VecDeque::new();
+    let mut bundling: Option<Vec<BundleEntry>> = None;
+    let mut bundle_bytes = 0usize;
+    let mut batch: Option<Vec<Event>> = None;
+    let mut batch_left = 0usize;
     loop {
-        let (id, payload) = reader
-            .recv()
-            .map_err(|e| Reason::plain(connection_lost(e, lang)))?;
-        if id == EXPORT_FENCE && reader.is_memory() && payload.len() == size_of::<u64>() {
-            deliver(
-                send,
-                lang,
-                Event::Packet(Box::new(play::Clientbound::Unknown(id, payload))),
-            )?;
-            continue;
-        }
-        let packet = match play::Clientbound::decode_with_payload_codecs(
-            id,
-            &payload,
-            &payloads.local.codecs,
-        ) {
-            Ok(p) => p,
-            Err(err) => {
-                if id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD {
-                    return Err(Reason::plain(format!("custom play payload refused: {err}")));
-                }
-                let name = horizon_protocol::ids::name(
-                    horizon_protocol::State::Play,
-                    horizon_protocol::Direction::Clientbound,
-                    id,
-                )
-                .unwrap_or("?");
-                let _ = send.send(Event::DecodeError(format!("{name}: {err}")));
+        let (id, payload, packet) = if let Some(packet) = pending.pop_front() {
+            packet
+        } else {
+            let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
+            if id == EXPORT_FENCE && reader.is_memory() && payload.len() == size_of::<u64>() {
+                deliver(
+                    send,
+                    lang,
+                    Event::Packet(Box::new(play::Clientbound::Unknown(id, payload))),
+                )?;
                 continue;
             }
+            let packet = match play::Clientbound::decode_with_payload_codecs(
+                id,
+                &payload,
+                &payloads.local.codecs,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    if id == horizon_protocol::ids::play::clientbound::PLAYER_POSITION
+                        && (34..=38).contains(&payload.len())
+                        && shared_writer.lock().unwrap().as_ref().is_some_and(|w| {
+                            w.server_version() != horizon_protocol::adapter::ServerVersion::Current
+                        })
+                        && let Some(pos) = decode_legacy_player_position(&payload)
+                    {
+                        log::warn!(
+                            "Decoded 1.21.1-layout player_position ({}B) via legacy fallback",
+                            payload.len(),
+                        );
+                        play::Clientbound::PlayerPosition(pos)
+                    } else {
+                        if id == horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD {
+                            return Err(Reason::exception(
+                                format!("custom play payload refused: {err}"),
+                                err.to_string(),
+                            ));
+                        }
+                        let name = horizon_protocol::ids::name(
+                            horizon_protocol::State::Play,
+                            horizon_protocol::Direction::Clientbound,
+                            id,
+                        )
+                        .unwrap_or("?");
+                        let _ = send.send(Event::DecodeError(format!(
+                            "{name} ({}B): {err}",
+                            payload.len()
+                        )));
+                        continue;
+                    }
+                }
+            };
+            if matches!(&packet, play::Clientbound::BundleDelimiter(_)) {
+                match bundling.take() {
+                    Some(bundle) if bundle.is_empty() => {}
+                    Some(bundle) => {
+                        batch = Some(Vec::with_capacity(bundle.len()));
+                        batch_left = bundle.len();
+                        pending.extend(bundle);
+                    }
+                    None => bundling = Some(Vec::new()),
+                }
+                bundle_bytes = 0;
+                continue;
+            }
+            if let Some(bundle) = bundling.as_mut() {
+                // BundlerInfo.verifyNonTerminalPacket: a terminal packet would
+                // leave the rest of the bundle unapplied. For this client the
+                // only terminal play packet is StartConfiguration.
+                if matches!(&packet, play::Clientbound::StartConfiguration(_)) {
+                    return Err(Reason::exception(
+                        "terminal packet in a bundle",
+                        "terminal packet in a bundle",
+                    ));
+                }
+                let entry = bundle_entry_bytes(payload.capacity(), &packet);
+                let retained = send.stats().reserved_bytes.saturating_add(bundle_bytes);
+                if retained.saturating_add(entry) > send.capacity() {
+                    return Err(Reason::plain("bundle exceeds the incoming byte budget"));
+                }
+                if bundle.len() >= 4096 {
+                    return Err(Reason::exception(
+                        "Too many packets in a bundle",
+                        "Too many packets in a bundle",
+                    ));
+                }
+                bundle_bytes = bundle_bytes.saturating_add(entry);
+                bundle.push((id, payload, packet));
+                continue;
+            }
+            (id, payload, packet)
         };
         if let Some(rec) = recorder.lock().unwrap().as_ref()
             && rec.is_active()
@@ -1255,16 +1913,15 @@ fn receive_play(
         };
         match packet {
             play::Clientbound::KeepAlive(k) => reply(play::Serverbound::KeepAlive(k)),
-            play::Clientbound::BundleDelimiter(_) => {}
             play::Clientbound::ResourcePackPush(p) => {
-                let _ = send.send(Event::PackPush(p));
+                let _ = emit(send, &mut batch, Event::PackPush(p));
             }
             play::Clientbound::ResourcePackPop(p) => {
-                let _ = send.send(Event::PackPop(p.id));
+                let _ = emit(send, &mut batch, Event::PackPop(p.id));
             }
             play::Clientbound::StartConfiguration(_) => {
                 payloads.begin_configuration();
-                {
+                let next_epoch = {
                     // The game encodes its answers by `configuring`, read under this
                     // lock: it turns only once the acknowledgement is queued, or an
                     // answer could reach the server as configuration while it still
@@ -1277,10 +1934,12 @@ fn receive_play(
                             horizon_protocol::payload_negotiation::Phase::Configuration,
                             &play::Serverbound::ConfigurationAcknowledged(Empty).encode(),
                         )
-                        .map_err(|error| Reason::plain(connection_lost(error, lang)))?;
+                        .map_err(|error| connection_lost(error, lang))?;
                     }
+                    let next_epoch = play_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     configuring.store(true, Ordering::Release);
-                }
+                    next_epoch
+                };
                 // Past the budget rather than waiting for it: configuration's keepalives
                 // and known packs are answered on this thread, while the game is stalled
                 // too. The game still gets the notice, in order.
@@ -1297,7 +1956,11 @@ fn receive_play(
                     payloads,
                     false,
                 )?;
-                deliver(send, lang, Event::Reconfigured(Arc::new(registries)))?;
+                deliver(
+                    send,
+                    lang,
+                    Event::Reconfigured(next_epoch, Arc::new(registries)),
+                )?;
             }
             // ClientCommonPacketListenerImpl.handleRequestCookie: the stored
             // cookie (or none) goes straight back.
@@ -1309,23 +1972,78 @@ fn receive_play(
                 }));
             }
             play::Clientbound::StoreCookie(p) => {
-                cookies.lock().unwrap().insert(p.key, p.payload);
+                if let Err(detail) = store_cookie(cookies, p.key, p.payload) {
+                    // The payload arm's rule: a closed bundle's staged
+                    // events before this packet are published first, then
+                    // the refusal ends the connection.
+                    if let Some(events) = batch.take()
+                        && !events.is_empty()
+                    {
+                        publish_bundle(send, events)?;
+                    }
+                    return Err(Reason::peer_limit(lang, detail));
+                }
             }
             play::Clientbound::ServerLinks(p) => {
-                let _ = send.send(Event::ServerLinks(p.links));
+                let _ = emit(send, &mut batch, Event::ServerLinks(p.links));
             }
             // ClientCommonPacketListenerImpl.handleTransfer: the connection
             // ends and the game connects to the other address.
             play::Clientbound::Transfer(p) => {
-                let _ = send.send(Event::Transfer {
+                // The transfer is the last event the game sees on this
+                // connection. A closed bundle's events are still staged on
+                // `batch` until its final packet is handled, so publish them
+                // together with the transfer here; the terminal return would
+                // otherwise drop them. Outside a bundle the transfer stays a
+                // standalone event.
+                let transfer = Event::Transfer {
                     host: p.host,
                     port: p.port,
-                });
+                };
+                match batch.take() {
+                    Some(mut events) => {
+                        events.push(transfer);
+                        // A refused bundle did not deliver a transfer target.
+                        // Do not report a successful handoff in that case.
+                        publish_bundle(send, events)?;
+                    }
+                    None => {
+                        let _ = send.send(transfer);
+                    }
+                }
                 return Ok(Reason::keyed("disconnect.transfer", lang));
             }
-            play::Clientbound::Disconnect(d) => return Ok(Reason::tag(&d.reason, lang)),
+            play::Clientbound::Disconnect(d) => {
+                // The disconnect is the last event the game sees on this
+                // connection. A closed bundle's events are still staged on
+                // `batch` until its final packet is handled, so publish them
+                // together with the disconnect here; the terminal return would
+                // otherwise drop them. Outside a bundle the disconnect stays
+                // the standalone event the session publishes after this
+                // returns.
+                let reason = Reason::tag(&d.reason, lang);
+                if let Some(mut events) = batch.take() {
+                    events.push(Event::Disconnected {
+                        reason: reason.text.clone(),
+                        key: reason.key.clone(),
+                        from_server: true,
+                        exception: None,
+                    });
+                    publish_bundle(send, events)?;
+                }
+                return Ok(reason);
+            }
             play::Clientbound::CustomPayload(p) if p.channel == "minecraft:brand" => {
-                receive_brand(&p, send);
+                // A brand packet inside a closed bundle belongs to the
+                // bundle's batch so it keeps its packet order; a brand outside
+                // a bundle is still published directly.
+                if batch.is_some() {
+                    if let Some(event) = brand_event(&p) {
+                        let _ = emit(send, &mut batch, event);
+                    }
+                } else {
+                    receive_brand(&p, send);
+                }
             }
             // A far tile, straight to the sampler waiting for it.
             play::Clientbound::CustomPayload(p) if p.channel == crate::lod_net::CHANNEL => {
@@ -1338,20 +2056,54 @@ fn receive_play(
                     payloads.clone(),
                     send.clone(),
                 );
-                if let Some(payload) = receive_application(
+                // A bundle owns its application payloads: a MAIN payload
+                // becomes the bundle's own `RawPayload` event, and what a
+                // NETWORK handler publishes on main is staged into the batch.
+                // Either way it travels inside `Event::Bundle`, in packet
+                // order, never as its own ingress item ahead of the bundle.
+                let staged = batch.is_some().then(|| Arc::new(Mutex::new(Vec::new())));
+                let delivered = match receive_application(
                     &endpoint,
                     horizon_protocol::payload_negotiation::Phase::Play,
                     payload,
                     send,
-                )? {
-                    deliver(
-                        send,
-                        lang,
-                        Event::Packet(Box::new(play::Clientbound::CustomPayload(payload))),
-                    )?;
+                    staged.as_ref(),
+                ) {
+                    Ok(delivered) => delivered,
+                    // The payload ends the connection. A closed bundle's
+                    // events before it are still staged on `batch`, so
+                    // publish them first, as the Transfer and Disconnect
+                    // arms do; the error return would otherwise drop them.
+                    Err(reason) => {
+                        if let Some(events) = batch.take()
+                            && !events.is_empty()
+                        {
+                            publish_bundle(send, events)?;
+                        }
+                        return Err(reason);
+                    }
+                };
+                if let Some(staged) = staged
+                    && let Some(batch) = batch.as_mut()
+                {
+                    batch.extend(std::mem::take(&mut *staged.lock().unwrap()));
+                }
+                if let Some(payload) = delivered.map(|payload| {
+                    Event::Packet(Box::new(play::Clientbound::CustomPayload(payload)))
+                }) {
+                    emit_waiting(send, lang, &mut batch, payload)?;
                 }
             }
-            other => deliver(send, lang, Event::Packet(Box::new(other)))?,
+            other => emit_waiting(send, lang, &mut batch, Event::Packet(Box::new(other)))?,
+        }
+        if batch_left > 0 {
+            batch_left -= 1;
+            if batch_left == 0 {
+                let events = batch.take().unwrap_or_default();
+                if !events.is_empty() {
+                    publish_bundle(send, events)?;
+                }
+            }
         }
     }
 }
@@ -1374,6 +2126,7 @@ fn publish_disconnect(send: &ingress::Producer<Event>, why: Reason, from_server:
         reason: why.text,
         key: why.key,
         from_server,
+        exception: why.exception,
     });
 }
 
@@ -1395,6 +2148,7 @@ fn receive_application(
     phase: horizon_protocol::payload_negotiation::Phase,
     payload: cfg::CustomPayload,
     send: &ingress::Producer<Event>,
+    bundle: Option<&Arc<Mutex<Vec<Event>>>>,
 ) -> Result<Option<cfg::CustomPayload>, Reason> {
     let classified =
         match crate::raw_payloads::Incoming::classify(endpoint.transport(), phase, payload) {
@@ -1424,11 +2178,33 @@ fn receive_application(
     match classified {
         crate::raw_payloads::Classified::Other(payload) => Ok(Some(payload)),
         crate::raw_payloads::Classified::Application(incoming) => {
-            crate::raw_payloads::dispatch(
-                incoming,
-                endpoint.clone(),
-                crate::raw_payloads::MainQueue::Client(send.clone()),
-            );
+            match bundle {
+                // A bundled MAIN handler is applied by the game inside the
+                // group; its payload event is the bundle's own, so the handler
+                // never runs on the network executor and never publishes on
+                // the ordinary stream.
+                Some(staged)
+                    if matches!(&incoming.body, crate::raw_payloads::Body::Payload(_))
+                        && incoming.receiver.thread == mod_api::HandlerThread::Main =>
+                {
+                    staged
+                        .lock()
+                        .unwrap()
+                        .push(Event::RawPayload(Box::new(incoming)));
+                }
+                // A NETWORK handler still runs on this executor, in sub-packet
+                // order, but everything it enqueues on main joins the bundle.
+                Some(staged) => crate::raw_payloads::dispatch(
+                    incoming,
+                    endpoint.clone(),
+                    crate::raw_payloads::MainQueue::client_bundled(send.clone(), staged.clone()),
+                ),
+                None => crate::raw_payloads::dispatch(
+                    incoming,
+                    endpoint.clone(),
+                    crate::raw_payloads::MainQueue::Client(send.clone()),
+                ),
+            }
             Ok(None)
         }
         // Raw channels are server-side: a client's table has none.
@@ -1461,7 +2237,7 @@ fn configure(
             Some(w) => p
                 .try_encode_with_payload_codecs(&payloads.local.codecs)
                 .and_then(|body| w.send(&body))
-                .map_err(|e| Reason::plain(connection_lost(e, lang))),
+                .map_err(|e| connection_lost(e, lang)),
             None => Err(Reason::plain("Disconnected")),
         }
     };
@@ -1491,19 +2267,13 @@ fn configure(
                    server_build: &Option<String>| {
         negotiation_refused(initial, server_build.as_deref(), &error.to_string())
     };
-    // With only engine declarations the client waits for the server's query, so a vanilla
-    // server is sent nothing new.
-    if payloads.local.has_mod_declarations()
-        && let Some(control) = negotiation.initial()
-    {
-        send_control(control, &mut build_sent)?;
-    }
+    // Wait for the server to initiate negotiation (either via a Query on horizon:payloads
+    // or by identifying itself as Horizon via minecraft:brand) so vanilla servers receive
+    // no unsolicited extension traffic.
     loop {
-        let (id, payload) = reader
-            .recv()
-            .map_err(|e| Reason::plain(connection_lost(e, lang)))?;
+        let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
         match cfg::Clientbound::decode_with_payload_codecs(id, &payload, &payloads.local.codecs)
-            .map_err(|e| Reason::plain(connection_lost(e, lang)))?
+            .map_err(|e| connection_lost(e, lang))?
         {
             cfg::Clientbound::KeepAlive(k) => reply(cfg::Serverbound::KeepAlive(k))?,
             cfg::Clientbound::CustomPayload(p) if p.channel == crate::build_mismatch::CHANNEL => {
@@ -1560,6 +2330,7 @@ fn configure(
                     horizon_protocol::payload_negotiation::Phase::Configuration,
                     p,
                     send,
+                    None,
                 )?
                 else {
                     continue;
@@ -1610,7 +2381,9 @@ fn configure(
             }
             cfg::Clientbound::RegistryData(mut r) => {
                 fill_known_entries(&mut r, resources.root());
-                registries.add(r);
+                registries
+                    .try_add(r)
+                    .map_err(|detail| Reason::peer_limit(lang, detail))?;
             }
             cfg::Clientbound::UpdateTags(t) => registries.add_tags(&t),
             cfg::Clientbound::CodeOfConduct(c) => {
@@ -1638,7 +2411,8 @@ fn configure(
                 }))?
             }
             cfg::Clientbound::StoreCookie(p) => {
-                cookies.lock().unwrap().insert(p.key, p.payload);
+                store_cookie(cookies, p.key, p.payload)
+                    .map_err(|detail| Reason::peer_limit(lang, detail))?;
             }
             cfg::Clientbound::ServerLinks(p) => {
                 let _ = send.send(Event::ServerLinks(p.links));
@@ -1680,6 +2454,8 @@ fn configure(
                 }
                 crate::datapack_net::finish_transfer().map_err(Reason::plain)?;
                 registries.custom_components = content_verified;
+                // A failed write keeps its exception for the disconnect report.
+                let mut lost = None;
                 payloads
                     .finish_configuration_with(|| {
                         let mut w = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1688,11 +2464,16 @@ fn configure(
                             horizon_protocol::payload_negotiation::Phase::Play,
                             &cfg::Serverbound::FinishConfiguration(Empty).encode(),
                         )
-                        .map_err(|e| connection_lost(e, lang))?;
+                        .map_err(|e| {
+                            let reason = connection_lost(e, lang);
+                            let text = reason.text.clone();
+                            lost = Some(reason);
+                            text
+                        })?;
                         configuring.store(false, Ordering::Release);
                         Ok(())
                     })
-                    .map_err(Reason::plain)?;
+                    .map_err(|text| lost.take().unwrap_or_else(|| Reason::plain(text)))?;
                 return Ok(registries);
             }
             _ => {}
@@ -1720,25 +2501,37 @@ fn negotiation_refused(initial: bool, server_build: Option<&str>, error: &str) -
         Some(text) => Reason {
             text: text.plain(),
             key: Some(crate::build_mismatch::KEY.to_owned()),
+            exception: None,
         },
         None => Reason::plain(error),
     }
 }
 
-#[horizon_mod_api_macros::replaceable]
-fn receive_brand(payload: &cfg::CustomPayload, send: &ingress::Producer<Event>) {
+/// The event a custom payload carries, or none for an unrelated or malformed
+/// payload. `receive_brand` publishes it directly; a closed bundle stages it
+/// with its other events instead.
+fn brand_event(payload: &cfg::CustomPayload) -> Option<Event> {
     if payload.channel == "minecraft:brand"
         && let Ok(brand) = horizon_protocol::buf::Reader::new(&payload.data).string(32767)
     {
-        let _ = send.send(Event::Brand(brand));
+        Some(Event::Brand(brand))
     } else if payload.channel == horizon_protocol::quiet::CHANNEL {
-        let _ = send.send(Event::QuietCommands);
+        Some(Event::QuietCommands)
     } else if payload.channel == horizon_protocol::custom_book::CHANNEL {
-        let _ = send.send(Event::CustomBooks);
+        Some(Event::CustomBooks)
     } else if payload.channel == crate::lod_net::CHANNEL
         && let Some(offer) = crate::lod_net::Offer::decode(&payload.data)
     {
-        let _ = send.send(Event::FarTerrain(offer));
+        Some(Event::FarTerrain(offer))
+    } else {
+        None
+    }
+}
+
+#[horizon_mod_api_macros::replaceable]
+fn receive_brand(payload: &cfg::CustomPayload, send: &ingress::Producer<Event>) {
+    if let Some(event) = brand_event(payload) {
+        let _ = send.send(event);
     }
 }
 
@@ -1871,14 +2664,16 @@ pub fn load_language(resources: &std::path::Path) -> Language {
 
 /// Ask a server for its status (ServerStatusPinger): MOTD, players and the
 /// round trip time in milliseconds.
-pub fn ping(address: &str, timeout: Duration) -> Result<(serde_json::Value, u128), String> {
+/// A host name that resolves to nothing fails with [`horizon_protocol::Error::is_unknown_host`].
+pub fn ping(
+    address: &str,
+    timeout: Duration,
+) -> Result<(serde_json::Value, u128), horizon_protocol::Error> {
     use horizon_protocol::packets::status;
-    let (host, port) = parse_address(address).ok_or("Invalid address")?;
-    let mut c = Connection::connect_server(&host, port, timeout).map_err(|e| e.to_string())?;
-    c.reader
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
-    let e = |e: horizon_protocol::Error| e.to_string();
+    let (host, port) =
+        parse_address(address).ok_or_else(|| horizon_protocol::Error::new("Invalid address"))?;
+    let mut c = Connection::connect_server(&host, port, timeout)?;
+    c.reader.set_read_timeout(Some(timeout))?;
     c.send(
         &handshake::Serverbound::Intention(handshake::Intention {
             protocol: PROTOCOL_VERSION,
@@ -1887,21 +2682,17 @@ pub fn ping(address: &str, timeout: Duration) -> Result<(serde_json::Value, u128
             intent: handshake::STATUS,
         })
         .encode(),
-    )
-    .map_err(e)?;
-    c.send(&status::Serverbound::StatusRequest(Empty).encode())
-        .map_err(e)?;
-    let (id, payload) = c.recv().map_err(e)?;
-    let json = match status::Clientbound::decode(id, &payload).map_err(e)? {
-        status::Clientbound::StatusResponse(s) => {
-            serde_json::from_str(&s.json).map_err(|e| e.to_string())?
-        }
-        _ => return Err("unexpected status reply".into()),
+    )?;
+    c.send(&status::Serverbound::StatusRequest(Empty).encode())?;
+    let (id, payload) = c.recv()?;
+    let json = match status::Clientbound::decode(id, &payload)? {
+        status::Clientbound::StatusResponse(s) => serde_json::from_str(&s.json)
+            .map_err(|e| horizon_protocol::Error::new(e.to_string()))?,
+        _ => return Err(horizon_protocol::Error::new("unexpected status reply")),
     };
     let start = std::time::Instant::now();
-    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())
-        .map_err(e)?;
-    let _ = c.recv().map_err(e)?;
+    c.send(&status::Serverbound::PingRequest(status::Ping { time: 1 }).encode())?;
+    let _ = c.recv()?;
     Ok((json, start.elapsed().as_millis()))
 }
 
@@ -2052,6 +2843,56 @@ mod tests {
         assert!(!super::older_servers_setting(Some(OsStr::new("0"))));
     }
 
+    #[test]
+    fn legacy_player_position_fallback_decodes_34_byte_payload_and_rejects_short() {
+        let mut w = horizon_protocol::buf::Writer::new();
+        w.f64(10.5);
+        w.f64(64.0);
+        w.f64(-22.25);
+        w.f32(90.0);
+        w.f32(-15.0);
+        w.u8(0b0000_0101); // relative X and Z
+        w.varint(42);
+        assert_eq!(w.data.len(), 34);
+
+        let pos = super::decode_legacy_player_position(&w.data).expect("34B 1.21.1 payload");
+        assert_eq!(pos.position, [10.5, 64.0, -22.25]);
+        assert_eq!(pos.delta, [0.0; 3]);
+        assert_eq!(pos.yaw, 90.0);
+        assert_eq!(pos.pitch, -15.0);
+        assert_eq!(pos.teleport, 42);
+        assert_eq!(pos.relatives, 0b0000_0101 | ((0b0000_0101 & 7) << 5));
+
+        assert!(super::decode_legacy_player_position(&[0u8; 10]).is_none());
+        let mut extra = w.data.clone();
+        extra.push(0);
+        assert!(super::decode_legacy_player_position(&extra).is_none());
+
+        // Coordinates whose IEEE-754 bytes start with >=0x80 (e.g. negative x) fail 26.3's
+        // leading VarInt decode with "VarInt too big", not "needed "; legacy fallback must
+        // still decode them when the negotiated server version is not Current.
+        let mut neg = horizon_protocol::buf::Writer::new();
+        neg.f64(-125_356.538_201_987_74);
+        neg.f64(64.0);
+        neg.f64(0.0);
+        neg.f32(0.0);
+        neg.f32(0.0);
+        neg.u8(0);
+        neg.varint(1);
+        assert_eq!(neg.data.len(), 34);
+        assert!(
+            play::Clientbound::decode_with_payload_codecs(
+                horizon_protocol::ids::play::clientbound::PLAYER_POSITION,
+                &neg.data,
+                &Default::default(),
+            )
+            .is_err()
+        );
+        let neg_pos =
+            super::decode_legacy_player_position(&neg.data).expect("negative x legacy 34B");
+        assert_eq!(neg_pos.position[0], -125_356.538_201_987_74);
+    }
+
     use super::*;
     use horizon_world::native_load_context::DataLoadOrigin;
 
@@ -2088,6 +2929,119 @@ mod tests {
             unavailable.key.as_deref(),
             false,
         ));
+    }
+
+    #[test]
+    fn rate_limit_waits_follow_the_header_then_give_up() {
+        let secs = |s: u64| Some(Duration::from_secs(s));
+        // The header's ask stands, clamped at both ends.
+        assert_eq!(next_rate_limit_wait(secs(30), 0), secs(30));
+        assert_eq!(
+            next_rate_limit_wait(secs(30), RATE_LIMIT_MAX_WAITS - 1),
+            secs(30)
+        );
+        assert_eq!(
+            next_rate_limit_wait(secs(0), 0),
+            Some(RATE_LIMIT_MIN_WAIT),
+            "a zero ask still waits a moment instead of spinning"
+        );
+        assert_eq!(
+            next_rate_limit_wait(secs(9999), 0),
+            Some(crate::auth::MAX_RETRY_AFTER)
+        );
+        // No readable header: the bounded back-off.
+        assert_eq!(next_rate_limit_wait(None, 0), secs(5));
+        assert_eq!(next_rate_limit_wait(None, 1), secs(10));
+        assert_eq!(next_rate_limit_wait(None, 2), secs(20));
+        // The waits used up: the 429 disconnect stands.
+        assert_eq!(next_rate_limit_wait(secs(30), RATE_LIMIT_MAX_WAITS), None);
+        assert_eq!(next_rate_limit_wait(None, RATE_LIMIT_MAX_WAITS), None);
+        assert_eq!(next_rate_limit_wait(None, 99), None);
+    }
+
+    #[test]
+    fn a_rate_limit_wait_ends_at_once_when_cancelled() {
+        let cancelled = AtomicBool::new(false);
+        let mut slept = Duration::ZERO;
+        let mut calls = 0;
+        let mut progress = Vec::new();
+        let result = wait_cancellable(
+            Duration::from_secs(30),
+            &cancelled,
+            |chunk| {
+                slept += chunk;
+                calls += 1;
+                if calls == 3 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            },
+            |remaining| progress.push(remaining),
+        );
+        assert_eq!(result, Err(()));
+        assert_eq!(
+            slept,
+            Duration::from_millis(300),
+            "three polls, not the wait"
+        );
+        assert_eq!(progress.first(), Some(&Duration::from_secs(30)));
+        assert!(
+            progress.windows(2).all(|w| w[0] > w[1]),
+            "the countdown decreases: {progress:?}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_wait_runs_to_the_end_without_a_cancel() {
+        let cancelled = AtomicBool::new(false);
+        let delay = Duration::from_millis(350);
+        let mut slept = Duration::ZERO;
+        let mut progress = Vec::new();
+        let result = wait_cancellable(
+            delay,
+            &cancelled,
+            |chunk| slept += chunk,
+            |remaining| progress.push(remaining),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(slept, delay);
+        assert_eq!(
+            progress,
+            [
+                Duration::from_millis(350),
+                Duration::from_millis(250),
+                Duration::from_millis(150),
+                Duration::from_millis(50),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cancelled_rate_limit_wait_never_sleeps_and_reports_aborted() {
+        let lang: Language = [(
+            "connect.aborted".to_owned(),
+            "Connection aborted".to_owned(),
+        )]
+        .into_iter()
+        .collect();
+        let (send, _events) = event_channel();
+        let cancelled = AtomicBool::new(true);
+        // wait_out_rate_limit sleeps for real, so a pre-set cancel must
+        // return before any sleep (and before any status) instead.
+        let reason =
+            wait_out_rate_limit(&lang, &send, Duration::from_secs(30), &cancelled).unwrap_err();
+        assert_eq!(reason.key.as_deref(), Some("connect.aborted"));
+        assert_eq!(reason.text, "Connection aborted");
+        let mut slept = false;
+        assert_eq!(
+            wait_cancellable(
+                Duration::from_secs(30),
+                &cancelled,
+                |_| slept = true,
+                |_| {}
+            ),
+            Err(())
+        );
+        assert!(!slept, "a cancel already standing sleeps nothing");
     }
 
     fn empty_item_data(name: &str) -> (PathBuf, Arc<ItemData>) {
@@ -2237,6 +3191,7 @@ mod tests {
                     horizon_protocol::payload_negotiation::Phase::Play,
                     attachment_sync(),
                     &send,
+                    None,
                 ),
                 Ok(None)
             ));
@@ -2337,10 +3292,137 @@ mod tests {
             horizon_protocol::payload_negotiation::Phase::Play,
             attachment_sync(),
             &send,
+            None,
         ) else {
             panic!("unnegotiated payload admitted from a server that answered");
         };
         assert!(error.text.contains("UnsupportedPeer"));
+    }
+
+    #[test]
+    fn configuration_holds_mod_payload_negotiation_until_server_initiates() {
+        use horizon_protocol::payload_negotiation::{
+            CHANNEL, Control, Flow, Manifest, Phase, RegistrationPhase,
+        };
+        let mut builder = Manifest::builder();
+        builder
+            .register(
+                RegistrationPhase::Play,
+                "test:mod_payload",
+                Flow::ToServer,
+                "1",
+                true,
+            )
+            .unwrap();
+        let manifest = builder.finish().unwrap();
+        let local = crate::raw_payloads::Local::for_manifest(manifest.clone());
+        assert!(local.has_mod_declarations());
+
+        let (root, data) = empty_item_data("hold-mod-payload-negotiation");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let shared_writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let client_writer = shared_writer.clone();
+        let payloads =
+            crate::raw_payloads::Transport::new(local, crate::raw_payloads::Side::Client);
+        let client_payloads = payloads.clone();
+        let thread = std::thread::spawn(move || {
+            let (send, _events) = event_channel();
+            configure(
+                &mut reader,
+                &client_writer,
+                &Arc::new(AtomicBool::new(true)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &data,
+                &client_payloads,
+                true,
+            )
+        });
+
+        let mut server = Connection::local(server);
+        server
+            .reader
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        // Before the server initiates negotiation, a Ping must be answered first
+        // with no unsolicited horizon:payloads or horizon:build packets ahead of it.
+        server
+            .send(&cfg::Clientbound::Ping(cfg::Ping { id: 42 }).encode())
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::Pong(cfg::Ping { id: 42 }),
+            "client sent negotiation traffic before the server initiated it"
+        );
+
+        // Once the server sends a Query, the client answers with its build and declarations.
+        server
+            .send(
+                &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                    channel: CHANNEL.into(),
+                    data: Control::Query.encode().unwrap(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::CustomPayload(cfg::CustomPayload {
+                channel: crate::build_mismatch::CHANNEL.into(),
+                data: crate::build_mismatch::encode(&crate::build_mismatch::this_build()),
+            })
+        );
+        let (id, body) = server.recv().unwrap();
+        match cfg::Serverbound::decode(id, &body).unwrap() {
+            cfg::Serverbound::CustomPayload(p) if p.channel == CHANNEL => {
+                assert_eq!(
+                    Control::decode(&p.data).unwrap(),
+                    Control::Offer(manifest.clone())
+                );
+            }
+            other => panic!("expected payload negotiation offer, got {other:?}"),
+        }
+
+        // Complete the exchange and finish configuration.
+        server
+            .send(
+                &cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                    channel: CHANNEL.into(),
+                    data: Control::Offer(manifest).encode().unwrap(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        server
+            .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
+            .unwrap();
+        let (id, body) = server.recv().unwrap();
+        assert_eq!(
+            cfg::Serverbound::decode(id, &body).unwrap(),
+            cfg::Serverbound::FinishConfiguration(Empty)
+        );
+
+        if let Err(error) = thread.join().unwrap() {
+            panic!("configuration failed: {}", error.text);
+        }
+        let epoch = payloads.epoch().unwrap();
+        assert!(!epoch.peer.silent());
+        assert_eq!(
+            epoch
+                .peer
+                .can_send(Phase::Play, &mod_api::PayloadId("test:mod_payload".into())),
+            Ok(())
+        );
+        drop(shared_writer);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2948,6 +4030,7 @@ mod tests {
                 &mut reader,
                 &Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
                 &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
                 &disconnect_language(),
                 &send,
                 &Cookies::default(),
@@ -2970,7 +4053,7 @@ mod tests {
     #[test]
     fn lost_connections_read_like_vanillas_disconnect_reasons() {
         let lang = disconnect_language();
-        let lost = |e| connection_lost(e, &lang);
+        let lost = |e| connection_lost(e, &lang).text;
         assert_eq!(lost(horizon_protocol::Error::timed_out()), "Timed out");
         assert_eq!(
             lost(horizon_protocol::Error::end_of_stream()),
@@ -2980,6 +4063,31 @@ mod tests {
             lost(horizon_protocol::Error::new("Bad VarInt")),
             "Internal Exception: Bad VarInt"
         );
+        // createDisconnectionInfo: only the exception leaves a report (#20925).
+        let exception = |e| connection_lost(e, &lang).exception;
+        assert_eq!(exception(horizon_protocol::Error::timed_out()), None);
+        assert_eq!(exception(horizon_protocol::Error::end_of_stream()), None);
+        assert_eq!(
+            exception(horizon_protocol::Error::new("Bad VarInt")).as_deref(),
+            Some("Bad VarInt")
+        );
+    }
+
+    #[test]
+    fn an_address_with_no_host_reads_unknown_host_in_the_players_language() {
+        let mut lang = disconnect_language();
+        lang.insert("disconnect.unknownHost".into(), "Hôte inconnu".into());
+        let unknown = horizon_protocol::Error::unknown_host(
+            "mc.example.invalid",
+            Some(&"Name or service not known"),
+        );
+        let reason = connect_failed(&unknown, &lang);
+        assert_eq!(reason.text, "Hôte inconnu");
+        assert_eq!(reason.key.as_deref(), Some("disconnect.unknownHost"));
+        let refused = horizon_protocol::Error::new("Connection refused: os error 111");
+        let reason = connect_failed(&refused, &lang);
+        assert_eq!(reason.text, "Connection refused: os error 111");
+        assert_eq!(reason.key, None);
     }
 
     /// arismoko/horizon#3716: a client asked about viewed levels answers in configuration, before its
@@ -3180,6 +4288,8 @@ mod tests {
                 payloads: crate::raw_payloads::Transport::empty(),
                 writer: writer.clone(),
                 configuring: Arc::new(AtomicBool::new(false)),
+                play_epoch: Arc::new(AtomicU64::new(0)),
+                client_play_epoch: Arc::new(AtomicU64::new(0)),
                 thread: Some(thread),
                 address: "local".into(),
                 name: "TestPlayer".into(),
@@ -3189,6 +4299,8 @@ mod tests {
                 far: Arc::default(),
                 recorder: Arc::new(Mutex::new(None)),
                 serial: next_serial(),
+                reached: Arc::default(),
+                cancelled: Arc::new(AtomicBool::new(false)),
             };
             let started = std::time::Instant::now();
             if explicit_disconnect {
@@ -3315,6 +4427,7 @@ mod tests {
                 &mut reader,
                 &thread_writer,
                 &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
                 &Language::new(),
                 &send,
                 &Cookies::default(),
@@ -3394,6 +4507,7 @@ mod tests {
                     &mut reader,
                     &thread_writer,
                     &thread_configuring,
+                    &Arc::new(AtomicU64::new(0)),
                     &Language::new(),
                     &send,
                     &Cookies::default(),
@@ -3593,6 +4707,8 @@ mod tests {
             payloads: crate::raw_payloads::Transport::empty(),
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
+            play_epoch: Arc::new(AtomicU64::new(0)),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -3602,6 +4718,8 @@ mod tests {
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             serial: next_serial(),
+            reached: Arc::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         let mut server = Connection::local(server);
         let payload = |size| {
@@ -3637,6 +4755,8 @@ mod tests {
             payloads: crate::raw_payloads::Transport::empty(),
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
+            play_epoch: Arc::new(AtomicU64::new(0)),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "Player".into(),
@@ -3646,10 +4766,13 @@ mod tests {
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             serial: next_serial(),
+            reached: Arc::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let (thread_writer, thread_configuring, thread_recorder) = (
+        let (thread_writer, thread_configuring, thread_play_epoch, thread_recorder) = (
             session.writer.clone(),
             session.configuring.clone(),
+            session.play_epoch.clone(),
             session.recorder.clone(),
         );
         let thread = std::thread::spawn(move || {
@@ -3657,6 +4780,7 @@ mod tests {
                 &mut reader,
                 &thread_writer,
                 &thread_configuring,
+                &thread_play_epoch,
                 &Language::new(),
                 &send,
                 &Cookies::default(),
@@ -3686,13 +4810,46 @@ mod tests {
             cfg::Serverbound::decode(id, &body).unwrap(),
             cfg::Serverbound::FinishConfiguration(Empty)
         );
-        // Back in play, the game's packets flow again.
+        // Before the game thread processes Event::Reconfigured, stale-epoch sends are still dropped.
+        session.send(tick_end.clone());
+        let deadline = std::time::Instant::now() + WAIT;
+        let mut reconfigured_epoch = None;
+        while std::time::Instant::now() < deadline {
+            for receipt in session.poll() {
+                let (event, _credit) = receipt.into_parts();
+                if let Event::Reconfigured(epoch, _) = event {
+                    reconfigured_epoch = Some(epoch);
+                }
+            }
+            if reconfigured_epoch.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.set_client_play_epoch(reconfigured_epoch.expect("expected Event::Reconfigured"));
+        // Back in play with the new epoch acknowledged, the game's packets flow again.
         session.send(tick_end.clone());
         let (id, body) = server.recv().unwrap();
         assert_eq!(play::Serverbound::decode(id, &body).unwrap(), tick_end);
         drop(session);
         assert!(thread.join().unwrap().is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_cookies_are_capped_by_count_and_bytes() {
+        let cookies = Cookies::default();
+        for i in 0..MAX_COOKIES {
+            store_cookie(&cookies, format!("proxy:k{i}"), vec![1]).unwrap();
+        }
+        assert!(store_cookie(&cookies, "proxy:extra".into(), vec![1]).is_err());
+        assert_eq!(cookies.lock().unwrap().len(), MAX_COOKIES);
+        // Replacing a kept key still works at the cap.
+        store_cookie(&cookies, "proxy:k0".into(), vec![2, 3]).unwrap();
+
+        let cookies = Cookies::default();
+        assert!(store_cookie(&cookies, "proxy:big".into(), vec![0; MAX_COOKIE_BYTES]).is_err());
+        assert!(cookies.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -3709,6 +4866,7 @@ mod tests {
                 &mut reader,
                 &thread_writer,
                 &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
                 &Language::new(),
                 &send,
                 &thread_cookies,
@@ -3939,6 +5097,8 @@ mod tests {
             payloads: crate::raw_payloads::Transport::empty(),
             writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
             configuring: Arc::new(AtomicBool::new(false)),
+            play_epoch: Arc::new(AtomicU64::new(0)),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
             thread: None,
             address: "local".into(),
             name: "StudioTester".into(),
@@ -3948,14 +5108,17 @@ mod tests {
             far: Arc::default(),
             recorder: Arc::new(Mutex::new(None)),
             serial: next_serial(),
+            reached: Arc::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         let recorder = TestRecorder::default();
         session.start_recording(recorder.clone(), |_| {});
         assert!(session.is_recording());
 
-        let (thread_writer, thread_configuring, thread_recorder) = (
+        let (thread_writer, thread_configuring, thread_play_epoch, thread_recorder) = (
             session.writer.clone(),
             session.configuring.clone(),
+            session.play_epoch.clone(),
             session.recorder.clone(),
         );
         let thread = std::thread::spawn(move || {
@@ -3963,6 +5126,7 @@ mod tests {
                 &mut reader,
                 &thread_writer,
                 &thread_configuring,
+                &thread_play_epoch,
                 &Language::new(),
                 &send,
                 &Cookies::default(),
@@ -3998,6 +5162,58 @@ mod tests {
         // The recorder is handed both; what a recording keeps is the recorder's choice.
         assert_eq!(recorder.decoded(), [pos_pkt, disc_pkt]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A recorder whose archive is done when the test says so.
+    struct SlowRecorder(std::sync::mpsc::Receiver<()>);
+    impl PacketRecorder for SlowRecorder {
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn received(&self, _packet: &play::Clientbound, _id: i32, _payload: &[u8]) {}
+        fn record_packet(&self, _id: i32, _payload: &[u8]) {}
+        fn status(&self) -> RecorderStatus {
+            RecorderStatus {
+                active: true,
+                path: PathBuf::from("slow.mcpr"),
+                elapsed: Duration::ZERO,
+                packet_count: 0,
+                bytes_written: 0,
+                error: None,
+            }
+        }
+        fn stop(self: Box<Self>) -> std::io::Result<PathBuf> {
+            let _ = self.0.recv();
+            Ok(PathBuf::from("slow.mcpr"))
+        }
+    }
+
+    #[test]
+    fn stopping_in_the_background_answers_before_the_archive_is_finished() {
+        let session = Session::replay("StudioTester");
+        assert!(session.stop_recording_in_background(|_| {}).is_none());
+        let (release, archive_wait) = std::sync::mpsc::channel();
+        let (finished, written) = std::sync::mpsc::channel();
+        session.start_recording(SlowRecorder(archive_wait), |_| {});
+
+        let status = session
+            .stop_recording_in_background(move |result| finished.send(result).unwrap())
+            .expect("a recording was running");
+        // The call is back while the archive is still being written.
+        assert_eq!(status.path, PathBuf::from("slow.mcpr"));
+        assert!(!session.is_recording());
+        assert!(
+            written.try_recv().is_err(),
+            "the archive is not finished yet"
+        );
+
+        release.send(()).unwrap();
+        let path = written
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the archive finishes in the background")
+            .unwrap();
+        assert_eq!(path, PathBuf::from("slow.mcpr"));
+        assert!(session.stop_recording_in_background(|_| {}).is_none());
     }
 
     #[test]
@@ -4088,5 +5304,747 @@ mod tests {
         assert!(reg.entries[2].data.is_none());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn a_bundle_is_dispatched_only_when_its_closing_delimiter_arrives() {
+        let (root, data) = empty_item_data("bundle");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping(7)).unwrap();
+        server.send(&ping(8)).unwrap();
+        // PacketBundlePacker holds the sub-packets until the closing delimiter.
+        let timeout = Duration::from_millis(200);
+        assert!(
+            events.recv_timeout_owned(timeout).is_err(),
+            "a bundled packet was handled before the bundle closed"
+        );
+        server.send(&delimiter).unwrap();
+        let timeout = Duration::from_secs(5);
+        let (event, _credit) = events.recv_timeout_owned(timeout).unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must be dispatched as one unit");
+        };
+        assert_eq!(bundle.len(), 2, "a bundle lost or gained a packet");
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        assert!(
+            matches!(&bundle[1], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+        );
+        assert!(
+            events.try_recv_owned().is_err(),
+            "the bundle was split across publications"
+        );
+        writer.lock().unwrap().take().unwrap().shutdown();
+        assert!(thread.join().unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_carries_a_brand_event_in_packet_order() {
+        let (root, data) = empty_item_data("bundle-brand");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+        let brand_payload = play::Clientbound::CustomPayload(cfg::CustomPayload {
+            channel: "minecraft:brand".into(),
+            data: brand(),
+        })
+        .encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping(7)).unwrap();
+        server.send(&brand_payload).unwrap();
+        server.send(&ping(8)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            events.take_turn().is_empty(),
+            "a bundled brand was published before the bundle closed"
+        );
+        server.send(&delimiter).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while events.stats().queued_items == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let turn = events.take_turn();
+        assert_eq!(turn.len(), 1, "the brand was published outside its bundle");
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must stay one polled unit");
+        };
+        assert_eq!(bundle.len(), 3, "the bundle lost or gained an event");
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        assert!(
+            matches!(&bundle[1], Event::Brand(brand) if brand.as_str() == "vanilla"),
+            "the brand is not in packet order inside the bundle"
+        );
+        assert!(
+            matches!(&bundle[2], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+        );
+        assert!(
+            events.take_turn().is_empty(),
+            "the brand was also published separately"
+        );
+        // A brand outside a bundle is still published directly.
+        server.send(&brand_payload).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while events.stats().queued_items == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let turn = events.take_turn();
+        assert_eq!(turn.len(), 1);
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        assert!(matches!(event, Event::Brand(brand) if brand == "vanilla"));
+        writer.lock().unwrap().take().unwrap().shutdown();
+        assert!(thread.join().unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_transfer_inside_a_closed_bundle_publishes_the_events_staged_before_it() {
+        let (root, data) = empty_item_data("bundle-transfer");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+        let transfer = play::Clientbound::Transfer(cfg::Transfer {
+            host: "example.net".into(),
+            port: 25566,
+        })
+        .encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping(7)).unwrap();
+        server.send(&ping(8)).unwrap();
+        server.send(&transfer).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(events.take_turn().is_empty(), "an open bundle was polled");
+        server.send(&delimiter).unwrap();
+        // The transfer is the terminal return. The events staged before it
+        // in the closed bundle must already be published when it happens.
+        assert!(thread.join().unwrap().is_ok());
+        let turn = events.take_turn();
+        assert_eq!(
+            turn.len(),
+            1,
+            "the transfer dropped the staged events instead of publishing them"
+        );
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must stay one polled unit");
+        };
+        assert_eq!(
+            bundle.len(),
+            3,
+            "the staged events or the transfer were lost"
+        );
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        assert!(
+            matches!(&bundle[1], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+        );
+        assert!(
+            matches!(&bundle[2], Event::Transfer { host, port: 25566 } if host == "example.net"),
+            "the transfer is not after the events it closed"
+        );
+        assert!(
+            events.take_turn().is_empty(),
+            "the transfer was also published separately"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_disconnect_inside_a_closed_bundle_publishes_the_events_staged_before_it() {
+        let (root, data) = empty_item_data("bundle-disconnect");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+        let disconnect = play::Clientbound::Disconnect(cfg::Disconnect {
+            reason: Tag::String("Closed by the server".into()),
+        })
+        .encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping(7)).unwrap();
+        server.send(&ping(8)).unwrap();
+        server.send(&disconnect).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(events.take_turn().is_empty(), "an open bundle was polled");
+        server.send(&delimiter).unwrap();
+        // The disconnect is the terminal return. The events staged before it
+        // in the closed bundle must already be published when it happens.
+        let Ok(reason) = thread.join().unwrap() else {
+            panic!("the server's disconnect was reported as an error");
+        };
+        assert_eq!(reason.text, "Closed by the server");
+        let turn = events.take_turn();
+        assert_eq!(
+            turn.len(),
+            1,
+            "the disconnect dropped the staged events instead of publishing them"
+        );
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must stay one polled unit");
+        };
+        assert_eq!(
+            bundle.len(),
+            3,
+            "the staged events or the disconnect were lost"
+        );
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        assert!(
+            matches!(&bundle[1], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+        );
+        assert!(
+            matches!(
+                &bundle[2],
+                Event::Disconnected { reason, key: None, from_server: true, .. }
+                    if reason == "Closed by the server"
+            ),
+            "the disconnect is not after the events it closed"
+        );
+        assert!(
+            events.take_turn().is_empty(),
+            "the disconnect was also published separately"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_payload_error_inside_a_closed_bundle_publishes_the_events_staged_before_it() {
+        let (root, data) = empty_item_data("bundle-payload-error");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = play::Clientbound::Ping(cfg::Ping { id: 7 }).encode();
+        // The negotiation channel with nothing negotiated: classification
+        // fails, which ends the connection.
+        let unnegotiated = play::Clientbound::CustomPayload(cfg::CustomPayload {
+            channel: horizon_protocol::payload_negotiation::CHANNEL.into(),
+            data: vec![0],
+        })
+        .encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping).unwrap();
+        server.send(&unnegotiated).unwrap();
+        server.send(&delimiter).unwrap();
+        assert!(
+            thread.join().unwrap().is_err(),
+            "an unnegotiated payload was admitted"
+        );
+        let turn = events.take_turn();
+        assert_eq!(
+            turn.len(),
+            1,
+            "the payload error dropped the staged events instead of publishing them"
+        );
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must stay one polled unit");
+        };
+        assert_eq!(bundle.len(), 1, "the staged ping was lost");
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundled_transfer_refused_by_ingress_is_not_a_successful_handoff() {
+        let (root, data) = empty_item_data("bundle-transfer-refused");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel();
+        // The connection may still receive the bundle after its game consumer
+        // has closed. Successful decoding does not mean the target was delivered.
+        drop(events);
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        server.send(&delimiter).unwrap();
+        server
+            .send(&play::Clientbound::Ping(cfg::Ping { id: 7 }).encode())
+            .unwrap();
+        server
+            .send(
+                &play::Clientbound::Transfer(cfg::Transfer {
+                    host: "example.net".into(),
+                    port: 25566,
+                })
+                .encode(),
+            )
+            .unwrap();
+        server.send(&delimiter).unwrap();
+        let Err(reason) = thread.join().unwrap() else {
+            panic!("a refused bundled transfer was reported as a successful handoff");
+        };
+        assert_eq!(reason.text, "Disconnected");
+        writer.lock().unwrap().take().unwrap().shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn poll_returns_a_whole_bundle_and_never_a_prefix() {
+        let (root, data) = empty_item_data("bundle-poll");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        let (send, events) = event_channel_with_capacity(1 << 20);
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+        server.send(&delimiter).unwrap();
+        server.send(&ping(7)).unwrap();
+        server.send(&ping(8)).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // `Session::poll` is `take_turn`: a bundle that is still open is not
+        // visible, and a closed one is never visible in parts.
+        assert!(events.take_turn().is_empty(), "an open bundle was polled");
+        server.send(&delimiter).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while events.stats().queued_items == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let turn = events.take_turn();
+        assert_eq!(turn.len(), 1, "poll returned a prefix of the bundle");
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        let Event::Bundle(bundle) = event else {
+            panic!("a closed bundle must be one polled unit");
+        };
+        assert_eq!(bundle.len(), 2);
+        assert!(
+            matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+        );
+        assert!(
+            matches!(&bundle[1], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+        );
+        // A packet outside delimiters is still its own polled event.
+        server.send(&ping(9)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while events.stats().queued_items == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let turn = events.take_turn();
+        assert_eq!(turn.len(), 1);
+        let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+        assert!(
+            matches!(event, Event::Packet(p) if *p == play::Clientbound::Ping(cfg::Ping { id: 9 }))
+        );
+        writer.lock().unwrap().take().unwrap().shutdown();
+        assert!(thread.join().unwrap().is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_over_the_ingress_budget_is_rejected() {
+        let (root, data) = empty_item_data("bundle-budget");
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (mut reader, writer) = Connection::local(client).split();
+        let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+        // A tiny budget keeps the test allocation small; the check itself is
+        // the production one, against the channel's capacity.
+        let (send, _events) = event_channel_with_capacity(4 << 10);
+        let thread_writer = writer.clone();
+        let thread = std::thread::spawn(move || {
+            receive_play(
+                &mut reader,
+                &thread_writer,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicU64::new(0)),
+                &Language::new(),
+                &send,
+                &Cookies::default(),
+                &crate::lod_net::Inbox::default(),
+                &data,
+                &Arc::new(Mutex::new(None)),
+                &crate::raw_payloads::Transport::empty(),
+            )
+        });
+        let mut server = Connection::local(server);
+        let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+        server.send(&delimiter).unwrap();
+        // Retained raw payload plus decoded packet exceeds the 4 KiB budget,
+        // long before the 4096-packet cap.
+        server
+            .send(
+                &play::Clientbound::CustomPayload(cfg::CustomPayload {
+                    channel: "horizon:test-large-bundle".into(),
+                    data: vec![0; 8 << 10],
+                })
+                .encode(),
+            )
+            .unwrap();
+        let Err(error) = thread.join().unwrap() else {
+            panic!("a bundle over the retained budget was accepted");
+        };
+        assert!(
+            error.text.contains("byte budget"),
+            "unexpected rejection reason: {}",
+            error.text
+        );
+        writer.lock().unwrap().take().unwrap().shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_bundle_owns_a_registered_application_payload() {
+        use crate::raw_payloads::test_support::{CLIENT_MAIN_CHANNEL, CLIENT_NETWORK_CHANNEL};
+        let (root, data) = empty_item_data("bundle-application");
+        crate::raw_payloads::test_support::with_client_peer(|payloads, main, network| {
+            let (client, server) = horizon_protocol::connection::Pipe::pair();
+            let (mut reader, writer) = Connection::local(client).split();
+            let writer = Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap())));
+            let (send, events) = event_channel();
+            let thread_writer = writer.clone();
+            let thread = std::thread::spawn(move || {
+                receive_play(
+                    &mut reader,
+                    &thread_writer,
+                    &Arc::new(AtomicBool::new(false)),
+                    &Arc::new(AtomicU64::new(0)),
+                    &Language::new(),
+                    &send,
+                    &Cookies::default(),
+                    &crate::lod_net::Inbox::default(),
+                    &data,
+                    &Arc::new(Mutex::new(None)),
+                    &payloads,
+                )
+            });
+            let mut server = Connection::local(server);
+            let delimiter = play::Clientbound::BundleDelimiter(Empty).encode();
+            let ping = |id| play::Clientbound::Ping(cfg::Ping { id }).encode();
+            let application = |channel: &str, byte: u8| {
+                play::Clientbound::CustomPayload(cfg::CustomPayload {
+                    channel: channel.into(),
+                    data: vec![byte],
+                })
+                .encode()
+            };
+            server.send(&delimiter).unwrap();
+            server.send(&ping(7)).unwrap();
+            server.send(&application(CLIENT_MAIN_CHANNEL, 1)).unwrap();
+            server
+                .send(&application(CLIENT_NETWORK_CHANNEL, 2))
+                .unwrap();
+            server
+                .send(&application(CLIENT_NETWORK_CHANNEL, 3))
+                .unwrap();
+            server.send(&ping(8)).unwrap();
+            // An open bundle neither runs a registered handler nor publishes.
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(events.take_turn().is_empty(), "an open bundle was polled");
+            assert!(
+                network.calls().is_empty(),
+                "a bundled handler ran before the closing delimiter"
+            );
+            assert!(
+                main.calls().is_empty(),
+                "a bundled MAIN handler ran on the network thread"
+            );
+            server.send(&delimiter).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while events.stats().queued_items == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // No `Event::RawPayload` was published on its own: the closed bundle
+            // is the only receipt, and it carries the payload in packet order.
+            let turn = events.take_turn();
+            assert_eq!(
+                turn.len(),
+                1,
+                "an application payload was published outside its bundle"
+            );
+            let (event, _credit) = turn.into_iter().next().unwrap().into_parts();
+            let Event::Bundle(bundle) = event else {
+                panic!("a closed bundle must stay one polled unit");
+            };
+            assert_eq!(bundle.len(), 3, "the bundle lost or gained an event");
+            assert!(
+                matches!(&bundle[0], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 7 }))
+            );
+            assert!(
+                matches!(&bundle[1], Event::RawPayload(incoming) if incoming.id.0 == CLIENT_MAIN_CHANNEL),
+                "the registered payload is not owned by the bundle"
+            );
+            assert!(
+                matches!(&bundle[2], Event::Packet(p) if **p == play::Clientbound::Ping(cfg::Ping { id: 8 }))
+            );
+            // The NETWORK handlers ran in bundle order, inside the group.
+            assert_eq!(network.calls(), vec![2, 3]);
+            // A MAIN handler executes only when the game applies the payload.
+            assert!(main.calls().is_empty());
+            assert!(
+                events.take_turn().is_empty(),
+                "the payload was also published separately"
+            );
+            writer.lock().unwrap().take().unwrap().shutdown();
+            assert!(thread.join().unwrap().is_err());
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    /// The disconnect screen's title reads how far the connection got (#20899): an address
+    /// that never opens ends in `ConnectScreen`'s connect thread, a login kick in
+    /// `ClientHandshakePacketListenerImpl.onDisconnect`, and a kick in configuration, after
+    /// `handleLoginFinished`, in `ClientCommonPacketListenerImpl`.
+    #[test]
+    fn a_session_reports_how_far_it_got_before_it_ended() {
+        let (root, data) = empty_item_data("reached");
+        let ended = |session: &Session| loop {
+            let receipt = session
+                .events
+                .recv_timeout_owned(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("the session did not end"));
+            if let Event::Disconnected { .. } = receipt.into_parts().0 {
+                break session.reached();
+            }
+        };
+        let lang = Arc::new(Language::new());
+        let unparsable = Session::connect(
+            "",
+            "Probe",
+            None,
+            cfg::ClientInformation::new(2),
+            lang.clone(),
+            Arc::clone(&data),
+        );
+        assert_eq!(ended(&unparsable), Reached::Connecting);
+        let login = |finish: bool| {
+            let (client, server) = horizon_protocol::connection::Pipe::pair();
+            let session = Session::connect_local(
+                client,
+                "Probe",
+                None,
+                cfg::ClientInformation::new(2),
+                lang.clone(),
+                Arc::clone(&data),
+            );
+            let mut server = Connection::local(server);
+            server.recv().unwrap(); // the handshake
+            server.recv().unwrap(); // the login hello
+            if finish {
+                server
+                    .send(
+                        &login::Clientbound::LoginFinished(login::LoginFinished {
+                            profile: login::GameProfile {
+                                uuid: 1,
+                                name: "Probe".into(),
+                                properties: vec![],
+                            },
+                            session: 1,
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+                server.recv().unwrap(); // LoginAcknowledged
+                server
+                    .send(
+                        &cfg::Clientbound::Disconnect(cfg::Disconnect {
+                            reason: Tag::String("Not now".into()),
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+            } else {
+                server
+                    .send(
+                        &login::Clientbound::Disconnect(login::Disconnect {
+                            reason_json: r#"{"text":"Not white-listed"}"#.into(),
+                        })
+                        .encode(),
+                    )
+                    .unwrap();
+            }
+            let reached = ended(&session);
+            drop(server);
+            reached
+        };
+        assert_eq!(login(false), Reached::Login);
+        assert_eq!(login(true), Reached::LoggedIn);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_play_epoch_drops_send_and_current_epoch_proceeds() {
+        let (client, server) = horizon_protocol::connection::Pipe::pair();
+        let (_, writer) = Connection::local(client).split();
+        let (_, events) = event_channel();
+        let session = Session {
+            events,
+            payload_events: event_channel().0,
+            payloads: crate::raw_payloads::Transport::empty(),
+            writer: Arc::new(Mutex::new(Some(QueuedWriter::new(writer).unwrap()))),
+            configuring: Arc::new(AtomicBool::new(false)),
+            play_epoch: Arc::new(AtomicU64::new(0)),
+            client_play_epoch: Arc::new(AtomicU64::new(0)),
+            thread: None,
+            address: "local".into(),
+            name: "Player".into(),
+            counters: Arc::new(Mutex::new(None)),
+            cookies: Cookies::default(),
+            debug: false,
+            far: Arc::default(),
+            recorder: Arc::new(Mutex::new(None)),
+            serial: next_serial(),
+            reached: Arc::default(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut server = Connection::local(server);
+        let tick_end = play::Serverbound::ClientTickEnd(Empty);
+        let stale_ping =
+            play::Serverbound::PingRequest(horizon_protocol::packets::status::Ping { time: 99 });
+
+        // Initial epoch 0 matches on both sides: send proceeds.
+        session.send(tick_end.clone());
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(play::Serverbound::decode(id, &bytes).unwrap(), tick_end);
+
+        // Network thread advanced play_epoch to 1; game thread has not yet processed Reconfigured.
+        session.play_epoch.store(1, Ordering::Release);
+        session.send(stale_ping);
+
+        // Once game thread updates client_play_epoch to 1, sends proceed and stale_ping was dropped.
+        session.set_client_play_epoch(1);
+        session.send(tick_end.clone());
+        let (id, bytes) = server.recv().unwrap();
+        assert_eq!(play::Serverbound::decode(id, &bytes).unwrap(), tick_end);
     }
 }

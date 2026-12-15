@@ -81,6 +81,10 @@ refused with `InvalidRequest`, and nothing is created. The call answers a code (
 the calling mod's own declaration grants it, and the question names that mod; a request whose caller is unidentified is
 refused with `NotPermitted`. Creating a world, and level create, unload or delete, are not part of it.
 
+The same declaration lets a mod that draws its own title main page join a server from it: `request_title(Connect(address))`
+joins as Direct Connection's Join does. The page's other requests (`WorldList`, `CreateWorld`, `ServerList`, `Options`,
+`Mods`, `Quit`, `MainPage`) are what any player can click on the title and need no permission. The call answers `NativeTitleResult`.
+
 Set `level_reset` in the `[native]` section (default off) to let the mod regenerate the Overworld, the Nether and the End
 with `RuntimeLevels::reset_vanilla`:
 
@@ -90,6 +94,15 @@ level_reset = true
 ```
 
 Without it, `reset_vanilla` is refused with `NotPermitted`, whatever other mods declare.
+
+Set `http` in the `[native]` section (default off) to let the mod fetch URLs with `host.http_get`. It is half of the
+permission: the server admin's `[mod_http.<mod id>] hosts` in `server.toml` must also list each host, and by default none
+does. See [HTTP requests](../how-to/world/http-requests.md).
+
+```toml
+[native]
+http = true
+```
 
 A wasm mod adds `[wasm]` instead, written by `cargo horizon-mod build --wasm`
 ([Building to `mod.wasm`](../how-to/wasm-mods.md)):
@@ -139,6 +152,19 @@ checks, or manufacture a missing library. Physical libraries still resolve depen
 or refuse by name. Content constraints do not require an API package.
 See [Dependencies between mods](../concepts/dependencies.md).
 
+Native mods can request Cargo features from native API libraries in the detailed dependency
+form. The library defines them in its own Cargo.toml.
+
+```toml
+[dependencies]
+physics = { version = "^1", features = ["dim3", "f32"], default-features = false }
+```
+
+Cargo combines feature requests from the active dependents. Each dependency enables the
+library's defaults unless it sets `default-features = false`. One dependent can still enable
+defaults when another opts out. Feature selections affect the native build's identity.
+SDK and game crates keep their pinned feature sets.
+
 Top-level `[properties]` holds free-form values other mods read: strings, integers, floats and booleans only,
 at most 64 keys and 8 KiB (keys and strings by length, 8 bytes per number, 1 per boolean); a table, an array
 or a larger table refuses the package. A mod reads any loaded package's manifest through
@@ -151,6 +177,18 @@ These are all original declarations, including inactive sides, not the effective
 graph. `LoadBefore` is ordering-only: its version `*` is a marker, order is `Before` and side
 is `Both`, not an API library declaration. The metadata is the same on client and server (NeoForge's
 `ModContainer.getModInfo`, `IModInfo` and `getModProperties`).
+
+A port of a Java mod records the mod it came from as top-level `ported_from`, so its licence travels with the port
+([Porting Java modpacks](https://github.com/horizon-rust/horizon/blob/main/docs/modpacks.md#licences)):
+
+```toml
+ported_from = { id = "totemcounter", version = "1.14.0+mc26.3-fabric", license = "MIT", url = "https://modrinth.com/mod/totemcounter" }
+```
+
+`id` is the original's mod id (`fabric.mod.json` `id`, `mods.toml` `modId`), `license` an SPDX id or the original's
+own licence string; `id`, `version` and `license` are not empty and at most 256 bytes each. `url` is the original's
+page, an `http://` or `https://` link of at most 2048 characters. All four are required, and an unknown key inside
+the table refuses the manifest. Launchers older than this key refuse a manifest that carries it.
 
 Load rules name other mods without linking against them (NeoForge's `INCOMPATIBLE`, `DISCOURAGED` and
 `ordering = "BEFORE"`). The game checks them alongside ordinary dependencies for the selected content and loaded code:
@@ -212,10 +250,56 @@ earlier recipe at the same id. A jar may use any namespace. Only its passive
 `assets/` and `data/` participate: Java classes and the jar's own pack metadata are
 not loaded.
 
+**Taking part of a jar.** A `[[jar]]` table may add `take`, a list of path prefixes, to layer only those
+files of the jar:
+
+```toml
+[[jar]]
+id = "original_mod"
+version = "6.0.10"
+sha512 = "…"
+take = ["assets/original_mod", "assets/minecraft/atlases"]
+```
+
+Without `take` the whole jar is layered. With it, only files at or under one of its entries reach the
+asset pack and the data pack; the rest of the jar (another version's `data/`, foreign namespaces) never
+loads. Entries are compared case-sensitively and whole segment by whole segment, so `assets/create` keeps
+`assets/create/lang/en_us.json` but not `assets/create_extra/`. Each entry starts with `assets/` or `data/`,
+names at least a namespace, and may go deeper, down to a single file. The manifest is refused for an empty
+list, a leading, trailing or doubled `/`, a `.` or `..` segment, `\`, a glob character (`*`, `?`, `[`, `]`,
+`{`, `}`), a repeated entry or one another entry already covers. There are no globs and no excludes.
+`use-jar --take` also refuses an entry that matches no file in the jar; the game, which trusts the hash,
+only logs one. Two mods listing the same file each layer their own `take`.
+
+**Client-only jars.** A jar whose `take` names no `data/` prefix is needed on clients only. Dedicated
+servers, `--headless` runs (headless game tests among them) and the launcher's `server`, the server export
+and their `--allow-jar-downloads` paths leave it out: they never fetch, open or name it in an error. A
+client still refuses to load without it. A jar without `take`, or with any `data/` entry, is needed on both
+sides. A file shared by several mods is client-only only when every owner's `take` leaves out `data/`. There
+is no separate side key.
+
+**A file Modrinth does not carry.** The launcher looks a jar up on Modrinth by its SHA-512; a file Modrinth
+does not index (a CurseForge jar, whose lookup needs an API key but whose CDN address a pack manifest already
+states) names that address instead:
+
+```toml
+[[jar]]
+id = "original_mod"
+version = "6.0.10"
+sha512 = "…"
+url = "https://edge.forgecdn.net/files/1234/567/original_mod-6.0.10.jar"
+```
+
+The scheme must be `https`, with no port and no user info; the manifest is refused otherwise. This keeps the
+address a plain file on a web server, not a request into whatever runs on the player's machine — it does not
+restrict which host, so a manifest may name any host it likes; the SHA-512 is what decides which bytes are kept. The address is not part of the file's identity: two mods listing the
+same `sha512` need not agree on it, and the first owner that names one supplies it for every owner.
+`cargo horizon-mod use-jar --url <https://…>` records it.
+
 Original jars stay in `<game home>/jars/<sha512>.jar`; no bytes are copied into a
 mod. The launcher checks and supplies exact files, and the existing ZIP readers
 write only the decoded resource cache. The complete ordered reference list,
-including version, contributes to the composed root's stamp, so changing it
+including version and `take`, contributes to the composed root's stamp, so changing it
 rebuilds on the next resource load. Server `/reload` uses the accepted inputs of
 that composed root, not another package scan.
 
@@ -226,7 +310,16 @@ requirement fails as a whole; it never publishes code without the matching data.
 A missing input during `/reload` reports the typed failure to the command source
 and keeps the previous data and composed root. Content-only mods have no code to
 strand: each whole mod can instead be refused, with the reason in its Mods screen panel, including
-every owner of a shared missing file. The game never downloads jars.
+every owner of a shared missing file.
+
+**When the launcher fetches.** The launcher fetches every jar the cache does not hold: one whose table names a
+`url` from that address, the rest from Modrinth by SHA-512. The player is asked before the first download, so a
+fetch never happens behind their back. Each file is written beside its destination and renamed only once its
+SHA-512 matches, nothing larger than 512 MiB is kept, and a transfer that takes longer than 15 minutes is
+abandoned. A pinned address allows its own host and no other: a redirect to a different host, to plain `http`
+or to a port is refused before it is contacted. The game itself never downloads, so a jar
+that cannot be fetched stays missing: the refusal above names it, the content mod owning it is refused, and the
+game goes on without it with the reason in its Mods screen panel.
 
 ## Source paths
 
@@ -252,7 +345,7 @@ the mod list. The scaffold does not create a default icon.
 | What | Limit |
 | --- | --- |
 | A registry file, as downloaded | 64 MiB |
-| Selected native source files, excluding the manifest, icon and resources | 511 files, 64 MiB unpacked in total |
+| Selected native source files, excluding the manifest, icon and resources | 65,536 files, 64 MiB unpacked in total |
 | Content files | 65,536 files, 16 MiB each, 512 MiB in total |
 | `horizon-mod.toml` | 32 MiB |
 | `icon.png` | 256 KiB encoded, 512 × 512 pixels |
