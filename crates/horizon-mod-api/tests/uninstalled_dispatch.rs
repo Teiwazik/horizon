@@ -1,4 +1,5 @@
 //! Intentionally uninitialized dispatch belongs in its own process, not the lib tests.
+
 use mod_api::__private::game::RegistrationContextNew;
 
 #[test]

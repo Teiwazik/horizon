@@ -71,6 +71,9 @@ impl OrderedTicks {
 /// The batches of the other kinds, in the order they tick.
 #[derive(Clone, Copy)]
 pub(super) enum Batch {
+    /// The stands tick at this batch, except the ones an earlier shulker
+    /// can reach, which tick after the mobs instead, behind its lid push
+    /// (`late_armor_stand_joins` in `tick_world`).
     ArmorStands,
     Boats,
     Carts,
@@ -454,6 +457,10 @@ impl Game<'_> {
                 self.non_living_fall_on(id, position, bounds, fall);
                 self.post_landing_event(position, bounds, false);
             }
+            fall = 0.0;
+        }
+        // applyEffectsFromBlocks runs after checkFallDamage: a bubble column resets the fall.
+        if step.reset_fall {
             fall = 0.0;
         }
         self.orbs[i].fall_distance = fall;

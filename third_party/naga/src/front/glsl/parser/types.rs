@@ -1,4 +1,4 @@
-use alloc::{vec, vec::Vec};
+use alloc::{format, vec, vec::Vec};
 use core::num::NonZeroU32;
 
 use crate::{
@@ -10,6 +10,7 @@ use crate::{
         token::{Token, TokenValue},
         Error, ErrorKind, Frontend, Result,
     },
+    proc::{LayoutError, LayoutErrorInner},
     AddressSpace, ArraySize, Handle, Span, Type, TypeInner,
 };
 
@@ -23,8 +24,32 @@ impl ParsingContext<'_> {
         span: &mut Span,
         ty: &mut Handle<Type>,
     ) -> Result<()> {
-        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {}
+        // Each dimension nests the type one level deeper, and entry-point inputs and outputs
+        // are flattened by walking it recursively: each is a nesting step. A declarator's
+        // specifiers add to those its type already has, so the whole rank is counted.
+        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {
+            let mut nesting = frontend.nesting;
+            let mut inner = *ty;
+            while let TypeInner::Array { base, .. } = ctx.module.types[inner].inner {
+                nesting = nesting.descend(*span)?;
+                inner = base;
+            }
+        }
         Ok(())
+    }
+
+    /// Maps a layout failure to a translation error at `meta`, following the
+    /// WGSL frontend: a type past the size limit is `TypeTooLarge`. Any other
+    /// layout failure is an internal inconsistency the frontend should not
+    /// produce, but is still reported rather than panicking on shader input.
+    fn layout_error(err: LayoutError, meta: Span) -> Error {
+        Error {
+            kind: match err.inner {
+                LayoutErrorInner::TooLarge => ErrorKind::TypeTooLarge,
+                _ => ErrorKind::SemanticError(format!("{err}").into()),
+            },
+            meta,
+        }
     }
 
     /// Implementation of [`Self::parse_array_specifier`] for a single array_specifier
@@ -54,7 +79,10 @@ impl ParsingContext<'_> {
                 ArraySize::Constant(size)
             };
 
-            frontend.layouter.update(ctx.module.to_ctx()).unwrap();
+            frontend
+                .layouter
+                .update(ctx.module.to_ctx())
+                .map_err(|err| Self::layout_error(err, *span))?;
             let stride = frontend.layouter[*ty].to_stride();
             *ty = ctx.module.types.insert(
                 Type {
@@ -67,6 +95,13 @@ impl ParsingContext<'_> {
                 },
                 *span,
             );
+            // Lay out the array just inserted so a declaration past the size
+            // limit is refused here, at its own span, rather than panicking
+            // (or worse) when a later declaration lays it out.
+            frontend
+                .layouter
+                .update(ctx.module.to_ctx())
+                .map_err(|err| Self::layout_error(err, *span))?;
 
             Ok(true)
         } else {

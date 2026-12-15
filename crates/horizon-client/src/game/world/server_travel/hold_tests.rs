@@ -9,7 +9,7 @@ use horizon_core::geometry::Vec3;
 use horizon_protocol::packets::configuration::ClientInformation;
 use std::sync::{Arc, atomic::AtomicI32, mpsc};
 
-const CONN: u32 = 7;
+pub(super) const CONN: u32 = 7;
 const FAR: f64 = 96_000.5;
 
 fn light(game: &mut Game<'_>, around: i32) {
@@ -22,7 +22,7 @@ fn light(game: &mut Game<'_>, around: i32) {
 }
 
 /// A server with one guest standing on lit land at the origin.
-fn server<'a>(
+pub(super) fn server<'a>(
     resources: &'a mut Option<Arc<crate::game::Resources>>,
 ) -> (Game<'a>, mpsc::Receiver<Out>) {
     let mut game = crate::game::game_tests::tests::server_game(resources);
@@ -238,9 +238,11 @@ fn a_command_arrival_holds_movement_until_lit_then_ticks_damage_again() {
     game.level_teleports.push(LevelTeleport {
         conn: CONN,
         dim: game.dim,
+        from: None,
         at,
         rotation: None,
         vehicle: None,
+        hurt: None,
     });
     game.run_level_teleports();
     game.tick_server_travel();
@@ -309,6 +311,66 @@ fn a_command_arrival_holds_movement_until_lit_then_ticks_damage_again() {
 
 #[test]
 #[ignore = "daily"]
+fn a_cross_level_tp_stops_the_item_in_use() {
+    use super::LevelTeleport;
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    // A use in progress (`LivingEntity.useItem`): the guest is eating.
+    assert_eq!(
+        game.as_guest(CONN, |g| {
+            g.using = Some((0, 0));
+            g.using.is_some()
+        }),
+        Some(true)
+    );
+    // A command that sends them into another level: `ServerPlayer.teleport`'s
+    // cross-dimension branch, after `triggerDimensionChangeTriggers`.
+    game.level_teleports.push(LevelTeleport {
+        conn: CONN,
+        dim: crate::game::Dim::Nether,
+        from: None,
+        at: [8.5, 64.0, 8.5],
+        rotation: None,
+        vehicle: None,
+        hurt: None,
+    });
+    game.run_level_teleports();
+    assert!(
+        game.as_guest(CONN, |g| g.using.is_none()).unwrap_or(false),
+        "the use ends with the dimension change"
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_cross_level_tp_wakes_the_sleeper_it_moves() {
+    use super::LevelTeleport;
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    // Asleep in a bed: `ServerPlayer.teleportTo`'s `stopSleepInBed(true, true)`.
+    game.lan.as_mut().unwrap().hub.guests.update(0, |g| {
+        g.bed = Some([4, 100, 4]);
+        g.sleeping = true;
+        g.sleep_timer = 100;
+    });
+    game.level_teleports.push(LevelTeleport {
+        conn: CONN,
+        dim: crate::game::Dim::Nether,
+        from: None,
+        at: [8.5, 64.0, 8.5],
+        rotation: None,
+        vehicle: None,
+        hurt: None,
+    });
+    game.run_level_teleports();
+    let g = &game.lan.as_ref().unwrap().hub.guests[0];
+    assert_eq!(g.bed, None, "the sleeper is out of bed");
+    assert!(!g.sleeping, "and not asleep any more");
+    assert_eq!(g.sleep_timer, 0, "a forceful wake-up leaves no fade");
+}
+
+#[test]
+#[ignore = "daily"]
 fn respawn_arrivals_hold_movement_then_resume_damage_and_pickups() {
     use horizon_client::items::ItemStack;
     use horizon_client::lan::guest::InboxItem;
@@ -317,7 +379,6 @@ fn respawn_arrivals_hold_movement_then_resume_damage_and_pickups() {
     for personal in [false, true] {
         let mut resources = None;
         let (mut game, _rx) = server(&mut resources);
-        game.options.dedicated = Some(Vec::new());
         let pos = [FAR as i32, 150, FAR as i32];
         let chunk = pos[0] >> 4;
         game.level.world_spawn = Some(pos);
@@ -445,4 +506,247 @@ fn a_world_spawn_search_keeps_movement_held_between_candidate_chunks() {
     game.tick_server_travel();
     assert!(!game.on_server_trip(CONN));
     assert!(!landing(game.lan.as_ref().unwrap()));
+}
+
+/// The wake and the level opening run mod listeners, and one may remove a fake
+/// player (`player.remove_fake`): the guest a command moves is found again
+/// after them, so the teleport moves the sleeper and not whoever took its
+/// index, and a connection that left is skipped instead of read.
+#[test]
+#[ignore = "daily"]
+fn a_cross_level_tp_finds_the_sleeper_again_after_a_listener_removes_a_fake() {
+    use super::LevelTeleport;
+    use mod_api::{Hooks, ModEntry, PlayerBedLeaveEvent, PlayerRef, ServerHost};
+    use std::sync::{Arc, Mutex};
+
+    /// The fake the listener removes, once the test has made it.
+    struct Removes(Arc<Mutex<Option<PlayerRef>>>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Removes {
+        fn player_bed_leave(
+            &self,
+            host: &mut dyn ServerHost,
+            _event: &mut PlayerBedLeaveEvent<'_>,
+        ) {
+            if let Some(fake) = *self.0.lock().unwrap() {
+                fake.remove_fake(host);
+            }
+        }
+    }
+    let fake = Arc::new(Mutex::new(None));
+    let mods: mod_api::Mods =
+        vec![ModEntry::new("removes", Box::new(Removes(fake.clone())))].into();
+    mod_platform::testing::with_mods(mods, || {
+        let mut resources = None;
+        let (mut game, _rx) = server(&mut resources);
+        // A fake player standing before the sleeper in the guest list, so that
+        // removing it moves the sleeper's index.
+        let level = game.level(game.dim.id()).unwrap();
+        let made = game.fake_player(level, 1234, "machine").unwrap();
+        game.lan.as_mut().unwrap().hub.guests.swap(0, 1);
+        *fake.lock().unwrap() = Some(made);
+        game.lan.as_mut().unwrap().hub.guests.update(1, |g| {
+            g.bed = Some([4, 100, 4]);
+            g.sleeping = true;
+            g.sleep_timer = 100;
+        });
+        game.level_teleports.push(LevelTeleport {
+            conn: CONN,
+            dim: crate::game::Dim::Nether,
+            from: None,
+            at: [8.5, 64.0, 8.5],
+            rotation: None,
+            vehicle: None,
+            hurt: None,
+        });
+        game.run_level_teleports();
+        let guests = &game.lan.as_ref().unwrap().hub.guests;
+        assert!(
+            guests.iter().all(|g| g.uuid != 1234),
+            "the listener's fake is gone"
+        );
+        let sleeper = guests
+            .iter()
+            .find(|g| g.conn == CONN)
+            .expect("the sleeper is still a guest");
+        assert_eq!(
+            sleeper.dimension,
+            crate::game::Dim::Nether.id(),
+            "the sleeper is the one the command moved"
+        );
+        assert_eq!(sleeper.position, [8.5, 64.0, 8.5]);
+    });
+}
+
+/// A death with no respawn block, no world spawn and no spawn of its own lands at the one
+/// shared fallback (`fallback_spawn`, the End exit's helper), not a second default:
+/// the origin column at sea level.
+#[test]
+#[ignore = "daily"]
+fn a_respawn_with_nothing_set_lands_at_the_shared_fallback() {
+    use super::RespawnConfig;
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    game.level.world_spawn = None;
+    game.spawn = None;
+    let missing = RespawnConfig {
+        dim: crate::game::Dim::Overworld,
+        pos: [0, 0, 0],
+        yaw: 0.0,
+        pitch: 0.0,
+        forced: false,
+    };
+    game.respawn_at_world_spawn(CONN, missing);
+    let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+    assert_eq!(guest.position, [0.5, 64.0, 0.5]);
+}
+
+/// A level with no Nether portal, End portal or End gateway state in any palette passes its idle guests by without a
+/// look, and a portal block written in it is seen at the next tick, when the guests are looked at again; the guest's
+/// portal state is the same either way.
+#[test]
+#[ignore = "daily"]
+fn a_level_without_portal_blocks_passes_idle_guests_by_and_sees_a_portal_written() {
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    let state = |game: &Game<'_>| {
+        let host = game.lan.as_ref().unwrap();
+        (
+            host.play
+                .get(&CONN)
+                .map(|p| (p.portal.cooldown, p.portal.process.is_some())),
+            game.on_server_trip(CONN),
+        )
+    };
+    super::TRAVEL_SKIPPED.set(0);
+    game.tick_server_travel();
+    assert_eq!(
+        super::TRAVEL_SKIPPED.get(),
+        1,
+        "an idle guest in a level with no portal is passed by"
+    );
+    assert_eq!(
+        state(&game),
+        (Some((0, false)), false),
+        "and nothing happens to it"
+    );
+    // A portal block where the guest stands: its palette holds a portal state now, so the guest is looked at again.
+    let portal = game
+        .pack
+        .assets
+        .registry
+        .default_state("minecraft:nether_portal")
+        .unwrap();
+    game.world.set(0, 100, 0, portal).unwrap();
+    super::TRAVEL_SKIPPED.set(0);
+    game.tick_server_travel();
+    assert_eq!(
+        super::TRAVEL_SKIPPED.get(),
+        0,
+        "a portal state in a palette: the guest is looked at"
+    );
+}
+
+/// An End gateway with no exit yet searches for one in the outer End, and the
+/// player is put at the tentative destination (the gateway's direction x 1024,
+/// y=75) while it searches: that spot may be empty void, so the jump holds the
+/// player there and none of their falling moves is heard until the exit lands
+/// them. Vanilla resolves the exit before the teleport, so the entity never
+/// waits unheld in the void.
+#[test]
+#[ignore = "daily"]
+fn a_gateway_jump_holds_the_player_until_its_exit_is_found() {
+    use horizon_client::lan::guest::InboxItem;
+    use horizon_protocol::packets::play::{self, Serverbound as S};
+
+    let mut resources = None;
+    let (mut game, _rx) = server(&mut resources);
+    game.dim = crate::game::Dim::End;
+    // The hub's own dimension too (`server()` hosts the Overworld): packet
+    // draining only hears guests placed in the hub's dimension, so without
+    // this the End guest's packets would never be read at all.
+    game.lan.as_mut().unwrap().hub.config.dimension = "minecraft:the_end".into();
+    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+        guest.dimension = "minecraft:the_end".into();
+    });
+    let len = 3f64.hypot(5.0);
+    let want = [3.0 / len * 1024.0, 75.0, 5.0 / len * 1024.0];
+    // The chunks the falling step below lands in are loaded, so normal
+    // movement validation accepts the step itself.
+    let (cx, cz) = ((want[0] as i32) >> 4, (want[2] as i32) >> 4);
+    for x in cx - 2..=cx + 2 {
+        for z in cz - 2..=cz + 2 {
+            game.streaming
+                .insert_remote(&mut game.world, Chunk::empty(x, z));
+        }
+    }
+    game.start_gateway_trip(CONN, [3, 64, 5]);
+    game.tick_server_travel();
+    assert!(game.on_server_trip(CONN), "the jump waits for its exit");
+    assert!(
+        landing(game.lan.as_ref().unwrap()),
+        "the jump holds the player while the search waits"
+    );
+    let at = game.lan.as_ref().unwrap().hub.guests[0].position;
+    assert!(
+        (0..3).all(|k| (at[k] - want[k]).abs() < 1e-6),
+        "the player waits at the tentative destination {want:?}, at {at:?}"
+    );
+    // A one-block falling step while held is not heard: the player cannot
+    // fall out of the world from a spot with no ground under it yet. Accept
+    // the jump's teleport first, so the move is not merely ignored as one
+    // sent before the client accepted it.
+    let step = [at[0], at[1] - 1.0, at[2]];
+    let falling = |guest: &mut Guest| {
+        guest.inbox.push_back(InboxItem::Packet(
+            S::MovePlayerPos(play::MovePlayerPos {
+                x: step[0],
+                y: step[1],
+                z: step[2],
+                flags: 0,
+            }),
+            None,
+        ));
+    };
+    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+        guest.inbox.push_back(InboxItem::Packet(
+            S::AcceptTeleportation(play::AcceptTeleportation {
+                id: guest.teleport_counter,
+                x: at[0],
+                y: at[1],
+                z: at[2],
+                yaw: guest.yaw,
+                pitch: guest.pitch,
+            }),
+            None,
+        ));
+        falling(guest);
+    });
+    drain_packets(&mut game);
+    let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+    assert!(
+        guest.awaiting_teleport.is_none(),
+        "the accept was processed: the hub is hearing this guest"
+    );
+    assert_eq!(
+        guest.position, at,
+        "the held player's move is ignored until the exit lands them"
+    );
+    // Control: the same step, unheld, is accepted — so the rejection above
+    // is the hold, not speed validation or an unread inbox.
+    game.server_trips.retain(|t| !t.is(CONN));
+    game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
+        guest.landing = false;
+        guest.tp_held = false;
+        guest.inbox.push_back(InboxItem::Packet(
+            S::ClientTickEnd(horizon_protocol::packets::Empty),
+            None,
+        ));
+        falling(guest);
+    });
+    drain_packets(&mut game);
+    assert_eq!(
+        game.lan.as_ref().unwrap().hub.guests[0].position, step,
+        "unheld, the same falling step is accepted"
+    );
 }

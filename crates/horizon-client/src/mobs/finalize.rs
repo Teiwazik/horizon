@@ -593,13 +593,34 @@ fn effect_modifier(effect: &str, amplifier: i32, a: Attr) -> Option<(f64, Op)> {
         _ => None,
     }
 }
+fn op_from_name(op: &str) -> Option<Op> {
+    match op {
+        "add_value" => Some(Op::AddValue),
+        "add_multiplied_base" => Some(Op::AddMultipliedBase),
+        "add_multiplied_total" => Some(Op::AddMultipliedTotal),
+        _ => None,
+    }
+}
 /// The attribute modifiers of the mob's effects (`MobEffect.addAttributeModifier`),
 /// scaled by the amplifier plus one.
 fn effect_modifiers(m: &Mob, a: Attr) -> impl Iterator<Item = (f64, Op)> + '_ {
-    m.extra
-        .effects
-        .iter()
-        .filter_map(move |effect| effect_modifier(effect.id, effect.amplifier, a))
+    let attr_id = a.id();
+    m.extra.effects.iter().flat_map(move |effect| {
+        let vanilla = effect_modifier(effect.id, effect.amplifier, a);
+        let declared = if vanilla.is_none() {
+            crate::brewing::mod_effect_modifiers(effect.id)
+        } else {
+            &[]
+        };
+        let level = f64::from(effect.amplifier + 1);
+        vanilla
+            .into_iter()
+            .chain(declared.iter().filter_map(move |m| {
+                (m.attribute == attr_id)
+                    .then(|| op_from_name(m.operation).map(|op| (m.amount * level, op)))
+                    .flatten()
+            }))
+    })
 }
 /// `AttributeInstance.getValue`: the base, then the modifiers by operation.
 pub fn value(m: &Mob, a: Attr) -> f64 {
@@ -777,6 +798,15 @@ pub fn set_base(m: &mut Mob, a: Attr, v: f64) {
     match s.bases.iter_mut().find(|(x, _)| *x == a) {
         Some(b) => b.1 = v,
         None => s.bases.push((a, v)),
+    }
+    m.extra.live.invalidate();
+    refresh(m, a);
+}
+/// Drops a stored base, so the type's default answers again and no base is
+/// saved: what a load's last entry for the attribute is the default.
+pub fn clear_base(m: &mut Mob, a: Attr) {
+    if let Some(s) = m.extra.attributes.as_mut() {
+        s.bases.retain(|(x, _)| *x != a);
     }
     m.extra.live.invalidate();
     refresh(m, a);
@@ -1143,10 +1173,11 @@ pub fn goat_spawn(m: &mut Mob, r: &mut impl RandomSource) {
         m.extra.lost_horns[usize::from(!left)] = true;
     }
 }
-/// `SpawnEggItem.spawnsEntity`: the spawn egg is for the mob's own kind, so
-/// it is used on it (`Mob.checkAndHandleImportantInteractions`).
-pub fn spawn_egg_is_for(egg: &str, kind: &str) -> bool {
-    egg.strip_suffix("_spawn_egg") == Some(kind)
+/// `SpawnEggItem.spawnsEntity`: the egg's type (`getType`, its
+/// `entity_data` id) is the mob's own kind, so it is used on it
+/// (`Mob.checkAndHandleImportantInteractions`).
+pub fn spawn_egg_is_for(egg: &crate::items::ItemStack, kind: &str) -> bool {
+    crate::block_entity_item::spawn_egg_type(egg).as_deref() == Some(kind)
 }
 
 /// `SpawnEggItem.spawnOffspringFromSpawnEgg`: the offspring of a spawn egg
@@ -1256,6 +1287,24 @@ pub fn item_stack(m: &Mob, slot: usize) -> Option<crate::items::ItemStack> {
         Some(stack)
     })
 }
+/// The worn stacks `collectEquipmentChanges` compares, when the gear store
+/// adds to them: a hand or armour slot whose enchantments or trim live only
+/// there (a loot table's `equip_stack` keeps a plain item in `equipment`)
+/// reads as [`item_stack`] gives it. None when no slot needs it: `equipment`
+/// is what the mob wears.
+pub fn worn_equipment(m: &Mob) -> Option<horizon_items::equipment::Equipment> {
+    let g = gear::gear(m)?;
+    let overlaid =
+        |slot: usize| !g.slots[gear_slot(slot)].is_empty() || g.trims[gear_slot(slot)].is_some();
+    if !(MAINHAND..=HEAD).any(overlaid) {
+        return None;
+    }
+    let mut equipment = m.extra.equipment.clone();
+    for slot in (MAINHAND..=HEAD).filter(|&slot| overlaid(slot)) {
+        equipment.set(slot, item_stack(m, slot));
+    }
+    Some(equipment)
+}
 /// `LivingEntity.getItemBySlot` from the stacks a mob keeps: the hands and
 /// armour from `item_stack` (`EquipmentSlot` ordinals match these slots), the
 /// body and saddle from their own fields.
@@ -1347,13 +1396,32 @@ pub fn equip_stack(
         set_drop_chance(m, slot, chance);
     }
 }
-/// `Mob.setDropChance`.
+/// `Mob.setDropChance`. The first chance a mob stores keeps what `drops::drop_chance` answered
+/// for the items it already wears (a saddle or body armour put on by `Equippable`, a captain's
+/// banner), so storing one slot's chance never turns another slot's guaranteed drop into the
+/// default.
 pub fn set_drop_chance(m: &mut Mob, slot: usize, chance: f32) {
-    let c = m
-        .extra
-        .drop_chances
-        .get_or_insert_with(|| Box::new([super::drops::DEFAULT_DROP_CHANCE; 8]));
-    c[slot] = chance;
+    if m.extra.drop_chances.is_none() {
+        let mut seeded = [super::drops::DEFAULT_DROP_CHANCE; 8];
+        for (i, name) in super::drops::SLOTS.iter().enumerate() {
+            if m.extra.slot_stack(i).is_some() {
+                seeded[i] = super::drops::drop_chance(m, name);
+            }
+        }
+        m.extra.drop_chances = Some(Box::new(seeded));
+    }
+    if let Some(c) = m.extra.drop_chances.as_mut() {
+        c[slot] = chance;
+    }
+}
+/// `Mob.setGuaranteedDrop` after a player's `Equippable.equipOnTarget` (a saddle, harness or
+/// body armour) or `AbstractHorse.equipBodyArmor` (`setItemSlotAndDropWhenKilled`). While the
+/// mob stores no chances, `drops::drop_chance` already answers 2.0 for those slots; once it
+/// stores them (a dispenser's guaranteed drop seeds them), the slot's 2.0 is stored too.
+pub fn guarantee_equipped_drop(m: &mut Mob, slot: usize) {
+    if m.extra.drop_chances.is_some() {
+        set_drop_chance(m, slot, 2.0);
+    }
 }
 /// The drop chance stored for a slot (`DropChances.byEquipment`).
 pub fn stored_drop_chance(m: &Mob, slot: usize) -> f32 {
@@ -1569,13 +1637,25 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             return;
         }
         self.enchant_slot(m, MAINHAND, 0.25);
-        // Pillager.enchantSpawnedWeapon: one crossbow in 300 pierces
-        // (`pillager_spawn_crossbow`).
+        // Pillager.enchantSpawnedWeapon: one crossbow in 300 through the
+        // `pillager_spawn_crossbow` provider.
         if m.species() == Species::Pillager
             && self.int(300) == 0
             && item(m, MAINHAND).as_deref() == Some("minecraft:crossbow")
         {
-            gear::upgrade(m, gear::MAIN, "minecraft:piercing", 1);
+            let d = self.level.spawn_data();
+            let stack = item_stack(m, MAINHAND)
+                .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:crossbow", 1));
+            let picked = d.enchantments.enchant_from_provider(
+                d.items,
+                "minecraft:pillager_spawn_crossbow",
+                self.random,
+                &stack,
+                self.special(),
+            );
+            for (enchantment, level) in picked {
+                gear::upgrade(m, gear::MAIN, &enchantment, level);
+            }
         }
         // EquipmentSlot.VALUES order: feet, legs, chest, head.
         for slot in [FEET, LEGS, CHEST, HEAD] {
@@ -1589,20 +1669,18 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         }
         self.enchant_by_cost(m, slot, &id);
     }
-    /// `EnchantmentsByCostWithDifficulty.enchant` (`mob_spawn_equipment`:
-    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`).
+    /// `EnchantmentHelper.enchantItemFromProvider` with the
+    /// `mob_spawn_equipment` provider (`EnchantmentsByCostWithDifficulty`:
+    /// cost 5 to 5 + 17 x the special multiplier, `#on_mob_spawn_equipment`,
+    /// as the loaded provider file resolves them).
     fn enchant_by_cost(&mut self, m: &mut Mob, slot: usize, id: &str) {
-        let top = 5 + (self.special() * 17.0) as i32;
-        let cost = self.random.next_int_between_inclusive(5, top).unwrap_or(5);
         let d = self.level.spawn_data();
-        let e = d.enchantments;
-        let pool = e.tag("minecraft:on_mob_spawn_equipment");
-        let picked = e.select(
+        let picked = d.enchantments.enchant_from_provider(
             d.items,
+            "minecraft:mob_spawn_equipment",
             self.random,
             &item_stack(m, slot).unwrap_or_else(|| crate::items::ItemStack::new(id, 1)),
-            cost,
-            pool,
+            self.special(),
         );
         for (enchantment, level) in picked {
             gear::upgrade(m, gear_slot(slot), &enchantment, level);
@@ -1978,8 +2056,11 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             + self.random.next_double() * 0.2
     }
     fn villager_type(&mut self, m: &mut Mob) {
-        let at = block(m);
-        m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+        if !super::villager::ext(m).is_some_and(|e| e.data_finalized) {
+            let at = block(m);
+            m.extra.variant = self.level.mob_maps().villager_type(&self.level.biome(at));
+            super::villager::ext_mut(m).data_finalized = true;
+        }
     }
     /// `VariantUtils.selectVariantToSpawn` into `variant`, by registry name.
     fn variant(&mut self, m: &mut Mob, registry: fn(&SpawnRegistries) -> &VariantRegistry) {
@@ -2147,7 +2228,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Camel | S::CamelHusk => {
                 let now = self.level.game_time();
                 m.extra.pose_change_tick = (now - 52 - 1).max(0);
-                super::camel::stand_up_instantly(m);
+                super::camel::reset_pose_to_full_stand(m);
                 self.horse(m, g)
             }
             S::Goat => {
@@ -2452,6 +2533,20 @@ pub fn variant_index(s: Species, name: &str) -> u8 {
     let i = match s {
         Species::Cat => super::tame::CAT_VARIANTS.iter().position(|v| *v == name),
         Species::Wolf => super::tame::WOLF_VARIANTS.iter().position(|v| v.0 == name),
+        // Rabbit.Variant and Parrot.Variant, in their registry order.
+        Species::Rabbit => match name {
+            "brown" => Some(0),
+            "white" => Some(1),
+            "black" => Some(2),
+            "white_splotched" => Some(3),
+            "gold" => Some(4),
+            "salt" => Some(5),
+            "evil" => Some(99),
+            _ => None,
+        },
+        Species::Parrot => ["red", "blue", "green", "cyan", "yellow"]
+            .iter()
+            .position(|v| *v == name),
         Species::ZombieNautilus => super::nautilus::VARIANTS.iter().position(|v| *v == name),
         // MushroomCow.Variant: red is the codec's default, brown the other.
         Species::Mooshroom => ["red", "brown"].iter().position(|v| *v == name),
@@ -2831,12 +2926,19 @@ mod tests {
         // It keeps the parent's variant.
         assert_eq!(child.extra.variant, 3);
         // The egg is for the mob's own kind.
-        assert!(spawn_egg_is_for("minecraft:cow_spawn_egg", "minecraft:cow"));
-        assert!(!spawn_egg_is_for(
-            "minecraft:pig_spawn_egg",
+        let stack = |item: &str| crate::items::ItemStack::new(item, 1);
+        assert!(spawn_egg_is_for(
+            &stack("minecraft:cow_spawn_egg"),
             "minecraft:cow"
         ));
-        assert!(!spawn_egg_is_for("minecraft:stick", "minecraft:cow"));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:pig_spawn_egg"),
+            "minecraft:cow"
+        ));
+        assert!(!spawn_egg_is_for(
+            &stack("minecraft:stick"),
+            "minecraft:cow"
+        ));
     }
     /// #7877: `/attribute <mob> <attr> modifier add` hands `add_modifier` an
     /// id typed at run time; it lands in the value, reads back, and goes.
@@ -3002,6 +3104,94 @@ mod tests {
         // An effect does not touch attributes it does not modify.
         assert!(effect_modifier("weakness", 0, Attr::MovementSpeed).is_none());
         assert!(effect_modifier("poison", 0, Attr::AttackDamage).is_none());
+    }
+    /// A content-mod effect declaring a movement-speed modifier scales a mob's
+    /// and a player's speed by `amount * (amplifier + 1)` while active, and
+    /// removes it on expiry.
+    #[test]
+    fn mod_effect_attribute_modifiers_scale_mob_and_player_speed_until_expiry() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        crate::entity_nbt::sheep_nbt_tests::register_test_mod_effects();
+        let bind_id = crate::brewing::effect("testfx:slow_bind").unwrap().id;
+
+        // Mob attribute path (`finalize::value`).
+        let kind = crate::mobs::sensor_scan_tests::kind();
+        let mut mob = crate::mobs::Mob::new(
+            1,
+            kind,
+            horizon_core::geometry::Vec3::new(0.0, 4.0, 0.0),
+            0.0,
+        );
+        set_base(&mut mob, Attr::MovementSpeed, 0.5);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5));
+
+        mob.add_effect(bind_id, 20, 0);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5 * (1.0 - 0.2)));
+
+        mob.add_effect(bind_id, 20, 1);
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5 * (1.0 - 0.4)));
+
+        mob.extra.effects.clear();
+        assert!(close(value(&mob, Attr::MovementSpeed), 0.5));
+
+        // Player attribute path (`PlayerEffects::modifiers` + `living_attributes::set_modifier`).
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        let catalog = std::sync::Arc::new(
+            horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+                "data_version": horizon_world::DATA_VERSION,
+                "attributes": [
+                    { "id": "minecraft:movement_speed", "default": bits(0.7), "min": bits(0.0), "max": bits(1024.0), "syncable": true }
+                ],
+                "entities": {
+                    "minecraft:player": { "minecraft:movement_speed": bits(0.1) }
+                }
+            }))
+            .unwrap(),
+        );
+        let mut map = crate::living_attributes::new_live(&catalog, "minecraft:player").unwrap();
+        let mut fx = crate::effects::PlayerEffects::default();
+        let mut applied: Vec<(&'static str, &'static str, f64, &'static str)> = Vec::new();
+        let sync_player = |fx: &crate::effects::PlayerEffects,
+                           applied: &mut Vec<(&'static str, &'static str, f64, &'static str)>,
+                           map: &mut crate::living_attributes::Live| {
+            if !fx.modifiers_match(applied) {
+                let next = fx.modifiers();
+                for (attr, id, _, op) in applied.iter() {
+                    crate::living_attributes::set_modifier(map, attr, id, 0.0, op, false).unwrap();
+                }
+                for (attr, id, amount, op) in &next {
+                    crate::living_attributes::set_modifier(map, attr, id, *amount, op, true)
+                        .unwrap();
+                }
+                *applied = next;
+            }
+        };
+        let speed = |map: &crate::living_attributes::Live| {
+            map.value_of(
+                "minecraft:movement_speed",
+                horizon_world::attribute_map::ValueKind::Computed,
+            )
+            .unwrap()
+        };
+
+        assert!(close(speed(&map), 0.1));
+        fx.add(crate::effects::EffectInstance::new(bind_id, 2, 0));
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.2)));
+
+        fx.add(crate::effects::EffectInstance::new(bind_id, 1, 1));
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.4)));
+
+        // After 1 tick, level II expires and falls back to hidden level I (1 tick left).
+        fx.tick();
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1 * (1.0 - 0.2)));
+
+        // After 1 more tick, the effect expires completely and speed returns to base.
+        fx.tick();
+        sync_player(&fx, &mut applied, &mut map);
+        assert!(close(speed(&map), 0.1));
     }
     #[test]
     fn villager_types_by_biome() {

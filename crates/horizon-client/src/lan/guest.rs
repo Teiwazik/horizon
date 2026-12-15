@@ -1,7 +1,10 @@
 //! A remote player: connection, position, chunk and entity views, and the
 //! player state (inventory, health, game mode) that the host's gameplay code
 //! operates on when it acts for them.
-use super::prediction::record::{Change, Record};
+use super::prediction::{
+    MoveBoundary,
+    record::{Change, Record, Worn},
+};
 use super::{Joined, PlayerSender, entity::Tracker};
 use crate::{
     items::ItemStack,
@@ -71,6 +74,13 @@ pub struct SavedBody {
     /// tags the host's own save keeps.
     pub invulnerable: bool,
     pub invulnerable_time: i32,
+    /// `current_impulse_context_reset_grace_time` and `current_explosion_impact_pos`
+    /// (LivingEntity): a wind charge's launch goes on measuring its fall from the
+    /// impact point after a rejoin.
+    pub impulse: horizon_world::living_fall::ImpulseContext,
+    /// `spawn_extra_particles_on_fall` (ServerPlayer): the explosion-impact
+    /// launch still throws its extra particles on the landing after a rejoin.
+    pub spawn_extra_particles_on_fall: bool,
 }
 
 impl SavedBody {
@@ -87,6 +97,8 @@ impl SavedBody {
             ticks_frozen: motion.ticks_frozen,
             invulnerable: motion.health.permanently_invulnerable,
             invulnerable_time: motion.health.invulnerable_time,
+            impulse: motion.impulse,
+            spawn_extra_particles_on_fall: motion.spawn_extra_particles_on_fall,
         }
     }
     /// Put it on a new body.
@@ -101,6 +113,8 @@ impl SavedBody {
         motion.ticks_frozen = self.ticks_frozen;
         motion.health.permanently_invulnerable = self.invulnerable;
         motion.health.invulnerable_time = self.invulnerable_time;
+        motion.impulse = self.impulse;
+        motion.spawn_extra_particles_on_fall = self.spawn_extra_particles_on_fall;
     }
 }
 
@@ -116,6 +130,15 @@ pub struct SentEffect {
 
 /// ServerGamePacketListenerImpl.CLIENT_LOADED_TIMEOUT_TIME.
 pub const CLIENT_LOADED_TIMEOUT: u8 = 60;
+/// Ticks after a join or a respawn that a client on its loading screen hovers without floating
+/// (`Guest::loading_exempt_until`): enough for a slow client, too few to hover past by never
+/// saying it loaded.
+pub(super) const LOADING_GRACE: u64 = 300;
+/// Ticks after a server teleport or a respawn that a client hovers in a chunk it wasn't sent
+/// without floating (`Guest::unsent_exempt_until`): enough for the chunks of an `/rtp` to come.
+pub(super) const ARRIVAL_GRACE: u64 = 200;
+/// Ticks after a glide's landing that its moves excuse the prediction replay (`glide_landing`).
+const GLIDE_LANDING: u8 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuestKind {
@@ -148,6 +171,12 @@ pub enum InboxItem {
         Box<crate::raw_payloads::Delivery>,
         crate::net::ingress::ReceiveLease<super::NetEvent>,
     ),
+    /// An acknowledgement retained while the player was frozen in a handover: the engine
+    /// handles it without asking the `serverbound_packet` listeners, which never hear it.
+    Kept(
+        play::Serverbound,
+        Option<crate::net::ingress::ReceiveLease<super::NetEvent>>,
+    ),
 }
 #[cfg(test)]
 impl InboxItem {
@@ -157,8 +186,44 @@ impl InboxItem {
     }
 }
 
+/// What a player's game does for them once it holds them where they stand ([`Guest::after_arrival`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterArrival {
+    /// A respawn at the world spawn: find the free column once the chunks around it are lit.
+    WorldSpawnTrip,
+}
+
+/// A committed move still waiting for the guest body tick. The exact endpoints let an
+/// anticheat correction retain the part of the queue that ends at its trusted position.
+pub struct GuestMove {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    pub on_ground: bool,
+    pub rests_on_ground: bool,
+    pub boundary: Option<MoveBoundary>,
+}
+
+impl GuestMove {
+    pub fn delta(&self) -> [f64; 3] {
+        std::array::from_fn(|axis| self.to[axis] - self.from[axis])
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MoveOrigin {
+    pub(super) boundary: Option<MoveBoundary>,
+    pub(super) teleport: i32,
+    pub(super) rests_on_ground: bool,
+}
+
+/// Detailed position and damage logs are for isolated movement diagnostics only.
+pub fn trace_movement() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("HORIZON_TRACE_MOVEMENT").is_some_and(|v| v == "1"))
+}
+
 pub struct Guest {
-    /// Identity generation and journal binding travel with the actual player record.
+    /// Identity generation and journal binding
     pub residency: crate::join_seq::residency::member::Member,
     pub kind: GuestKind,
     pub conn: u32,
@@ -232,6 +297,10 @@ pub struct Guest {
     /// the player away and they are still at the chunk it left. The hold ends (back to `None`) at
     /// an accepted move or teleport ack, a passenger or vehicle move, a camera change, a placement.
     pub held_ticket_chunk: Option<(i32, i32)>,
+    /// A mod's view centre for this player (`PlayerRef::set_view_center`): the chunk their chunk
+    /// tracking follows in place of their own, in their own level, without moving them. `None`:
+    /// their own chunk, as in vanilla. Ends at a respawn, a level change and when they leave.
+    pub view_center: Option<(i32, i32)>,
     pub previous_position: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
@@ -292,6 +361,14 @@ pub struct Guest {
     pub teleport_counter: i32,
     /// `ServerPlayer.getCamera() != this`.
     pub watching: bool,
+    /// A mod's weather for this player alone (`Player#setPlayerWeather`): the rain and thunder
+    /// levels its client is sent, in place of the level's own, until a mod clears it or the
+    /// player changes level.
+    pub weather_override: Option<(f32, f32)>,
+    /// A mod's time for this player alone (`Player#setPlayerTime`): the ticks its client's day
+    /// clock is set to and whether they are an offset to the level's clock (`true`) or a fixed
+    /// time (`false`, the clock stands still).
+    pub time_override: Option<(i64, bool)>,
     /// The hub tick the pending teleport was (re)sent on (awaitingTeleportTime).
     pub teleport_tick: u64,
     /// Where the player was when this tick's packets began (firstGoodX/Y/Z),
@@ -305,6 +382,9 @@ pub struct Guest {
     /// (`clientIsFloating`), and the ticks it has (`aboveGroundTickCount`).
     pub client_is_floating: bool,
     pub above_ground_ticks: i32,
+    /// The last accepted move hovered where the client can't fall yet (`Hub::hover_excused`): it
+    /// floats once that deadline passes, with no new move needed.
+    pub hover_excused: bool,
     /// The same for the vehicle the player drives (`clientVehicleIsFloating`,
     /// `aboveGroundVehicleTickCount`), with that vehicle's gravity
     /// (`getMaximumFlyingTicks(lastVehicle)`) and whether its last accepted
@@ -319,9 +399,18 @@ pub struct Guest {
     /// `ServerGamePacketListenerImpl.lastSupportedBlocksSend`: the connection
     /// tick the blocks under the player were last force-sent.
     pub support_blocks_sent: u64,
+    /// What it was told of the blocks under its ground claims the server didn't believe
+    /// (`Hub::send_blocks_under_claim`).
+    pub(in crate::lan) claim_blocks: super::hub::ghost_blocks::ClaimBlocks,
     /// A position move arrived since the client's last ClientTickEnd
     /// (receivedPositionThisTick): a second one is a protocol error.
     pub position_this_tick: bool,
+    /// A move reached the player since its last ClientTickEnd
+    /// (`receivedMovementThisTick`): its own position packet, or the one its
+    /// vehicle drove (`handleMoveVehicle` → `handlePlayerKnownMovement`, which
+    /// a rider's `known_movement` comes from: a rider sends no position of its
+    /// own). Without one, `handleClientTickEnd` zeroes `known_movement`.
+    pub movement_this_tick: bool,
     /// Violation levels and the checks' state (the anticheat, when on).
     pub anticheat: horizon_anticheat::Player,
     /// The client ticks the movement prediction plays again (only while it records).
@@ -335,8 +424,16 @@ pub struct Guest {
     pub client_sprinting: bool,
     /// The movement prediction's replay of the client's own moves (only while it runs).
     pub replay: Option<Box<super::prediction::Replay>>,
-    /// What the server sent this tick that changes how the client moves (only while it records).
-    pub changes: std::sync::Mutex<Vec<Change>>,
+    /// A Riptide trident the client raised, as its last use packet told, and a launch its
+    /// release may have made (`lan::prediction::launch`): what the replay excuses of it.
+    pub riptide_charge: Option<super::prediction::launch::Charge>,
+    pub riptide_launch: Option<super::prediction::launch::Told>,
+    /// The hand of the client's last item use the hub heard (ServerboundUseItemPacket; true for
+    /// the off hand), until it let go: another item in that hand stops it on the client.
+    pub heard_use: Option<bool>,
+    /// What the server sent this tick that changes how the client moves, each with what it left
+    /// the client with (only while it records).
+    pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
     /// The pings sent to it that its client has not answered (`player_pong` hears only those).
     pub pings: std::sync::Mutex<super::ping_ledger::PingLedger>,
     /// It accepted a move since the last entity range checks
@@ -355,6 +452,12 @@ pub struct Guest {
     /// (ServerGamePacketListenerImpl.clientLoadedTimeoutTimer): 60 at join and
     /// after a respawn, 0 once it comes.
     pub load_timeout: u8,
+    /// The hub tick until which `loading` excuses a hovering move from floating: set at a join and
+    /// a respawn, and moved by nothing else.
+    pub loading_exempt_until: u64,
+    /// The hub tick until which a hovering move into a chunk the client wasn't sent isn't floating:
+    /// set by a server teleport and a respawn, never by a move or a chunk acknowledgement.
+    pub unsent_exempt_until: u64,
     // Chunks.
     pub center: Option<(i32, i32)>,
     pub sent_chunks: crate::fast_hash::FxHashSet<(i32, i32)>,
@@ -368,6 +471,12 @@ pub struct Guest {
     pub far_queue: Vec<(i32, i32)>,
     /// Where the bounded far-ring scan resumes; reset when the view changes.
     pub far_cursor: usize,
+    /// First far column waiting for a read slot or its result.
+    pub far_retry: Option<usize>,
+    /// A far column was turned away at encode time by the shared body budget: the next far
+    /// scan starts at the cursor and leaves `far_retry` for the scan after, so a rejected
+    /// column cannot starve the columns behind it.
+    pub far_retry_deferred: bool,
     /// PlayerChunkSender: batches sent but not yet acknowledged, how many
     /// may be (1 until the client's first acknowledgement, then 10), the
     /// rate the client asks for and the chunks the next batch may hold.
@@ -393,6 +502,8 @@ pub struct Guest {
     pub carried_ticks: Option<i32>,
     /// The vehicle the player's file names (`saveParentVehicle`'s "RootVehicle"), for the next login.
     pub saved_vehicle: Option<[i32; 4]>,
+    /// Server ticks `saved_vehicle` has waited, the guest ready to ride, for its vehicle to be in the world.
+    pub saved_vehicle_waited: u32,
     /// The hurt and attack logs of the body it had before it respawned,
     /// until the new body takes them over (the control socket's `hurtlog`
     /// reads across a death).
@@ -413,6 +524,12 @@ pub struct Guest {
     pub equipment_cache: super::equipment_cache::EquipmentCache,
     pub selected: usize,
     pub carried: Option<ItemStack>,
+    /// The inventory was full when quarantine prevented dropping this cursor.
+    pub retained_cursor: bool,
+    /// Held inputs from closed menus waiting for an empty inventory slot.
+    pub retained_inputs: Vec<ItemStack>,
+    pub provenance_print: u64,
+    pub provenance_observation: Option<std::sync::Arc<()>>,
     /// The inventory menu's crafting grid (2x2) and its result
     /// (`InventoryMenu.craftSlots`, `resultSlots`), which the game computes.
     pub craft_grid: [Option<ItemStack>; 4],
@@ -442,6 +559,10 @@ pub struct Guest {
     /// the duration and `effects.tick_count` at the time, so a duration that
     /// only counted down is not sent again (`ServerPlayer.onEffectUpdated`).
     pub sent_effects: Vec<SentEffect>,
+    /// The living vehicle whose effects the client was told (`ServerPlayer.startRiding`,
+    /// `LivingEntity.sendEffectToPassengers`), and each effect as last seen there
+    /// (`Hub::sync_vehicle_effects`).
+    pub vehicle_effects: Option<(u32, Vec<SentEffect>)>,
     /// What the client believes the inventory menu holds (for change detection).
     pub menu_sent: Vec<Option<ItemStack>>,
     pub menu_state: i32,
@@ -462,6 +583,13 @@ pub struct Guest {
     /// ServerEntity.sendChanges, so the cleared flag reaches the client with the next tick's data: a landing glide
     /// lasts one more tick on its ground, and a jump then keeps the speed (the elytra hop).
     pub glide_end_unsent: bool,
+    /// Ticks left in which the prediction replay excuses the moves after a glide ended on a
+    /// landing the server saw (`glide_support`; `GLIDE_LANDING` from `end_glide`): the client
+    /// glides on until the server's flag reaches it.
+    pub glide_landing: u8,
+    /// The last accepted move of the glide claimed the ground where the server's collision finds
+    /// the player supported (`Hub::supported`): a landing, as the server sees it.
+    pub glide_support: bool,
     /// Pose last delivered to this player's own entity data, initially Standing.
     pub sent_pose: Pose,
     /// Avatar.DATA_PLAYER_MAIN_HAND last sent to this player's own entity data, RIGHT (1) first.
@@ -480,22 +608,33 @@ pub struct Guest {
     pub last_death: Option<(String, [i32; 3])>,
     /// The last action sequence to acknowledge at the next tick (-1: none).
     pub ack_up_to: std::cell::Cell<i32>,
+    /// The locator bar's `waypoint_transmit_range` and `waypoint_receive_range` of the body (None each
+    /// without the attribute), as read when its attributes had the revision given
+    /// (`lan_waypoints::guest_waypoint_attributes`).
+    pub waypoint_ranges: std::cell::Cell<Option<(u64, [Option<f64>; 2])>>,
     pub sent_selected: usize,
     /// Packets waiting for the player's next turn, and their bytes on the wire.
     pub inbox: VecDeque<InboxItem>,
     pub joined_tick: u64,
+    /// What sent this guest back, and how often (diagnostics, `lan::pullback`).
+    pub(super) pullbacks: super::pullback::Tally,
     pub ticks: u64,
-    /// The moves accepted since the game last looked (movement, on ground),
-    /// for ServerPlayer.doCheckFallDamage.
-    pub moves: Vec<([f64; 3], bool)>,
+    /// The moves accepted since the game last looked, for ServerPlayer.doCheckFallDamage.
+    pub moves: Vec<GuestMove>,
     /// Whether the guest was on the ground before the first of `moves`.
     pub moves_from_ground: bool,
+    pub(super) moves_origin: MoveOrigin,
+    pub(super) movement_boundary: Option<(MoveBoundary, [f64; 3])>,
     /// `ServerPlayer.lastKnownClientMovement`: the last move accepted from
     /// their client, zero after a client tick without one.
     pub known_movement: [f64; 3],
     pub dead: bool,
     /// A cancelled die at non-positive health belongs to this body, across full restores.
     pub death_canceled: bool,
+    /// What the game that owns the ground the player stands on does at the start of its next tick: a respawn
+    /// that waits for the world spawn's chunks is set up there, in whichever region ends up holding the player
+    /// (a split, a merge or a hand-off may move them before then).
+    pub after_arrival: Option<AfterArrival>,
     /// `LivingEntity.deathTime`: ticks since the guest died.
     pub death_time: u32,
     /// The player record is materialized for gameplay and handle lookup.
@@ -545,12 +684,18 @@ pub struct Guest {
     /// Root command names the mods took out of this player's command tree
     /// (`native_player_commands_sent`); their tree is sent without them.
     pub hidden_commands: Vec<String>,
+    /// Command paths a permission node refuses this player (`native_player_commands_sent`'s
+    /// gated usages): the path's executable end is left out of their tree, and a branch with
+    /// nothing else under it with it. Each path is the node names from the root.
+    pub hidden_command_paths: Vec<Vec<String>>,
     /// `Player.getAbilities`: set from the game mode when it changes, and
     /// written by server mods. Saved with the player.
     pub abilities: super::abilities::PlayerAbilities,
     /// The level the player is in (`ServerPlayer.level().dimension()`): the
     /// hub's level passes only reach the players in theirs.
-    pub dimension: String,
+    /// Interned (`horizon_core::LevelName`): it reads as a `str`, and comparing two players' levels
+    /// compares two ids, not two heap strings, on the per-player passes of a crowd.
+    pub dimension: horizon_core::LevelName,
     /// The open block container, if any.
     pub menu: Option<super::menu::Menu>,
     pub next_window: i32,
@@ -560,6 +705,10 @@ pub struct Guest {
     pub drag: Option<(u8, Vec<usize>)>,
     /// The compound this player was loaded from, for fields Horizon does not model.
     pub saved: Option<horizon_core::nbt::Tag>,
+    /// `ServerPlayer.wardenSpawnTracker`: the player's own warning level toward
+    /// a warden, saved with them as `warden_spawn_tracker`. The game holds it
+    /// in `sculk.tracker` for the player's turn, as it holds `saved`.
+    pub warden: crate::sculk::WardenSpawnTracker,
     /// Server-owned attachment data for this player.
     pub attachments: horizon_mod_runtime::attachments::ResidentAttachments,
     /// `ServerPlayer.seenCredits`: the end poem has been shown.
@@ -582,12 +731,21 @@ pub struct Guest {
     pub advancements_changed: std::collections::BTreeSet<usize>,
     /// The server's scoreboard as this player's client has it (lan/scoreboard.rs).
     pub scoreboard: super::scoreboard::View,
+    /// Whether this guest has received its initial `updateEntireScoreboard` sync.
+    pub scoreboard_synced: bool,
     /// Recipes unlocked since the client was last told
     /// (`ServerRecipeBook.addRecipes` sends them).
     pub recipes_unlocked: Vec<String>,
 }
 
 impl Guest {
+    /// Mark the change of owner on the same log timeline as movement corrections and deaths.
+    pub fn trace_handoff(&self, reason: &str) {
+        if trace_movement() {
+            log::info!("[handoff] {}: {reason} in {}", self.name, self.dimension);
+        }
+    }
+
     /// Allocate the next protocol window and a non-reusable menu identity.
     pub fn next_menu_window(&mut self) -> i32 {
         self.next_window = self.next_window % 100 + 1;
@@ -718,6 +876,17 @@ impl Guest {
                 .is_some_and(|(cx, cz)| super::hub::tracked(cx, cz, self.view_distance, x, z))
     }
 
+    /// Whether this guest is currently tracking entity `id` in `dimension` (in its own level or
+    /// through a viewed level).
+    pub fn tracks_entity(&self, dimension: &str, id: i32) -> bool {
+        (self.dimension == dimension && self.tracker.is_tracking(id))
+            || self
+                .viewed
+                .views
+                .get(dimension)
+                .is_some_and(|view| view.tracker.is_tracking(id))
+    }
+
     fn with_defaults(
         kind: GuestKind,
         j: GuestInit,
@@ -762,6 +931,7 @@ impl Guest {
             recipe_sync: Default::default(),
             position,
             held_ticket_chunk: None,
+            view_center: None,
             previous_position: position,
             yaw: 0.0,
             pitch: 0.0,
@@ -793,23 +963,31 @@ impl Guest {
             tp_held: false,
             teleport_counter: 0,
             watching: false,
+            weather_override: None,
+            time_override: None,
             teleport_tick: 0,
             first_good: position,
             received_moves: 0,
             known_moves: 0,
             client_is_floating: false,
             above_ground_ticks: 0,
+            hover_excused: false,
             vehicle_floating: false,
             above_ground_vehicle_ticks: 0,
             vehicle_gravity: 0.0,
             vehicle_rests: false,
             rests_on_ground: false,
             support_blocks_sent: 0,
+            claim_blocks: Default::default(),
             position_this_tick: false,
+            movement_this_tick: false,
             anticheat: Default::default(),
             record: None,
             client_sprinting: false,
             replay: None,
+            riptide_charge: None,
+            riptide_launch: None,
+            heard_use: None,
             changes: Default::default(),
             pings: Default::default(),
             moved: false,
@@ -817,6 +995,8 @@ impl Guest {
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
+            loading_exempt_until: 0,
+            unsent_exempt_until: 0,
             center: None,
             sent_chunks: Default::default(),
             far_sent_chunks: Default::default(),
@@ -824,6 +1004,8 @@ impl Guest {
             chunk_queue: Vec::new(),
             far_queue: Vec::new(),
             far_cursor: 0,
+            far_retry: None,
+            far_retry_deferred: false,
             unacknowledged: 0,
             max_unacknowledged: 1,
             chunks_per_tick: 9.0,
@@ -836,6 +1018,7 @@ impl Guest {
             carried_hit: None,
             carried_ticks: None,
             saved_vehicle: None,
+            saved_vehicle_waited: 0,
             logs_kept: None,
             inventory: vec![None; 36],
             armor: [None, None, None, None],
@@ -845,6 +1028,10 @@ impl Guest {
             equipment_cache: Default::default(),
             selected: 0,
             carried: None,
+            retained_cursor: false,
+            retained_inputs: Vec::new(),
+            provenance_print: 0,
+            provenance_observation: None,
             craft_grid: Default::default(),
             craft_result: None,
             ender_items: vec![None; 27],
@@ -861,6 +1048,7 @@ impl Guest {
             effects: Default::default(),
             modified_effect_particles: None,
             sent_effects: Vec::new(),
+            vehicle_effects: None,
             menu_sent: vec![None; 46],
             menu_state: 0,
             sent_health: None,
@@ -870,6 +1058,8 @@ impl Guest {
             sent_frozen: 0,
             sent_shared: 0,
             glide_end_unsent: false,
+            glide_landing: 0,
+            glide_support: false,
             sent_pose: Pose::Standing,
             sent_main_hand: 1,
             sent_skin: 0,
@@ -877,15 +1067,20 @@ impl Guest {
             sent_stuck: (0, 0),
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
+            waypoint_ranges: std::cell::Cell::new(None),
             sent_selected: 0,
             inbox: VecDeque::new(),
             joined_tick: 0,
+            pullbacks: Default::default(),
             ticks: 0,
             moves: Vec::new(),
             moves_from_ground: false,
+            moves_origin: MoveOrigin::default(),
+            movement_boundary: None,
             known_movement: [0.0; 3],
             dead: false,
             death_canceled: false,
+            after_arrival: None,
             death_time: 0,
             placed: false,
             handover: None,
@@ -901,6 +1096,7 @@ impl Guest {
             released: false,
             transfer_unresolved: Vec::new(),
             hidden_commands: Vec::new(),
+            hidden_command_paths: Vec::new(),
             abilities: Default::default(),
             dimension: "minecraft:overworld".into(),
             menu: None,
@@ -908,6 +1104,7 @@ impl Guest {
             menu_generation: menu_generation(),
             drag: None,
             saved: None,
+            warden: Default::default(),
             attachments: Default::default(),
             seen_credits: false,
             post_effects: Vec::new(),
@@ -919,6 +1116,7 @@ impl Guest {
             advancements_visible: Vec::new(),
             advancements_changed: Default::default(),
             scoreboard: Default::default(),
+            scoreboard_synced: false,
             recipes_unlocked: Vec::new(),
         }
     }
@@ -954,6 +1152,14 @@ impl Guest {
         }
         if self.record.is_some() {
             self.note_change(packet);
+        }
+        // Far terrain judges nothing of this player until the tick settles it in its new
+        // level, so no tile of the old one is queued after the packet that leaves it.
+        if matches!(
+            packet,
+            play::Clientbound::Respawn(_) | play::Clientbound::Login(_)
+        ) {
+            self.sender.level_changing();
         }
         if let play::Clientbound::Ping(p) = packet {
             self.pings
@@ -1023,6 +1229,11 @@ impl Guest {
             // Entity.DATA_SHARED_FLAGS_ID: its sprinting bit (0x08).
             C::SetEntityData(p) if own(p.id) => match p.values.iter().find(|v| v.0 == 0) {
                 Some(&(_, _, horizon_protocol::entity_data::Value::Byte(flags))) => {
+                    // Its gliding bit (0x80) is a change of its own.
+                    self.changes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((Change::Gliding(flags < 0), None));
                     Change::Sprinting(flags & 0x08 != 0)
                 }
                 _ => return,
@@ -1033,12 +1244,30 @@ impl Guest {
             // The chest slot (InventoryMenu's slot 6): a glider.
             C::ContainerSetSlot(p) if p.container == 0 && p.slot == 6 => Change::Abilities,
             C::ContainerSetContent(p) if p.container == 0 => Change::Abilities,
+            // What the server sends after a teleport, the client takes where it put it.
+            C::PlayerPosition(_) => Change::Teleport,
             _ => return,
+        };
+        // As the packet has them: the body's attributes were just sent from, and the effects are
+        // the ones the packet is one of (the body's flags follow on the player's next turn).
+        let worn = match change {
+            Change::Attributes { .. } => self
+                .motion
+                .as_ref()
+                .map(|m| Worn::Attributes(Box::new(m.attributes.clone()))),
+            Change::Effects => Some(Worn::Effects(crate::effects::StatusFlags {
+                protection: self
+                    .motion
+                    .as_ref()
+                    .map_or_else(Vec::new, |m| m.status.protection.clone()),
+                ..self.effects.status()
+            })),
+            _ => None,
         };
         self.changes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(change);
+            .push((change, worn));
     }
     /// `Entity.stopRiding`: out of the vehicle it rode.
     pub fn stop_riding(&mut self) {
@@ -1067,6 +1296,7 @@ impl Guest {
     }
     /// A new player at `at` (`ChunkMap.addEntity`; the tickets start there).
     pub fn place(&mut self, at: [f64; 3]) {
+        self.movement_boundary = None;
         (
             self.position,
             self.previous_position,
@@ -1097,6 +1327,11 @@ impl Guest {
             (self.position[0].floor() as i32) >> 4,
             (self.position[2].floor() as i32) >> 4,
         )
+    }
+    /// The chunk this player's chunk tracking is centred on (`ChunkMap.move`'s section): a mod's
+    /// view centre, else their own chunk.
+    pub fn view_chunk(&self) -> (i32, i32) {
+        self.view_center.unwrap_or_else(|| self.chunk())
     }
     pub fn creative(&self) -> bool {
         self.game_mode == CREATIVE
@@ -1138,6 +1373,11 @@ impl Guest {
     pub fn end_glide(&mut self) {
         self.fall_flying = false;
         self.glide_end_unsent = true;
+        self.glide_landing = if std::mem::take(&mut self.glide_support) {
+            GLIDE_LANDING
+        } else {
+            0
+        };
     }
     /// The pose this player's own data tells its client, where this sender owns it (standing,
     /// crouching, gliding): a glide's pose goes too (vanilla's updatePlayerPose), and one ended this
@@ -1207,6 +1447,17 @@ impl Guest {
         let _ = body.apply_saved_attributes(self.carried_attributes.as_ref());
         body.attribute("minecraft:max_health")
             .map_or(20.0, |max| max as f32)
+    }
+    /// The largest extent from the feet that the stored body's box (whatever its dimensions: scale, an
+    /// `entity_size` listener) or any pose's box at its scale can reach, in blocks: 1.8 for a body of the standing
+    /// size, and for a guest without a body.
+    pub fn body_extent(&self) -> f64 {
+        self.motion.as_ref().map_or(1.8, |m| {
+            let d = m.dimensions;
+            f64::from(d.height)
+                .max(f64::from(d.width) / 2.0)
+                .max(1.8 * f64::from(m.scale))
+        })
     }
     /// `Entity.getBoundingBox`.
     pub fn bounds(&self) -> Aabb {
@@ -2186,7 +2437,12 @@ pub(super) fn network_stack(
                 horizon_protocol::item::component::BLOCK_STATE,
             ),
         ] {
-            if d.other(&format!("!{name}")).is_some() {
+            // `StackData::other` answers "!name" from the list alone (it is none of the fields it answers by
+            // name): read it there, without building the key text for each built-in and stack.
+            if d.other
+                .iter()
+                .any(|(key, _)| key.strip_prefix('!') == Some(name))
+            {
                 stack.removed.push(kind);
             } else if let Some(value) = d.other(name)
                 && let Some(component) = builtin_component(name, value, synced_id)
@@ -2491,7 +2747,7 @@ pub(super) fn network_stack(
                 horizon_protocol::item::component::WRITABLE_BOOK_CONTENT,
                 horizon_protocol::item::Component::WritableBook {
                     pages: d.writable_pages.clone(),
-                    filtered: Vec::new(),
+                    filtered: d.writable_filtered().to_vec(),
                 },
             ));
         }
@@ -2611,6 +2867,41 @@ pub(super) fn network_stack(
             horizon_protocol::item::Component::Ident(model),
         ));
     }
+    // The style a pack or mod picks for this stack's tooltip sprites.
+    if s.data()
+        .is_some_and(|d| d.other("!minecraft:tooltip_style").is_some())
+    {
+        if !stack
+            .removed
+            .contains(&horizon_protocol::item::component::TOOLTIP_STYLE)
+        {
+            stack
+                .removed
+                .push(horizon_protocol::item::component::TOOLTIP_STYLE);
+        }
+    } else if let Some(style) = s.tooltip_style(None) {
+        stack.added.push((
+            horizon_protocol::item::component::TOOLTIP_STYLE,
+            horizon_protocol::item::Component::Ident(style),
+        ));
+    }
+    // `ResolvableProfile`: a player head's owner, by name, id and/or skin properties. Without it
+    // the client draws a default head.
+    if s.data()
+        .is_some_and(|d| d.other("!minecraft:profile").is_some())
+    {
+        stack
+            .removed
+            .push(horizon_protocol::item::component::PROFILE);
+    } else if let Some(profile) = s
+        .data()
+        .and_then(|d| d.other("minecraft:profile"))
+        .and_then(profile_component)
+    {
+        stack
+            .added
+            .push((horizon_protocol::item::component::PROFILE, profile));
+    }
     // Arbitrary NBT other mods and item models read back client-side
     // (`item_model.rs`'s `custom_data_at`), as vanilla's DataComponentPatch does.
     if let Some(tag @ horizon_core::nbt::Tag::Compound(_)) =
@@ -2631,6 +2922,59 @@ pub(super) fn network_stack(
         ));
     }
     stack
+}
+
+/// `ResolvableProfile.CODEC` read from its saved form (a bare name, or a compound with `name`,
+/// `id` and `properties`), for its stream codec.
+fn profile_component(t: &horizon_core::nbt::Tag) -> Option<horizon_protocol::item::Component> {
+    let p = crate::entity_nbt::profile_from_nbt(t)?;
+    Some(horizon_protocol::item::Component::Profile(
+        horizon_protocol::item::Profile {
+            name: p.name,
+            id: p.uuid,
+            properties: p
+                .properties
+                .into_iter()
+                .map(|p| (p.name, p.value, p.signature))
+                .collect(),
+            skin: horizon_protocol::item::SkinPatch {
+                body: p.body,
+                cape: p.cape,
+                elytra: p.elytra,
+                slim: p.slim,
+            },
+        },
+    ))
+}
+
+/// A player on the server: its name, id and profile properties.
+pub(super) type OnlineProfile = (String, u128, Vec<(String, String, Option<String>)>);
+
+/// What Paper's `ResolvableProfile` resolution does before an item is sent: a head whose profile
+/// has a name or an id but no properties takes the `textures` (and other properties) of the
+/// player of that name or id who is on, so it shows their skin at once. `player` finds that
+/// player by id or name (any case); the mods' property overrides are included. A head nobody on
+/// the server wears is left to the client to resolve.
+pub(super) fn resolve_profile(
+    stack: &mut Stack,
+    player: impl Fn(Option<u128>, Option<&str>) -> Option<OnlineProfile>,
+) {
+    for (kind, component) in &mut stack.added {
+        if *kind != horizon_protocol::item::component::PROFILE {
+            continue;
+        }
+        let horizon_protocol::item::Component::Profile(profile) = component else {
+            continue;
+        };
+        if !profile.properties.is_empty() || (profile.name.is_none() && profile.id.is_none()) {
+            continue;
+        }
+        if let Some((name, id, properties)) = player(profile.id, profile.name.as_deref()) {
+            profile.name = Some(name);
+            profile.id = Some(id);
+            profile.properties = properties;
+        }
+    }
 }
 
 /// `CustomModelData.CODEC` read from its saved form, for its stream codec.
@@ -2695,6 +3039,178 @@ mod tests {
     use horizon_protocol::buf::{Codec, Reader, Writer};
     use horizon_protocol::item::{Component, component};
 
+    /// A player head's `minecraft:profile` reaches the client: by name, by name and id with a
+    /// textures property, and a head with no properties takes the skin of the player who is on.
+    #[test]
+    fn a_player_heads_profile_is_sent_and_resolved_from_the_player_who_is_on() {
+        use horizon_core::nbt::parse_snbt;
+        let stack_of = |snbt: &str| {
+            let (tag, _) = parse_snbt(snbt).unwrap();
+            let mut s = crate::items::ItemStack::new("minecraft:player_head", 1);
+            s.data_mut().set_other("minecraft:profile", Some(tag));
+            s
+        };
+        let head = |snbt: &str| {
+            let mut out = network_stack(&|_| 1, &|_, _| None, &stack_of(snbt));
+            let kinds: Vec<i32> = out.added.iter().map(|(k, _)| *k).collect();
+            assert_eq!(kinds, vec![component::PROFILE], "{snbt}");
+            let Component::Profile(p) = out.added.remove(0).1 else {
+                panic!("{snbt}")
+            };
+            p
+        };
+        // A bare name and a name field are the same partial profile.
+        for snbt in [r#""Notch""#, r#"{name:"Notch"}"#] {
+            let p = head(snbt);
+            assert_eq!(
+                (p.name.as_deref(), p.id, p.properties.is_empty()),
+                (Some("Notch"), None, true)
+            );
+        }
+        // The textures a mod wrote, with no name or id.
+        let p = head(r#"{properties:[{name:"textures",value:"abc",signature:"sig"}]}"#);
+        assert_eq!((p.name, p.id), (None, None));
+        assert_eq!(
+            p.properties,
+            vec![("textures".into(), "abc".into(), Some("sig".into()))]
+        );
+        // The id as an int array.
+        let p = head(r#"{id:[I;1,2,3,4],name:"A"}"#);
+        assert_eq!(p.id, Some(0x0000_0001_0000_0002_0000_0003_0000_0004));
+        // A removal patch stays a removal.
+        let mut s = crate::items::ItemStack::new("minecraft:player_head", 1);
+        s.data_mut()
+            .set_other("!minecraft:profile", Some(Tag::Byte(0)));
+        assert_eq!(
+            network_stack(&|_| 1, &|_, _| None, &s).removed,
+            vec![component::PROFILE]
+        );
+
+        // Resolution: only a profile without properties is filled, by name in any case or by id.
+        let on = |id: Option<u128>, name: Option<&str>| {
+            let hit = id == Some(7) || name.is_some_and(|n| n.eq_ignore_ascii_case("Alex"));
+            hit.then(|| {
+                (
+                    "Alex".to_string(),
+                    7u128,
+                    vec![("textures".to_string(), "skin".to_string(), None)],
+                )
+            })
+        };
+        let mut out = network_stack(&|_| 1, &|_, _| None, &stack_of(r#""aLEX""#));
+        resolve_profile(&mut out, on);
+        let Component::Profile(p) = &out.added[0].1 else {
+            panic!()
+        };
+        assert_eq!((p.name.as_deref(), p.id), (Some("Alex"), Some(7)));
+        assert_eq!(p.properties, vec![("textures".into(), "skin".into(), None)]);
+        // Someone who is not on stays a partial profile for the client to resolve.
+        let mut out = network_stack(&|_| 1, &|_, _| None, &stack_of(r#""Nobody""#));
+        resolve_profile(&mut out, on);
+        let Component::Profile(p) = &out.added[0].1 else {
+            panic!()
+        };
+        assert_eq!(
+            (p.name.as_deref(), p.id, p.properties.is_empty()),
+            (Some("Nobody"), None, true)
+        );
+        // Textures a mod wrote are never replaced.
+        let mut out = network_stack(
+            &|_| 1,
+            &|_, _| None,
+            &stack_of(r#"{name:"Alex",properties:[{name:"textures",value:"mine"}]}"#),
+        );
+        resolve_profile(&mut out, on);
+        let Component::Profile(p) = &out.added[0].1 else {
+            panic!()
+        };
+        assert_eq!(p.properties[0].1, "mine");
+    }
+
+    /// A player told of another level is unsettled at far terrain before the packet is queued:
+    /// until the tick settles it again, its requests wait and no tile is sent.
+    #[test]
+    fn a_respawn_unsettles_the_players_far_terrain() {
+        use crate::lod_net::{Request, Service, Wire};
+        #[derive(Default)]
+        struct Tap(std::sync::Mutex<Vec<Vec<u8>>>);
+        impl Wire for Tap {
+            fn send(&self, data: Vec<u8>) {
+                self.0.lock().unwrap().push(data);
+            }
+            fn backlog(&self) -> usize {
+                0
+            }
+        }
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let guest = Guest::new(
+            super::Joined {
+                conn: 3,
+                uuid: 3,
+                name: "Alex".into(),
+                properties: Vec::new(),
+                info: horizon_protocol::packets::configuration::ClientInformation::new(8),
+                brand: "horizon".into(),
+                sender: super::PlayerSender::new(tx, Default::default()),
+                latency: Default::default(),
+                address: "127.0.0.1:25565".parse().unwrap(),
+                expected: false,
+            },
+            13,
+            [0.0, 64.0, 0.0],
+            8,
+        );
+        let service = Service::with_workers(64, Vec::new(), 1);
+        let tap = Arc::new(Tap::default());
+        let seat = service.front().seat(3, tap.clone());
+        guest.sender.set_far_seat(&seat);
+        // Out of reach, so that a judged request is refused at once.
+        let far_off = |id| {
+            Request {
+                id,
+                x: 1 << 20,
+                z: 0,
+                stride: 1,
+                approximate: false,
+            }
+            .encode()
+        };
+        let now = std::time::Instant::now();
+        seat.settle([0.0; 3], "minecraft:overworld", None, None);
+        seat.request(&far_off(1), now);
+        assert_eq!(tap.0.lock().unwrap().len(), 1);
+        guest.send(&play::Clientbound::Respawn(play::Respawn {
+            spawn: play::SpawnInfo {
+                dimension_type: 1,
+                dimension: "minecraft:the_nether".into(),
+                seed: 1,
+                game_type: 0,
+                previous_game_type: None,
+                debug: false,
+                flat: false,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 32,
+            },
+            keep: 3,
+        }));
+        seat.request(&far_off(2), now);
+        assert_eq!(
+            tap.0.lock().unwrap().len(),
+            1,
+            "judged against the old level"
+        );
+        seat.settle([0.0; 3], "minecraft:the_nether", None, None);
+        assert_eq!(tap.0.lock().unwrap().len(), 2);
+        // Any other packet leaves it settled.
+        guest.send(&play::Clientbound::SetTime(play::SetTime {
+            game_time: 0,
+            clocks: Vec::new(),
+        }));
+        seat.request(&far_off(3), now);
+        assert_eq!(tap.0.lock().unwrap().len(), 3);
+    }
+
     /// A consumable a client made goes out as `Consumable.STREAM_CODEC`. A byte
     /// flag is `Codec.BOOL` (non-zero is true). An unknown animation is refused.
     #[test]
@@ -2741,7 +3257,9 @@ mod tests {
     fn builtin_predicate_streams_keep_typed_conjunctions_and_reject_whole_unknown_forms() {
         let ids = |registry: &str, name: &str| match (registry, name) {
             ("minecraft:block", "minecraft:chest") => Some(245),
-            ("minecraft:data_component_type", "minecraft:custom_name") => Some(6),
+            ("minecraft:data_component_type", "minecraft:custom_name") => {
+                Some(component::CUSTOM_NAME)
+            }
             ("minecraft:data_component_predicate_type", "minecraft:custom_data") => Some(4),
             _ => None,
         };
@@ -3035,8 +3553,10 @@ mod tests {
     #[test]
     fn a_stacks_tooltip_display_reaches_the_client() {
         let synced_id = |registry: &str, name: &str| match (registry, name) {
-            ("minecraft:data_component_type", "minecraft:enchantments") => Some(13),
-            ("minecraft:data_component_type", "minecraft:lore") => Some(9),
+            ("minecraft:data_component_type", "minecraft:enchantments") => {
+                Some(component::ENCHANTMENTS)
+            }
+            ("minecraft:data_component_type", "minecraft:lore") => Some(component::LORE),
             _ => None,
         };
         let mut pickaxe = ItemStack::new("minecraft:diamond_pickaxe", 1);
@@ -3065,7 +3585,7 @@ mod tests {
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
                 hide: true,
-                hidden: vec![13, 9],
+                hidden: vec![component::ENCHANTMENTS, component::LORE],
             })
         );
         // The raid captain's banner adds its hidden layers to the stack's own.
@@ -3083,7 +3603,7 @@ mod tests {
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
                 hide: false,
-                hidden: vec![9, component::BANNER_PATTERNS],
+                hidden: vec![component::LORE, component::BANNER_PATTERNS],
             })
         );
     }
@@ -3430,6 +3950,22 @@ mod tests {
                 &format!("scale {scale}"),
             );
         }
+    }
+
+    /// `body_extent()` is the stored body's largest reach from the feet (1.8 without a body): what a splash potion
+    /// widens its search by.
+    #[test]
+    fn body_extent_follows_the_stored_body() {
+        let Some((_assets, resources)) = resources() else {
+            return;
+        };
+        let mut g = guest_at([0.5, 64.0, 0.5]);
+        assert_eq!(g.body_extent(), 1.8);
+        let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        set_base(&mut m, "minecraft:scale", 2.0);
+        m.set_pose(Pose::Standing).unwrap();
+        g.motion = Some(Box::new(m));
+        assert!((g.body_extent() - 3.6).abs() < 1e-5, "{}", g.body_extent());
     }
 
     #[test]

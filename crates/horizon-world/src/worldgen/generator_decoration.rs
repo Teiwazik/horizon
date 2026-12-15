@@ -94,6 +94,11 @@ fn possible_biomes(source: &ResolvedBiomeSource) -> Vec<String> {
             .map(|(_, name)| name.clone())
             .collect(),
         ResolvedBiomeSource::Regions(source) => source.biomes().map(str::to_owned).collect(),
+        // Preserve the parent's feature order, including when the mapper is an identity.
+        ResolvedBiomeSource::Mapped(base, mapper) => possible_biomes(base)
+            .into_iter()
+            .chain(mapper.additions().iter().cloned())
+            .collect(),
         ResolvedBiomeSource::End(source) => [
             &source.center,
             &source.highlands,
@@ -1156,16 +1161,63 @@ fn loot_table_nbt(
     table: &str,
     random: &mut impl horizon_core::random::RandomSource,
 ) -> Option<horizon_core::nbt::Compound> {
+    loot_table_nbt_for(&registry.state(state)?.name, table, random)
+}
+/// [`loot_table_nbt`] for the block named `name`, for worlds that read the
+/// block's name themselves (the live level's `LevelFeatureWorld`).
+pub(crate) fn loot_table_nbt_for(
+    name: &str,
+    table: &str,
+    random: &mut impl horizon_core::random::RandomSource,
+) -> Option<horizon_core::nbt::Compound> {
     use horizon_core::nbt::Tag;
-    let name = registry.state(state)?.name.to_string();
-    if !randomizable_container(&name) {
+    if !randomizable_container(name) {
         return None;
     }
     let mut nbt = horizon_core::nbt::Compound::new();
-    nbt.insert("id".into(), Tag::String(name.as_str().into()));
+    nbt.insert("id".into(), Tag::String(name.into()));
     nbt.insert("LootTable".into(), Tag::String(table.into()));
     nbt.insert("LootTableSeed".into(), Tag::Long(random.next_long()));
     Some(nbt)
+}
+/// `SpikeFeature.placeSpike`'s crystal as entity NBT: `EndCrystal` with its
+/// beam target and invulnerability, `snapTo(position, yaw, 0)`.
+pub(crate) fn end_crystal_nbt(
+    position: [f64; 3],
+    yaw: f32,
+    beam_target: Option<[i32; 3]>,
+    invulnerable: bool,
+) -> horizon_core::nbt::Compound {
+    use horizon_core::nbt::Tag;
+    let mut nbt = horizon_core::nbt::Compound::new();
+    nbt.insert("id".into(), Tag::String("minecraft:end_crystal".into()));
+    nbt.insert(
+        "Pos".into(),
+        Tag::List(position.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+    );
+    nbt.insert(
+        "Rotation".into(),
+        Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(0)]),
+    );
+    nbt.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
+    nbt.insert("ShowBottom".into(), Tag::Byte(1));
+    if let Some(b) = beam_target {
+        nbt.insert("beam_target".into(), Tag::IntArray(b.to_vec()));
+    }
+    nbt
+}
+/// A new End gateway's block entity after
+/// `TheEndGatewayBlockEntity.setExitPosition(exit, exact)`.
+pub(crate) fn end_gateway_exit_nbt(exit: [i32; 3], exact: bool) -> horizon_core::nbt::Compound {
+    use horizon_core::nbt::Tag;
+    let mut nbt = horizon_core::nbt::Compound::new();
+    nbt.insert("id".into(), Tag::String("minecraft:end_gateway".into()));
+    nbt.insert("Age".into(), Tag::Long(0));
+    nbt.insert("exit_portal".into(), Tag::IntArray(exit.to_vec()));
+    if exact {
+        nbt.insert("ExactTeleport".into(), Tag::Byte(1));
+    }
+    nbt
 }
 impl<'a> World<'a> {
     fn blocks(&self) -> Result<&'a BlockBehavior, PlacementQueryError> {
@@ -1206,6 +1258,9 @@ impl SurvivalWorld for World<'_> {
     }
 }
 impl PlacementContext for World<'_> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        Some(self.decoration.bindings.registry())
+    }
     fn state_collision_empty(
         &mut self,
         state: BlockStateId,
@@ -1410,23 +1465,7 @@ impl PlacementContext for World<'_> {
         beam_target: Option<[i32; 3]>,
         invulnerable: bool,
     ) -> Result<(), PlacementQueryError> {
-        use horizon_core::nbt::Tag;
-        let mut nbt = horizon_core::nbt::Compound::new();
-        nbt.insert("id".into(), Tag::String("minecraft:end_crystal".into()));
-        nbt.insert(
-            "Pos".into(),
-            Tag::List(position.iter().map(|v| Tag::Double(v.to_bits())).collect()),
-        );
-        nbt.insert(
-            "Rotation".into(),
-            Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(0)]),
-        );
-        nbt.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
-        nbt.insert("ShowBottom".into(), Tag::Byte(1));
-        if let Some(b) = beam_target {
-            nbt.insert("beam_target".into(), Tag::IntArray(b.to_vec()));
-        }
-        self.add_entity(nbt)
+        self.add_entity(end_crystal_nbt(position, yaw, beam_target, invulnerable))
     }
     fn set_block_entity(
         &mut self,
@@ -1451,15 +1490,7 @@ impl PlacementContext for World<'_> {
         if registry.state(state).map(|s| s.name.as_str()) != Some("minecraft:end_gateway") {
             return Ok(());
         }
-        use horizon_core::nbt::Tag;
-        let mut nbt = horizon_core::nbt::Compound::new();
-        nbt.insert("id".into(), Tag::String("minecraft:end_gateway".into()));
-        nbt.insert("Age".into(), Tag::Long(0));
-        nbt.insert("exit_portal".into(), Tag::IntArray(exit.to_vec()));
-        if exact {
-            nbt.insert("ExactTeleport".into(), Tag::Byte(1));
-        }
-        self.set_block_entity(position, nbt)
+        self.set_block_entity(position, end_gateway_exit_nbt(exit, exact))
     }
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
@@ -1675,6 +1706,15 @@ impl PlacementContext for World<'_> {
     ) -> Result<(), PlacementQueryError> {
         self.region.schedule_block_tick(position, block, delay)
     }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Result<bool, PlacementQueryError> {
+        // Read the stored quart directly. biome_identity applies the block-position zoom.
+        let biome = self.region.noise_biome(&self.biomes, quart)?;
+        let name = self
+            .biome_names
+            .get(biome.0 as usize)
+            .ok_or_else(|| query("unknown biome in the generation palette"))?;
+        Ok(name.as_ref() == id)
+    }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
         if let Some(biome) = self.uniform_biome(position) {
             return Ok(biome);
@@ -1813,15 +1853,20 @@ fn set_feature_bit(bits: &mut Vec<u64>, feature: FeatureIdentity) {
     bits[word] |= 1 << (feature.0 % 64);
 }
 /// Vanilla 26.3 `Biome.shouldFreeze` / `warmEnoughToRain` /
-/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and
-/// `y <= sea_level + 17`, height cooling is not applied, so temperature is
-/// identically `base_temperature` (`>= 0.15_f32` is `false` for `< 0.15_f32`
-/// or `NaN`). Note `shouldFreeze` intentionally ignores `has_precipitation`.
+/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and `y`
+/// is at or below `snow_line::height_cooling_start` (`sea_level + 17`), height
+/// cooling is not applied, so temperature is identically `base_temperature`
+/// (`>= 0.15_f32` is `false` for `< 0.15_f32` or `NaN`). Note `shouldFreeze`
+/// intentionally ignores `has_precipitation`.
 #[inline]
-fn cannot_freeze_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32) -> bool {
+pub(crate) fn cannot_freeze_fast(
+    settings: BiomeTemperatureSettings,
+    y: i32,
+    sea_level: i32,
+) -> bool {
     settings.modifier == TemperatureModifier::None
         && settings.base_temperature >= 0.15_f32
-        && y <= sea_level.wrapping_add(17)
+        && y <= super::snow_line::height_cooling_start(sea_level)
 }
 
 /// Vanilla 26.3 `Biome.shouldSnow` checks
@@ -1829,7 +1874,7 @@ fn cannot_freeze_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32
 /// false when `!has_precipitation` at every height in addition to the
 /// `warmEnoughToRain` fast check.
 #[inline]
-fn cannot_snow_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32) -> bool {
+pub(crate) fn cannot_snow_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32) -> bool {
     !settings.has_precipitation || cannot_freeze_fast(settings, y, sea_level)
 }
 

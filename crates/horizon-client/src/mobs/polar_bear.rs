@@ -88,13 +88,11 @@ impl Goal for PolarBearPanic {
         self.0.stop(m, cx)
     }
 }
-/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`), or
-/// burning.
+/// `DamageTypeTags.PANIC_ENVIRONMENTAL_CAUSES` (`armadillo::environmental`):
+/// burning picks the water, it does not start the panic.
 fn environmental_panic(m: &Mob) -> bool {
-    m.fire_ticks > 0 && !m.kind.flags.fire_immune
-        || m.last_damage.is_some_and(|(d, t)| {
-            super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-        })
+    m.last_damage
+        .is_some_and(|(d, t)| super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40)
 }
 
 /// `PolarBear.setStanding`.
@@ -167,10 +165,11 @@ pub fn stand_box_scale(m: &Mob) -> f32 {
     }
 }
 
-/// `PolarBear.tick`: the stand animation, the warning sound's delay and
-/// `NeutralMob.updatePersistentAnger`.
+/// `PolarBear.tick`'s server half: the warning sound's delay and
+/// `NeutralMob.updatePersistentAnger`. The stand animation (`client_tick`)
+/// runs only where `level().isClientSide()`: a server's bear keeps its resting
+/// box and eye height while it rears up, so it looks at its target from there.
 pub fn ai_step(m: &mut Mob, w: &MobWorld) {
-    client_tick(m);
     if m.extra.counter > 0 {
         m.extra.counter -= 1;
     }

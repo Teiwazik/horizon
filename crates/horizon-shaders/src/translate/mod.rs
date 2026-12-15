@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use naga::ShaderStage;
-use naga::front::glsl::{Frontend, Options};
+use naga::front::glsl::Options;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::Preprocessed;
@@ -288,6 +288,8 @@ const GBUFFERS_MATRICES: &str = "    hz_ModelViewMatrix = gbufferModelView;\n   
      hz_TextureMatrix = mat4[8](mat4(1.0), hz_light, hz_light, mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0), mat4(1.0));\n";
 
 /// `pp` with `declaration` after its leading directives (`#version`, `#extension`...).
+/// The declaration's own lines get default origins at the insertion point, so the code
+/// and origin lines stay parallel and later lines keep their authored places.
 fn with_declaration(pp: &Preprocessed, declaration: &str) -> Preprocessed {
     let mut at = 0;
     for line in pp.code.split_inclusive('\n') {
@@ -298,7 +300,17 @@ fn with_declaration(pp: &Preprocessed, declaration: &str) -> Preprocessed {
         at += line.len();
     }
     let code = format!("{}{declaration}\n{}", &pp.code[..at], &pp.code[at..]);
-    Preprocessed { code, ..pp.clone() }
+    let mut lines = pp.lines.clone();
+    let at_line = pp.code[..at].matches('\n').count().min(lines.len());
+    lines.splice(
+        at_line..at_line,
+        std::iter::repeat_n(crate::Origin::default(), declaration.split('\n').count()),
+    );
+    Preprocessed {
+        code,
+        lines,
+        ..pp.clone()
+    }
 }
 
 /// Whether `code` names `name` (a whole identifier).
@@ -1305,8 +1317,23 @@ pub(super) fn split_sampler(ty: &str) -> (String, &'static str) {
     (base, if shadow { "samplerShadow" } else { "sampler" })
 }
 
-/// Parses and validates one stage; errors at the pack's files and lines.
+/// Parses and validates one stage; errors at the pack's files and lines. Both recurse per level
+/// of the stage's nesting, so both run on the stack sized for it (`crate::on_glsl_stack`).
 fn compile(stage: &Stage, text: &str, header_lines: usize) -> Result<naga::Module, Vec<Error>> {
+    crate::on_glsl_stack(|| compile_here(stage, text, header_lines)).unwrap_or_else(|message| {
+        Err(vec![Error {
+            file: stage.pp.files.first().cloned().unwrap_or_default(),
+            line: 1,
+            message,
+        }])
+    })
+}
+
+fn compile_here(
+    stage: &Stage,
+    text: &str,
+    header_lines: usize,
+) -> Result<naga::Module, Vec<Error>> {
     let specialized = image_parameters::rewrite(text).map_err(|message| {
         vec![Error {
             file: stage.pp.files.first().cloned().unwrap_or_default(),
@@ -1341,14 +1368,12 @@ fn compile(stage: &Stage, text: &str, header_lines: usize) -> Result<naga::Modul
         }
     };
     let parse = |text: &str| {
-        Frontend::default()
-            .parse(&Options::from(stage.kind), text)
-            .map_err(|e| {
-                e.errors
-                    .into_iter()
-                    .map(|e| at(text, e.meta, e.kind.to_string()))
-                    .collect::<Vec<_>>()
-            })
+        crate::parse_glsl(&Options::from(stage.kind), text).map_err(|e| {
+            e.errors
+                .into_iter()
+                .map(|e| at(text, e.meta, e.kind.to_string()))
+                .collect::<Vec<_>>()
+        })
     };
     // naga's frontend refuses a few things GL takes: a scalar's swizzle (`f.x`, GLSL 4.20), a
     // matrix column's component written to (`m[1].y =`) and `min`/`max`/`clamp` of a `uint` and
@@ -1358,7 +1383,7 @@ fn compile(stage: &Stage, text: &str, header_lines: usize) -> Result<naga::Modul
     let mut tries = 0;
     let mut module = loop {
         tries += 1;
-        match Frontend::default().parse(&Options::from(stage.kind), &text) {
+        match crate::parse_glsl(&Options::from(stage.kind), &text) {
             Ok(m) => break m,
             Err(e) => match e.errors.iter().find_map(|e| {
                 scalar_swizzle(&text, e)
@@ -1698,6 +1723,24 @@ mod tests {
         let p = item_program("gbuffers_hand", longer, "currentRenderedItemId2", &hand)
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert!(!p.interface.draw);
+    }
+
+    /// A declaration inserted into a stage brings its own (default) origins with it, so
+    /// the pack's lines after it keep pointing at their authored lines.
+    #[test]
+    fn declarations_inserted_into_a_stage_keep_origin_parity() {
+        let pp = Preprocessed {
+            code: "#version 430\n\nfloat a;\nfloat b;".into(),
+            lines: (1..=4)
+                .map(|line| crate::Origin { file: 0, line })
+                .collect(),
+            files: vec!["stage.fsh".into()],
+            ..Default::default()
+        };
+        let out = with_declaration(&pp, "uniform float x;\nuniform float y;");
+        assert_eq!(out.line_error(), None, "{:?}", out.code);
+        assert_eq!(out.locate(4), "stage.fsh:3");
+        assert_eq!(out.locate(5), "stage.fsh:4");
     }
 
     #[test]

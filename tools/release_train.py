@@ -76,9 +76,9 @@ LAUNCHER_PATHS = [
     "launcher/",
     "crates/horizon-addresses/",
     "crates/horizon-anticheat/",
+    "crates/horizon-antidupe/",
     "crates/horizon-assets/",
     "crates/horizon-bench/",
-    "crates/horizon-chat-filter/",
     "crates/horizon-core/",
     "crates/horizon-cosmetics/",
     "crates/horizon-friends/",
@@ -103,6 +103,7 @@ LAUNCHER_PATHS = [
     "crates/horizon-server-files/",
     "crates/horizon-server-launch/",
     "crates/horizon-shader-api/",
+    "crates/horizon-simd/",
     "crates/horizon-system/",
     "crates/horizon-telemetry/",
     "crates/horizon-theme/",
@@ -183,7 +184,7 @@ def exporters():
 
 def player_facing(path, kind, exporter_paths=frozenset()):
     """Whether a change to path ships to players in a release of this kind."""
-    if path.endswith(".md") or re.match(r"(crates|launcher)/([\w-]+/)?(examples|tests|benches)/", path):
+    if path.endswith(".md") or re.match(r"(crates|launcher)/([\w-]+/)?(examples|tests|[\w-]+-tests|benches)/", path):
         return False
     if kind == "launcher":
         return any(path.startswith(p) for p in LAUNCHER_RELEASE_PATHS) and not any(path.startswith(p) for p in LAUNCHER_IGNORED)

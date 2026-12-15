@@ -7,11 +7,14 @@ use super::{
     native_scene::{SceneBlock, scene_matrix},
     native_scene_live::{LiveScenes, check, facing_viewer, lives, scene_key, ticks_to_run},
 };
+use crate::game::host::draw::GameDrawContext;
 use glam::Vec3;
+use horizon_client::hud::{Blend, HudBatch};
 use horizon_world::registry::BlockStateId;
 use mod_api::{
-    Compound, GuiEntity, SCENE_CATCH_UP, SCENE_MAX_ANIMATING, SCENE_MAX_ENTITIES,
-    SCENE_MAX_PARTICLES, Scene, SceneClock, SceneEntity, SceneError, SceneParticle, SceneView,
+    Compound, DrawContext as _, GuiEntity, SCENE_CATCH_UP, SCENE_MAX_ANIMATING, SCENE_MAX_ENTITIES,
+    SCENE_MAX_PARTICLES, SCENE_MAX_TEXTURED_QUADS, Scene, SceneClock, SceneEntity, SceneError,
+    SceneParticle, SceneTexturedQuad, SceneView, SceneWithQuadsError,
 };
 
 fn cow(pos: [f64; 3]) -> SceneEntity {
@@ -152,6 +155,7 @@ fn a_scene_starts_over_when_its_blocks_change() {
             pos: [0, 0, 0],
             state: BlockStateId(state),
             entity: None,
+            light: None,
         }]
     };
     assert_eq!(scene_key(&blocks(5)), scene_key(&blocks(5)));
@@ -183,10 +187,223 @@ fn lit_furnace(game: &super::Game<'_>) -> mod_api::BlockState {
 
 /// Draws `scene` as `DrawContext::draw_scene` does: the result and the vertices drawn.
 fn draw(game: &super::Game<'_>, scene: &Scene, view: SceneView) -> (Result<(), SceneError>, usize) {
-    let mut batch = horizon_client::hud::HudBatch::scratch([320, 240]);
-    let result = crate::game::api_values::aggregates::scene_blocks(&scene.blocks)
-        .and_then(|prepared| game.native_draw_scene(&mut batch, RECT, &prepared, scene, view));
+    let mut batch = HudBatch::scratch([320, 240]);
+    let result = GameDrawContext::new(game, &mut batch).draw_scene(RECT, scene, view);
     (result, batch.vertices.len())
+}
+
+#[test]
+#[ignore = "daily"]
+fn posed_scene_sections_move_independently_in_one_depth_pass() {
+    use crate::game::api_values::TryIntoApi as _;
+    use mod_api::{SceneSection, SceneSectionError};
+
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap()
+            .try_into_api()
+            .unwrap();
+        let scene = Scene::new(vec![
+            mod_api::SceneBlock::new([0, 0, 0], stone, None),
+            mod_api::SceneBlock::new([1, 0, 0], stone, None),
+        ]);
+        let view = SceneView::new([0.0; 3], 0.0, 0.0, 20.0);
+        let pose = SceneSection::new(1, 1, [0.25, 0.75, 0.0], [0.0, 90.0, 0.0], [0.0; 3]);
+        let mut batch = HudBatch::scratch([320, 240]);
+        let mut context = GameDrawContext::new(game, &mut batch);
+        let overlapping = SceneSection::new(0, 2, [0.0; 3], [0.0; 3], [0.0; 3]);
+        assert_eq!(
+            context.draw_scene_with_sections(RECT, &scene, view, &[overlapping, pose]),
+            Err(SceneSectionError::BadSection { index: 1 })
+        );
+        drop(context);
+        assert!(batch.vertices.is_empty());
+
+        GameDrawContext::new(game, &mut batch)
+            .draw_scene_with_sections(RECT, &scene, view, &[pose])
+            .unwrap();
+        let ends = |include: fn(f32) -> bool| {
+            batch
+                .vertices
+                .iter()
+                .filter(|v| include(v.pos[1]))
+                .map(|v| v.pos[0])
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), x| {
+                    (lo.min(x), hi.max(x))
+                })
+        };
+        // With the unturned camera, pixel x is 60 - 20 * scene x.
+        // The raised cube turns [1,2] of X into [0,1] of -Z and [0,1] of Z
+        // into [0,1] of X, then shifts right in scene axes by a quarter block.
+        for (got, want) in [
+            (ends(|y| y < 20.0), (35.0, 55.0)),
+            (ends(|y| y > 48.0), (40.0, 60.0)),
+        ] {
+            assert!(
+                (got.0 - want.0).abs() < 0.001 && (got.1 - want.1).abs() < 0.001,
+                "{got:?}"
+            );
+        }
+        assert_eq!(
+            batch.blends.len(),
+            1,
+            "both cubes test against the same depth buffer"
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn textured_faces_use_the_real_atlas_and_share_the_scene_clip_and_depth() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let scene = Scene::new(vec![mod_api::SceneBlock::new(
+            [0, 0, 0],
+            lit_furnace(game),
+            None,
+        )]);
+        let view = SceneView::new([0.5; 3], 0.0, 0.0, 20.0);
+        let corners = [
+            [0.0, 1.0, 2.0],
+            [1.0, 1.0, 2.0],
+            [1.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+        ];
+        let uv = [[0.25, 0.125], [0.75, 0.0], [1.0, 0.875], [0.0, 1.0]];
+        let quad = SceneTexturedQuad::new("minecraft:block/water_still", corners, uv, 0xA010_80FF);
+        let mut batch = HudBatch::scratch([320, 240]);
+        assert_eq!(
+            GameDrawContext::new(game, &mut batch).draw_scene_with_quads(
+                RECT,
+                &scene,
+                view,
+                &[quad]
+            ),
+            Ok(())
+        );
+        assert!(
+            batch.vertices.len() > 6,
+            "faces and block share the same run"
+        );
+        assert_eq!(
+            batch.blends,
+            vec![(
+                0..batch.vertices.len() as u32,
+                Blend::Depth([10, 10, 100, 80])
+            )]
+        );
+        let sprite = game.gui.atlas.sprites["block/water_still"];
+        let pos = [[70.0, 40.0], [50.0, 40.0], [50.0, 60.0], [70.0, 60.0]];
+        for (v, i) in batch.vertices[..6].iter().zip([0, 1, 2, 0, 2, 3]) {
+            assert_eq!(v.pos, pos[i]);
+            assert_eq!(v.color, 0xA0FF_8010);
+            assert_eq!(v.depth, 1.0, "the rear face is farthest");
+            let [u, w] = uv[i];
+            assert!((v.uv[0] - ((1.0 - u) * sprite.u0 + u * sprite.u1)).abs() < 1e-6);
+            assert!((v.uv[1] - ((1.0 - w) * sprite.v0 + w * sprite.v1)).abs() < 1e-6);
+        }
+        assert!(batch.vertices[6..].iter().all(|v| v.depth < 1.0));
+        assert_eq!(game.live_scenes.borrow().len(), 0);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn invalid_textured_faces_do_not_touch_the_batch_or_keep_or_advance_a_scene() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let scene = |id, tick| Scene::new(Vec::new()).with_clock(SceneClock::new(id, tick, 0.0));
+        let quad = SceneTexturedQuad::new(
+            "block/water_flow",
+            [
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            0xFFFF_FFFF,
+        );
+        assert_eq!(draw(game, &scene(4, 0), view()).0, Ok(()));
+        game.frames += 1;
+        let mut batch = HudBatch::scratch([320, 240]);
+        let mut bad_uv = quad.clone();
+        bad_uv.uv[3][1] = 1.01;
+        let mut bad_pos = quad.clone();
+        bad_pos.corners[2][0] = f32::NAN;
+        let mut bad_name = quad.clone();
+        bad_name.sprite = "guide:missing".into();
+        let check = |batch: &mut HudBatch, input: &[SceneTexturedQuad], error| {
+            assert_eq!(
+                GameDrawContext::new(game, batch).draw_scene_with_quads(
+                    RECT,
+                    &scene(4, 1),
+                    view(),
+                    input
+                ),
+                Err(error)
+            );
+            assert!(
+                batch.vertices.is_empty() && batch.blends.is_empty() && batch.patches.is_empty()
+            );
+            assert_eq!(game.scene_tick("", 4), Some(0));
+        };
+        check(
+            &mut batch,
+            &[quad.clone(), bad_uv],
+            SceneWithQuadsError::BadTexturedQuad { index: 1 },
+        );
+        check(
+            &mut batch,
+            &[quad.clone(), bad_pos],
+            SceneWithQuadsError::BadTexturedQuad { index: 1 },
+        );
+        check(
+            &mut batch,
+            &[quad.clone(), bad_name],
+            SceneWithQuadsError::UnknownSprite { index: 1 },
+        );
+        check(
+            &mut batch,
+            &vec![quad.clone(); SCENE_MAX_TEXTURED_QUADS + 1],
+            SceneWithQuadsError::TooManyTexturedQuads,
+        );
+        for id in 0..4 {
+            assert_eq!(draw(game, &scene(id, 0), view()).0, Ok(()), "scene {id}");
+        }
+        // Neither refusal spent a slot. Both kinds of budget fallback still draw the
+        // current frame's quads: with a cached scene (4) or without one (5).
+        for id in [4, 5] {
+            let before = batch.vertices.len();
+            assert_eq!(
+                GameDrawContext::new(game, &mut batch).draw_scene_with_quads(
+                    RECT,
+                    &scene(id, 1),
+                    view(),
+                    std::slice::from_ref(&quad),
+                ),
+                Err(SceneWithQuadsError::Scene(SceneError::TooManyScenes))
+            );
+            assert_eq!(batch.vertices.len(), before + 6);
+        }
+        assert_eq!(game.scene_tick("", 4), Some(0));
+        assert_eq!(game.scene_tick("", 5), None);
+        game.frames += 1;
+        let before = batch.vertices.len();
+        assert_eq!(
+            GameDrawContext::new(game, &mut batch).draw_scene_with_quads(
+                RECT,
+                &scene(4, 1),
+                view(),
+                &[quad]
+            ),
+            Ok(())
+        );
+        assert_eq!(batch.vertices.len(), before + 6);
+        assert_eq!(game.scene_tick("", 4), Some(1));
+    });
 }
 
 /// A lit furnace's scene `id` run from tick 0 to each of `ticks` in turn, one frame each.
@@ -327,6 +544,45 @@ fn a_furnaces_particles_replay_pause_step_and_start_over_from_the_last_twenty_ti
 
 #[test]
 #[ignore = "daily"]
+fn a_particle_only_scene_spawns_once_and_keeps_drawing_without_new_particles() {
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let scene =
+            Scene::new(Vec::new()).with_clock(SceneClock::new(27, 7, 0.0).animate_blocks(false));
+        let puff = smoke([0.5, 0.5, 0.5], [0.0; 3]);
+        let initial = scene.clone().with_particles(vec![puff.clone()]);
+        assert_eq!(draw(game, &initial, view()).0, Ok(()));
+        assert_eq!(game.scene_tick("", 27), Some(7));
+        assert!(game.scene_particles("", 27).is_empty());
+
+        // Repainting the same tick does not queue either copy again.
+        run(game, &scene.clone().with_particles(vec![puff; 2]), [7]);
+        run(game, &scene, [8]);
+        let live = game.scene_particles("", 27);
+        assert_eq!(live.len(), 1);
+
+        let mut paused = scene.clone();
+        paused.clock.as_mut().unwrap().tick = 8;
+        let (result, vertices) = draw(game, &paused, view());
+        assert_eq!(result, Ok(()));
+        assert!(
+            vertices > 0,
+            "the live particle is drawn without any new particles"
+        );
+        assert_eq!(game.scene_particles("", 27), live);
+
+        run(game, &scene, [9]);
+        let aged = game.scene_particles("", 27);
+        assert_eq!(aged.len(), 1);
+        assert_eq!(aged[0].2, live[0].2 + 1);
+
+        // Rewinding the clock retires the particle with the old scene.
+        run(game, &scene, [7]);
+        assert!(game.scene_particles("", 27).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_scene_holds_at_most_512_live_particles_the_blocks_own_counted() {
     crate::game::native_entity_refs::tests::with_client_game(|game| {
         let blocks = vec![mod_api::SceneBlock::new([0, 0, 0], lit_furnace(game), None)];
@@ -439,4 +695,370 @@ fn two_mods_scenes_of_the_same_id_keep_their_own_state() {
         assert!(!game.scene_particles("guide", 1).is_empty());
         assert!(game.scene_particles("ponder", 1).is_empty());
     });
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_guide_ticks_another_mods_block_entity_copy_and_draws_its_changed_fields() {
+    use crate::game::execution_role::ExecutionRole;
+    use crate::game::native_entity_refs::tests::{run_fresh_cases, with_game_role};
+    use horizon_client::{
+        chunk::Chunk,
+        containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields},
+        hud::HudBatch,
+    };
+    use mod_api::{
+        BlockEntityClientTickEvent, BlockEntityClientTicksEvent, BlockEntityPart,
+        BlockEntitySceneTickEvent, BlockEntitySubmitEvent, BlockPart, BlocksEvent, ClientHost,
+        GuiLayerPostEvent, Hooks, Identifier, Registrar, RegistrationContext, SceneBlockEntity,
+        Tag,
+    };
+    use std::sync::{Arc, Mutex};
+
+    const BLOCK: &str = "scene_machine:casing";
+    const KIND: &str = "scene_machine:rotor";
+    const POS: [i32; 3] = [0, 64, 0];
+    static TICKS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static DRAW_TIME: Mutex<Option<(i64, f32, f64)>> = Mutex::new(None);
+
+    fn phase(nbt: &Compound) -> i32 {
+        let Some(Tag::Int(phase)) = nbt.get(&"phase".into()) else {
+            panic!("fixture fields have no phase");
+        };
+        *phase
+    }
+
+    struct Rotor;
+    #[mod_api::horizon_part]
+    impl BlockPart for Rotor {}
+    #[mod_api::horizon_part]
+    impl BlockEntityPart for Rotor {
+        fn block_entity_scene_tick(&self, event: &mut BlockEntitySceneTickEvent<'_>) {
+            assert_eq!(event.pos, POS);
+            TICKS.lock().unwrap().push(event.tick);
+            let next = phase(&event.fields.nbt) + 1;
+            event.fields.nbt.insert("phase".into(), Tag::Int(next));
+        }
+
+        fn block_entity_client_ticks(
+            &self,
+            _: &dyn ClientHost,
+            event: &mut BlockEntityClientTicksEvent<'_>,
+        ) {
+            event.ticks = true;
+        }
+
+        fn block_entity_client_tick(
+            &self,
+            _: &mut dyn ClientHost,
+            _: &mut BlockEntityClientTickEvent<'_>,
+        ) {
+            panic!("drawing a guide must never run a world ticker");
+        }
+
+        fn block_entity_submit(&self, _: &dyn ClientHost, event: &mut BlockEntitySubmitEvent<'_>) {
+            assert_eq!(event.entity.id(), KIND);
+            assert_eq!(event.pos, POS);
+            let draw = &mut *event.draw;
+            *DRAW_TIME.lock().unwrap() =
+                Some((draw.game_time(), draw.partial(), draw.animation_time()));
+            let x = 0.125 + phase(&event.entity.nbt) as f32 / 32.0;
+            assert!(draw.quad(
+                "block/stone",
+                [
+                    [x, 0.75, -0.25],
+                    [x, 0.25, -0.25],
+                    [x + 0.125, 0.25, -0.25],
+                    [x + 0.125, 0.75, -0.25],
+                ],
+                [0.0, 0.0, 16.0, 16.0],
+                0xFF_0000,
+            ));
+        }
+    }
+
+    struct Machine;
+    #[mod_api::__subscriptions]
+    impl Hooks for Machine {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let kind = r.block_entity_type("rotor").blocks(&[BLOCK]).build();
+            r.block_entity_part(&kind, Rotor).unwrap();
+        }
+        fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+            event
+                .blocks
+                .push(mod_api::Block::new(BLOCK, "minecraft:stone"));
+        }
+    }
+
+    struct Guide {
+        layer: &'static str,
+        scene: Arc<Mutex<Option<Scene>>>,
+    }
+    #[mod_api::__subscriptions]
+    impl Hooks for Guide {
+        fn gui_layer_post(&self, _: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
+            if event.layer == self.layer {
+                event
+                    .draw
+                    .draw_scene(
+                        RECT,
+                        self.scene.lock().unwrap().as_ref().unwrap(),
+                        SceneView::new([0.5, 64.5, 0.5], 0.0, 0.0, 20.0),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    if run_fresh_cases(
+        "game::native_scene_live_tests::a_guide_ticks_another_mods_block_entity_copy_and_draws_its_changed_fields",
+        "HORIZON_SCENE_BLOCK_ENTITY_TICK_CHILD",
+        &["game"],
+    ) {
+        return;
+    }
+    let input = Arc::new(Mutex::new(None));
+    let guide = |id| {
+        mod_api::ModEntry::new(
+            id,
+            Box::new(Guide {
+                layer: id,
+                scene: Arc::clone(&input),
+            }),
+        )
+    };
+    let mods: mod_api::Mods = vec![
+        mod_api::ModEntry::new("scene_machine", Box::new(Machine)),
+        guide("scene_guide"),
+        guide("other_guide"),
+    ]
+    .into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let root = crate::game::mods::content_root(&base, &Default::default())
+        .unwrap()
+        .prepared()
+        .to_path_buf();
+    with_game_role(root, ExecutionRole::Client, |game| {
+        use crate::game::api_values::TryIntoApi as _;
+
+        let state = game.pack.assets.registry.default_state(BLOCK).unwrap();
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        game.world.set(0, 64, 0, state).unwrap();
+        let mut nbt = Compound::new();
+        nbt.insert("phase".into(), Tag::Int(91));
+        let real = ModBlockEntity::new(
+            KIND.into(),
+            ModBlockEntityFields {
+                nbt,
+                ..Default::default()
+            },
+        );
+        let revision = real.revision();
+        game.world
+            .block_entities
+            .insert((0, 64, 0), BlockEntity::Mod(Box::new(real)));
+        game.world.game_time = 500;
+        let client_time = (
+            game.world.game_time,
+            game.clock.fraction() as f32,
+            game.animation_time(),
+        );
+        let scene = |phase| {
+            let mut block_entity =
+                SceneBlockEntity::new(Identifier::parse(KIND).unwrap(), Default::default());
+            block_entity
+                .fields
+                .nbt
+                .insert("phase".into(), Tag::Int(phase));
+            Scene::new(vec![mod_api::SceneBlock::new(
+                POS,
+                state.try_into_api().unwrap(),
+                Some(block_entity),
+            )])
+        };
+        let mut frame = |owner, scene, phase, time| {
+            *input.lock().unwrap() = Some(scene);
+            game.frames += 1;
+            let mut batch = HudBatch::scratch([320, 240]);
+            game.native_gui_layer_post(owner, &mut batch);
+            assert_eq!(DRAW_TIME.lock().unwrap().take().unwrap(), time);
+            // The six red vertices come from the type's real renderer, not the stone model.
+            let red = batch
+                .vertices
+                .iter()
+                .filter(|v| v.color & 0x00FF_FF00 == 0 && v.color & 0xFF != 0)
+                .collect::<Vec<_>>();
+            assert_eq!(red.len(), 6);
+            let x = 60.0 - (0.125 + phase as f32 / 32.0 - 0.5) * 20.0;
+            assert!((red[0].pos[0] - x).abs() < 0.001, "phase {phase} not drawn");
+        };
+        let at = |seed, tick| {
+            scene(seed).with_clock(SceneClock::new(1, tick, 0.25).animate_blocks(false))
+        };
+        let time = |tick| (tick, 0.25, tick as f64 + 0.25);
+        frame("scene_guide", scene(3), 3, client_time);
+        frame("scene_guide", at(3, 7), 3, time(7));
+        frame("scene_guide", at(3, 8), 4, time(8));
+        frame("scene_guide", at(3, 8), 4, time(8));
+        frame("other_guide", at(3, 8), 3, time(8));
+        frame("scene_guide", at(3, 11), 7, time(11));
+        assert_eq!(std::mem::take(&mut *TICKS.lock().unwrap()), [8, 9, 10, 11]);
+        frame("scene_guide", at(3, 100), 23, time(100));
+        assert_eq!(*TICKS.lock().unwrap(), (81..=100).collect::<Vec<_>>());
+        TICKS.lock().unwrap().clear();
+        frame("scene_guide", at(3, 9), 3, time(9));
+        frame("scene_guide", at(6, 10), 6, time(10));
+        frame("scene_guide", at(6, 11), 7, time(11));
+        assert_eq!(*TICKS.lock().unwrap(), [11]);
+
+        let Some(BlockEntity::Mod(real)) = game.world.block_entities.get(&(0, 64, 0)) else {
+            panic!("the scene changed the world's block entity");
+        };
+        assert_eq!(phase(&real.nbt), 91);
+        assert_eq!(real.revision(), revision);
+        assert_eq!(game.world.block(0, 64, 0), state);
+        assert_eq!(game.world.game_time, 500);
+    });
+}
+
+/// #20530: a mod particle spawned in a GUI scene draws a frame of its own
+/// sprite set from the packed atlas, not the smoke/dust fallback. The
+/// fixture namespace is written into the prepared resources root for the
+/// duration of the test (the atlas and particle resolution read it at
+/// game load), then removed.
+#[test]
+#[ignore = "daily"]
+fn a_scene_mod_particle_draws_its_own_sprite_set() {
+    use crate::game::native_entity_refs::tests::run_fresh_cases;
+    if run_fresh_cases(
+        "game::native_scene_live_tests::a_scene_mod_particle_draws_its_own_sprite_set",
+        "HORIZON_SCENE_SPARK_CHILD",
+        &["game"],
+    ) {
+        return;
+    }
+    struct Drift;
+    impl mod_api::ParticleProvider for Drift {
+        fn tick(&self, particle: &mut mod_api::ModParticle) {
+            particle.position[0] += 0.1;
+            particle.position[1] = 5.0;
+            particle.frame = 1;
+        }
+    }
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for SparkProvider {
+        fn register_particle_providers(
+            &self,
+            _: &mod_api::RegistrationContext,
+            event: &mut mod_api::RegisterParticleProvidersEvent<'_>,
+        ) {
+            event
+                .providers
+                .register("scenespark:spark".into(), std::sync::Arc::new(Drift));
+        }
+    }
+    struct SparkProvider;
+    // A 1x1 transparent PNG.
+    const PNG: [u8; 67] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let ns = base.join("assets/scenespark");
+    std::fs::create_dir_all(ns.join("particles")).unwrap();
+    std::fs::create_dir_all(ns.join("textures/particle")).unwrap();
+    std::fs::write(
+        ns.join("particles/spark.json"),
+        br#"{"textures":["scenespark:spark_a","scenespark:spark_b"]}"#,
+    )
+    .unwrap();
+    std::fs::write(ns.join("textures/particle/spark_a.png"), PNG).unwrap();
+    std::fs::write(ns.join("textures/particle/spark_b.png"), PNG).unwrap();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "scenespark",
+        Box::new(SparkProvider),
+    )]
+    .into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    let root = crate::game::mods::content_root(&base, &Default::default())
+        .unwrap()
+        .prepared()
+        .to_path_buf();
+    let mut captured: Option<(
+        Option<horizon_client::hud::Rect>,
+        Option<horizon_client::hud::Rect>,
+        Vec<[f32; 2]>,
+        Vec<String>,
+        Vec<([f64; 3], [f64; 3], i32)>,
+    )> = None;
+    // `run_with` registers the mods' particle providers before the game
+    // loads; the fixture bypasses it, so register the test mod's here.
+    assert!(horizon_client::particles::register_particle_providers(
+        [(
+            "scenespark:spark".to_owned(),
+            std::sync::Arc::new(Drift) as std::sync::Arc<dyn mod_api::ParticleProvider>,
+        )]
+        .into_iter()
+        .collect(),
+    ));
+    crate::game::native_entity_refs::tests::with_game_role(
+        root,
+        crate::game::execution_role::ExecutionRole::Client,
+        |game| {
+            let key = mod_api::__private::particle_named_key("scenespark:spark")
+                .expect("the fixture particle resolved");
+            let mut batch = HudBatch::scratch([320, 240]);
+            for tick in 0..=2 {
+                let scene = Scene::new(Vec::new())
+                    .with_clock(SceneClock::new(97, tick, 0.0))
+                    .with_particles(vec![SceneParticle::new(
+                        mod_api::ParticleOptions::simple(key),
+                        [0.5, 0.5, 0.5],
+                        [0.0; 3],
+                    )]);
+                GameDrawContext::new(game, &mut batch)
+                    .draw_scene(RECT, &scene, view())
+                    .expect("the scene draws");
+            }
+            captured = Some((
+                game.gui.atlas.sprites.get("scenespark:particle/spark_a").cloned(),
+                game.gui.atlas.sprites.get("scenespark:particle/spark_b").cloned(),
+                batch.vertices.iter().map(|v| v.uv).collect(),
+                game
+                    .gui
+                    .atlas
+                    .sprites
+                    .keys()
+                    .filter(|k| k.contains("scenespark"))
+                    .cloned()
+                    .collect(),
+                game.scene_particles("", 97),
+            ));
+        },
+    );
+    let _ = std::fs::remove_dir_all(&ns);
+    let (spark_a, spark_b, uvs, spark_keys, positions) = captured.expect("the scene drew");
+    assert!(
+        positions.iter().any(|(pos, _, _)| (pos[1] - 5.0).abs() < 1e-6),
+        "the provider ticked the scene particle: {positions:?}"
+    );
+    let b = spark_b.expect("spark_b packed into the atlas");
+    let _ = spark_a;
+    let inside = |uv: [f32; 2], r: &horizon_client::hud::Rect| {
+        uv[0] >= r.u0 && uv[0] <= r.u1 && uv[1] >= r.v0 && uv[1] <= r.v1
+    };
+    assert!(
+        uvs.iter().any(|uv| inside(*uv, &b)),
+        "no vertex uv in the provider-chosen spark frame; spark keys {spark_keys:?};          first uvs {:?}",
+        &uvs[..uvs.len().min(4)]
+    );
 }

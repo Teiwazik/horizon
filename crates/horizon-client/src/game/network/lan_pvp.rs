@@ -4,7 +4,11 @@
 //! attack (blocking, armour, knockback), when the `pvp` game rule allows it
 //! (`ServerPlayer.canHarmPlayer`, `isPvpAllowed`). A player's arrow on
 //! another player lands the same way.
-use super::{Game, lan_mobs::guest_bounds, mace::Spared};
+use super::{
+    Game,
+    lan_mobs::guest_bounds,
+    mace::{PlayerTarget, Spared},
+};
 use horizon_client::enchant::EffectContext;
 
 use horizon_client::{
@@ -29,6 +33,60 @@ pub(super) fn meets_players(kind: &ProjectileKind) -> bool {
             | ProjectileKind::Egg
             | ProjectileKind::Thrown(_)
     )
+}
+
+/// Whether a sweep from `from` with the box `hit_box` reaches the guest: close (the distance first, which rules out
+/// all but the few nearby before the level's name is compared), in the level, loaded, alive, not a spectator, not the
+/// attacker, and its box meets the sweep's.
+fn guest_swept(
+    host: &super::lan::LanHost,
+    g: &horizon_client::lan::guest::Guest,
+    from: Vec3,
+    hit_box: Aabb,
+    attacker: Option<u32>,
+) -> bool {
+    Vec3::new(g.position[0], g.position[1], g.position[2]).distance_squared(from) < 9.0
+        && host.hub.here(g)
+        && g.loaded
+        && !g.dead
+        && !g.spectator()
+        && attacker != Some(g.conn)
+        && guest_bounds(g).intersects(hit_box)
+}
+
+/// The rows of the guests a sweep reaches, in row order. Only the rows whose box meets the sweep's box can pass
+/// the test (its last term): the hub's box index names them, so a sweep does not walk every guest.
+pub(super) fn swept_guests(
+    host: &super::lan::LanHost,
+    from: Vec3,
+    hit_box: Aabb,
+    attacker: Option<u32>,
+) -> Vec<usize> {
+    let mut rows = Vec::new();
+    host.hub
+        .guests
+        .each_meeting(hit_box, |row, _| rows.push(row));
+    rows.sort_unstable();
+    rows.dedup();
+    rows.retain(|&row| guest_swept(host, &host.hub.guests[row], from, hit_box, attacker));
+    rows
+}
+
+/// [`swept_guests`] from a walk over every guest: the reference the box index is compared with.
+#[cfg(test)]
+pub(super) fn swept_guests_walk(
+    host: &super::lan::LanHost,
+    from: Vec3,
+    hit_box: Aabb,
+    attacker: Option<u32>,
+) -> Vec<usize> {
+    host.hub
+        .guests
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| guest_swept(host, g, from, hit_box, attacker))
+        .map(|(row, _)| row)
+        .collect()
 }
 
 /// Who a player's attack lands on: a player by connection.
@@ -59,6 +117,10 @@ pub(super) struct Strike {
     from: [f64; 3],
     /// `getSecondsToDisableBlocking` of the attacker's weapon.
     disable_blocking: f32,
+    /// `Player.attack`'s damage source: `player_attack`, or `mace_smash` for a mace after a fall
+    /// (the weapon's own `damage_type` component first). It names the death message
+    /// ("was smashed by") and is what the damage hooks see.
+    damage_type: String,
     sweep: Option<[f64; 3]>,
     /// `causeExtraKnockback`: its strength and direction (the attacker's
     /// yaw), and whether the hit is a sprinting knockback attack.
@@ -72,6 +134,23 @@ pub(super) struct Strike {
     /// The weapon's `minecraft:ignite` (Fire Aspect) on the victim, in
     /// seconds (`EnchantmentHelper.doPostAttackEffects`).
     ignite: f32,
+}
+
+#[cfg(test)]
+#[path = "tests/pvp_damage_dealt_tests.rs"]
+mod damage_dealt_tests;
+
+/// What a player's blow did to the player it hurt, for the attacker's
+/// `Player.setLastHurtMob` and `damageStatsAndHearts`.
+#[derive(Debug)]
+pub(super) struct Dealt {
+    /// The victim's entity id.
+    pub(super) id: i32,
+    /// The health the victim lost (`oldLivingEntityHealth - getHealth()`).
+    pub(super) actual: f32,
+    /// The victim's feet and height after the hit.
+    pub(super) feet: [f64; 3],
+    pub(super) height: f64,
 }
 
 /// A player's blow on another player as the native hooks name it: the hit's
@@ -97,6 +176,7 @@ impl Strike {
             magic: false,
             from: [3.0, 64.0, 5.0],
             disable_blocking: 0.0,
+            damage_type: "minecraft:player_attack".into(),
             sweep: None,
             knockback: (0.5, 1.0, 0.0),
             knockback_attack: false,
@@ -153,17 +233,21 @@ impl Strike {
 }
 
 impl Game<'_> {
-    /// Whether the player a hit landed on stands on the ground.
-    pub(super) fn pvp_victim_on_ground(&self, victim: Victim) -> bool {
-        let Some(host) = self.lan.as_ref() else {
-            return false;
-        };
+    /// The player a hit landed on, as a mace's smash reads it: where they
+    /// stand, whether on the ground, their entity id and UUID.
+    pub(super) fn pvp_smash_target(&self, victim: Victim) -> Option<PlayerTarget> {
+        let host = self.lan.as_ref()?;
         match victim {
-            Victim::Guest(conn) => host
-                .hub
-                .guest(conn)
-                .and_then(|g| g.motion.as_deref())
-                .is_some_and(|p| p.ground.on_ground),
+            Victim::Guest(conn) => host.hub.guest(conn).map(|g| {
+                let motion = g.motion.as_deref();
+                let [x, y, z] = g.position;
+                PlayerTarget {
+                    entity_id: g.entity_id,
+                    uuid: horizon_client::lan::playerdata::uuid_ints(g.uuid),
+                    position: motion.map_or(Vec3::new(x, y, z), |p| p.position),
+                    on_ground: motion.is_some_and(|p| p.ground.on_ground),
+                }
+            }),
         }
     }
 
@@ -188,14 +272,34 @@ impl Game<'_> {
     }
 
     /// The attacker's side of `Player.attack` (the host, or a guest swapped
-    /// in): the damage, the charge reset and the swing.
+    /// in): the damage, the charge reset and the swing. None when the blow has
+    /// neither base nor enchantment damage (a bare hand under Weakness):
+    /// `Player.attack` then skips the hurt, so the victim's shoulder parrots
+    /// stay and no sound plays.
     pub(super) fn pvp_strike(&mut self, victim: u32) -> Option<Strike> {
+        // The combat view of the held weapon (`item_combat_stack`) is built once for
+        // this strike: its damage, its smash bonus and its damage type take the one view.
+        let _strike = horizon_client::stack_memo::strike::StrikeScope::enter();
         let p = self.player.as_ref()?;
         let from = [p.position.x, p.position.y, p.position.z];
-        let (amount, scale, crit, magic) =
-            self.melee_damage("minecraft:player", true, Some(victim));
+        let ((amount, scale, crit, magic), admitted) =
+            self.melee_damage_with_admission("minecraft:player", true, Some(victim));
+        if !admitted {
+            self.attack_ticks = 0;
+            self.swing_arm();
+            return None;
+        }
         let sweep = self.sweep_attack_position(scale, crit, "minecraft:player");
-        let (strength, knockback_attack) = self.extra_knockback("minecraft:player", scale);
+        // The victim's position as ORIGIN, where the hub knows the guest.
+        let origin = self.lan.as_ref().and_then(|host| {
+            host.hub
+                .guests
+                .iter()
+                .find(|g| g.entity_id == victim as i32)
+                .map(|g| g.position)
+        });
+        let (strength, knockback_attack) =
+            self.extra_knockback("minecraft:player", origin, scale);
         let (xd, zd) = self.extra_knockback_direction();
         self.attack_ticks = 0;
         self.swing_arm();
@@ -207,7 +311,16 @@ impl Game<'_> {
             self.held()
                 .map_or(0.0, |stack| self.items().weapon_disable_blocking(stack))
         };
-        let ignite = self.weapon_ignite_seconds();
+        let ignite = self.weapon_ignite_seconds(origin);
+        // The attacker's fall as it was when the blow was struck (read before anything resets it).
+        let damage_type = {
+            let weapon = self.held().map(|held| self.item_combat_stack(held));
+            let motion = self
+                .player
+                .as_ref()
+                .map_or((0.0, false), |p| (p.fall_distance, p.fall_flying));
+            self.stack_melee_damage_type(weapon.as_ref(), motion, true)
+        };
         Some(Strike {
             attacker: self.lan_acting,
             creative: self.creative,
@@ -217,6 +330,7 @@ impl Game<'_> {
             magic,
             from,
             disable_blocking,
+            damage_type,
             sweep,
             knockback: (strength, xd, zd),
             knockback_attack,
@@ -228,7 +342,7 @@ impl Game<'_> {
 
     /// The held weapon's `minecraft:ignite` (Fire Aspect) seconds on a player
     /// victim (`EnchantmentHelper.doPostAttackEffects`).
-    pub(super) fn weapon_ignite_seconds(&mut self) -> f32 {
+    pub(super) fn weapon_ignite_seconds(&mut self, origin: Option<[f64; 3]>) -> f32 {
         let Some(held) = self.held().cloned() else {
             return 0.0;
         };
@@ -238,6 +352,8 @@ impl Game<'_> {
             direct_attacker: Some("minecraft:player"),
             is_direct: true,
             items: Some(world_items!(self)),
+            // `Enchantment.damageContext`: ORIGIN is the victim's position.
+            origin,
             ..Default::default()
         };
         let mut random = self.world.random.clone();
@@ -377,16 +493,17 @@ impl Game<'_> {
     }
 
     /// The hit landing on the victim with its extra knockback, then the
-    /// attacker's attack sound. Whether the victim was hurt.
-    pub(super) fn pvp_land(&mut self, victim: Victim, s: &Strike) -> bool {
-        let Some(host) = self.lan.as_ref() else {
-            return false;
-        };
-        let team = match victim {
-            Victim::Guest(conn) => host
-                .hub
-                .guest(conn)
-                .and_then(|g| self.score.board.players_team(&g.name)),
+    /// attacker's attack sound. What it did to the victim, when it hurt them.
+    pub(super) fn pvp_land(&mut self, victim: Victim, s: &Strike) -> Option<Dealt> {
+        let host = self.lan.as_ref()?;
+        let (victim_id, team) = match victim {
+            Victim::Guest(conn) => {
+                let g = host.hub.guest(conn);
+                (
+                    g.map_or(-1, |g| g.entity_id),
+                    g.and_then(|g| self.score.board.players_team(&g.name)),
+                )
+            }
         };
         let harm = self.player_may_harm(team, s.team.as_ref());
         if s.knockback_attack {
@@ -412,17 +529,14 @@ impl Game<'_> {
         let attack = self.attack_of(attacker_note.as_ref().map_or(attacker_id, |(id, _)| *id));
         let land = |g: &mut Self| {
             g.with_attack(attack.clone(), |g| {
+                // Player.attack's oldLivingEntityHealth, for damageStatsAndHearts.
+                let health = |g: &Self| g.player.as_ref().map_or(0.0, |p| p.health.health());
+                let old_health = health(g);
                 g.combat.player_attacker = Some((s.from, s.disable_blocking));
                 if let Some((id, name)) = attacker_note.clone() {
-                    g.note_player_attacker(
-                        "minecraft:player_attack",
-                        id as u32,
-                        name,
-                        s.item.clone(),
-                    );
+                    g.note_player_attacker(&s.damage_type, id as u32, name, s.item.clone());
                 }
-                let hurt =
-                    g.mob_hits_player_from(s.amount, s.from, "minecraft:player_attack", s.creative);
+                let hurt = g.mob_hits_player_from(s.amount, s.from, &s.damage_type, s.creative);
                 g.combat.player_attacker = None;
                 let (strength, xd, zd) = s.knockback;
                 if hurt && strength > 0.0 {
@@ -450,16 +564,31 @@ impl Game<'_> {
                 }
                 // The victim's thorns, dealt to the attacker below.
                 let thorns = if hurt { g.thorns_damage() } else { Vec::new() };
-                (hurt, thorns)
+                let dealt = hurt.then(|| {
+                    let (feet, height) = g.player.as_ref().map_or(([0.0; 3], 1.8), |p| {
+                        (
+                            [p.position.x, p.position.y, p.position.z],
+                            f64::from(p.dimensions.height),
+                        )
+                    });
+                    Dealt {
+                        id: victim_id,
+                        actual: old_health - health(g),
+                        feet,
+                        height,
+                    }
+                });
+                (dealt, thorns)
             })
         };
-        let (hurt, thorns) = if harm {
+        let (dealt, thorns) = if harm {
             match victim {
                 Victim::Guest(conn) => self.guest_struck_by(conn, land).unwrap_or_default(),
             }
         } else {
             Default::default()
         };
+        let hurt = dealt.is_some();
         if hurt && (s.crit || s.magic) {
             let target = match victim {
                 Victim::Guest(conn) => self
@@ -518,7 +647,7 @@ impl Game<'_> {
         if swept.is_none() || s.crit {
             self.audio.play(sound, Some(s.from), 1.0, 1.0);
         }
-        hurt
+        dealt
     }
 
     /// What follows a player's blow on a player as the victim's hurt ends:
@@ -637,7 +766,9 @@ impl Game<'_> {
             team: self.player_team().cloned(),
             hit_box: Aabb::new(Vec3::ZERO, Vec3::ZERO),
             skip: None,
-            ignite: self.weapon_ignite_seconds(),
+            // One ignite serves every swept player; no single victim's
+            // position names the sweep's ORIGIN.
+            ignite: self.weapon_ignite_seconds(None),
         }
     }
 
@@ -671,19 +802,10 @@ impl Game<'_> {
         };
         let from = Vec3::new(sweep.from[0], sweep.from[1], sweep.from[2]);
         let mut victims = Vec::new();
-        for g in &host.hub.guests {
-            if host.hub.here(g)
-                && g.loaded
-                && !g.dead
-                && !g.spectator()
-                && sweep.attacker != Some(g.conn)
-                && guest_bounds(g).intersects(sweep.hit_box)
-                && Vec3::new(g.position[0], g.position[1], g.position[2]).distance_squared(from)
-                    < 9.0
-            {
-                let team = self.score.board.players_team(&g.name).cloned();
-                victims.push((Victim::Guest(g.conn), g.entity_id, team));
-            }
+        for row in swept_guests(host, from, sweep.hit_box, sweep.attacker) {
+            let g = &host.hub.guests[row];
+            let team = self.score.board.players_team(&g.name).cloned();
+            victims.push((Victim::Guest(g.conn), g.entity_id, team));
         }
         let (xd, zd) = sweep.knockback;
         let attacker = self.player_attacker(sweep.attacker);

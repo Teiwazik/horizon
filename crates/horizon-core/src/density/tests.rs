@@ -1369,3 +1369,128 @@ fn interpolation_reuses_captured_lattice_samples_bit_for_bit() {
         .unwrap();
     assert!(output.iter().all(|v| *v == 5.0));
 }
+
+#[test]
+fn reset_recycles_cache_and_plane_buffers_until_clear_scratch() {
+    let mut context = SamplerContext::cached().with_planes();
+    let cached = CachingDensitySampler::new(0, Arc::new(ConstantSampler(5.0))).unwrap();
+    let volume = DensityVolume::new([5, 49, 5], [0, -64, 0], [4, 8, 4]).unwrap();
+    let mut output = vec![0.0; volume.size()];
+    cached
+        .sample_volume(&mut context, &mut output, volume)
+        .unwrap();
+    context.reset();
+    assert!(context.caches.as_ref().unwrap().is_empty());
+    assert_eq!(context.cache_buffers.len(), 1);
+    let first_ptr = context.cache_buffers[0].as_ptr();
+    cached
+        .sample_volume(&mut context, &mut output, volume)
+        .unwrap();
+    assert!(context.cache_buffers.is_empty());
+    context.reset();
+    assert_eq!(context.cache_buffers.len(), 1);
+    assert_eq!(context.cache_buffers[0].as_ptr(), first_ptr);
+    context.reset();
+    context.clear_scratch();
+    assert!(context.cache_buffers.is_empty());
+}
+
+#[test]
+fn terrain_signs_keep_pressure_samples_and_ambiguous_cells_exact() {
+    // Two air runs separated by solid and mixed cells. The first air run
+    // straddles the aquifer cutoff, where pressure still needs exact values.
+    #[derive(Debug)]
+    struct Corners;
+    impl DensitySampler for Corners {
+        fn sample_value(
+            &self,
+            _: &mut SamplerContext,
+            [x, y, z]: [i32; 3],
+        ) -> Result<f32, SampleError> {
+            if [x, y, z] == [12, 32, 8] {
+                return Ok(f32::NAN);
+            }
+            Ok(match y {
+                -16 | -8 | 0 | 24 | 32 => -0.375,
+                8 | 16 => 0.625,
+                _ => 0.00001,
+            })
+        }
+    }
+    let sampler = UnarySampler {
+        input: Arc::new(InterpolatedSampler::new(Arc::new(Corners), 4, 8).unwrap()),
+        operation: UnaryOp::Squeeze,
+    };
+    let volume = DensityVolume::new([16, 64, 16], [0, -16, 0], [1; 3]).unwrap();
+    let mut full = vec![0.0; volume.size()];
+    sampler
+        .sample_volume(&mut SamplerContext::default(), &mut full, volume)
+        .unwrap();
+    let mut terrain = vec![f32::NAN; volume.size()];
+    SamplerContext::cached()
+        .sample_terrain(&sampler, &mut terrain, volume, -12)
+        .unwrap();
+    for (i, (&exact, &actual)) in full.iter().zip(&terrain).enumerate() {
+        let y = (i % 64) as i32 - 16;
+        if exact.is_nan() {
+            assert!(actual.is_nan());
+        } else if y <= -12 || exact.abs() < 1e-4 || (0..8).contains(&y) || (16..24).contains(&y) {
+            assert_eq!(actual.to_bits(), exact.to_bits());
+        } else {
+            // Sign only, but strictly: a never-written NaN (or a wrong zero)
+            // must not pass for a negative reference.
+            assert!(actual.is_finite());
+            assert_eq!(actual < 0.0, exact < 0.0);
+        }
+    }
+}
+
+#[test]
+fn cell_range_evaluates_a_shared_sampler_once_per_query() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug)]
+    struct Counting {
+        calls: Arc<AtomicUsize>,
+    }
+    impl DensitySampler for Counting {
+        fn cell_range(
+            &self,
+            _: &SamplerContext,
+            _: DensityVolume,
+            _: &mut CellRangeMemo,
+        ) -> Option<Interval> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Some(Interval::exact(1.0).ok()?.widened())
+        }
+        fn sample_value(&self, _: &mut SamplerContext, _: [i32; 3]) -> Result<f32, SampleError> {
+            Ok(1.0)
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut sampler: Arc<dyn DensitySampler> = Arc::new(Counting {
+        calls: calls.clone(),
+    });
+    // Doubling a shared child must not double the walk below it.
+    for _ in 0..20 {
+        sampler = Arc::new(BinarySampler {
+            left: sampler.clone(),
+            right: sampler,
+            operation: BinaryOp::Add,
+        });
+    }
+    let cell = DensityVolume::new([4, 8, 4], [0, 0, 0], [1, 1, 1]).unwrap();
+    let context = SamplerContext::default();
+    assert!(
+        sampler
+            .cell_range_shared(&context, cell, &mut CellRangeMemo::default())
+            .is_some()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // A fresh memo is a fresh query: the leaf is evaluated again.
+    assert!(
+        sampler
+            .cell_range_shared(&context, cell, &mut CellRangeMemo::default())
+            .is_some()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

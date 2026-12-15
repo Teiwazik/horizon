@@ -8,6 +8,7 @@ pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, main};
 
 mod loading;
 pub use loading::main_with;
+mod mods_button;
 
 /// Establish main-thread stack capacity before compiler-child handling.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
@@ -26,3 +27,8 @@ use mod_points as _;
 
 /// A point listener of generated native startup; none exists since #19576.
 pub use mod_api::__private::native::SlotListener;
+
+#[cfg(test)]
+#[path = "../build_identity.rs"]
+#[allow(dead_code)] // `resolve` runs `git`; only build.rs calls it, the tests stay off processes
+mod build_identity;

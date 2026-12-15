@@ -2,7 +2,7 @@
 //! breezes shoot, and the burst they make (`ServerExplosion` with
 //! `TRIGGER_BLOCK`: no damage, only knockback and the blocks that react).
 use super::Game;
-use super::entity::{Blast, Entity as _, for_each_entity_mut};
+use super::entity::{Blast, Entity as _, finite_velocity_add, for_each_entity_mut};
 use horizon_client::advancements::EntityView;
 use horizon_client::chunk::LevelShape;
 use horizon_client::join_seq::Joined as _;
@@ -117,6 +117,8 @@ pub(super) struct Source {
     mob: bool,
     silent: bool,
     pub(super) cause: BurstCause,
+    /// What the burst's `minecraft:explode` names as its source.
+    pub(super) event: crate::game::sculk::BlastEventSource,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BurstCause {
@@ -127,6 +129,9 @@ pub(super) struct BurstCause {
 impl Source {
     pub(super) fn with_cause(self, cause: BurstCause) -> Self {
         Self { cause, ..self }
+    }
+    pub(super) fn with_event(self, event: crate::game::sculk::BlastEventSource) -> Self {
+        Self { event, ..self }
     }
     /// `WindCharge.explode` and `BreezeWindCharge.explode`: the charge itself
     /// is the source, and a breeze's charge's indirect source is its breeze.
@@ -145,6 +150,12 @@ impl Source {
                 source: None,
                 owner: None,
             },
+            event: crate::game::sculk::BlastEventSource {
+                source: None,
+                owner: None,
+                guest: None,
+                exploding: false,
+            },
         }
     }
     /// `WindChargedMobEffect.onMobRemoved`: the dying mob is the source, so it
@@ -161,6 +172,12 @@ impl Source {
                 source: None,
                 owner: None,
             },
+            event: crate::game::sculk::BlastEventSource {
+                source: None,
+                owner: None,
+                guest: None,
+                exploding: false,
+            },
         }
     }
     /// The `minecraft:explode` of the Wind Burst enchantment: the attacker is
@@ -174,6 +191,12 @@ impl Source {
         cause: BurstCause {
             source: None,
             owner: None,
+        },
+        event: crate::game::sculk::BlastEventSource {
+            source: None,
+            owner: None,
+            guest: None,
+            exploding: false,
         },
     };
 }
@@ -237,7 +260,11 @@ impl Game<'_> {
     /// after an EnderDragonPart is successfully hit.
     pub(super) fn post_attack_dragon_burst(&mut self) {
         if let Some(held) = self.held().cloned() {
-            self.post_attack_bursts(&held, "minecraft:ender_dragon");
+            let origin = self
+                .dragon
+                .as_ref()
+                .map(|d| [d.position.x, d.position.y, d.position.z]);
+            self.post_attack_bursts(&held, "minecraft:ender_dragon", origin);
         }
     }
 
@@ -268,12 +295,13 @@ impl Game<'_> {
             *component *= f64::from(multiplier);
         }
         self.native_explosion_knockback(self.dim.id(), center, blocks, Some(id), &mut push);
-        if let Some(d) = self.dragon.as_mut() {
-            d.velocity = Vec3::new(
-                d.velocity.x + push[0],
-                d.velocity.y + push[1],
-                d.velocity.z + push[2],
-            );
+        // As in `explosion_hits_special`: the dragon is stored apart from
+        // the mobs, so the finite gate is applied here whole or not at all.
+        if let Some(d) = self.dragon.as_mut()
+            && let Some(summed) =
+                finite_velocity_add(d.velocity, Vec3::new(push[0], push[1], push[2]))
+        {
+            d.velocity = summed;
         }
     }
 
@@ -336,12 +364,16 @@ impl Game<'_> {
         };
         self.creatures.wind_source = Some(p.join_seq());
         let silent = self.entity_silent(p.id);
+        // `level.explode(this, ...)`: the charge is the explode event's
+        // source, its shooter the projectile's owner listeners hear.
+        let event = self.projectile_blast_event(p.id, p.owner, p.guest);
         let burst = self.wind_burst(
             center,
             radius,
             knockback,
             Source {
                 cause,
+                event,
                 ..Source::charge(breeze, silent)
             },
         );
@@ -420,7 +452,7 @@ impl Game<'_> {
             if self.mobs.iter().any(|m| m.id == id && m.species() == Species::Breeze));
         match who {
             Who::Player => {
-                self.mob_hits_player_kind(
+                self.attack_hits_player(
                     1.0,
                     [p.previous.x, p.previous.y, p.previous.z],
                     "minecraft:wind_charge",
@@ -452,6 +484,8 @@ impl Game<'_> {
                     attacker: p.owner,
                     from: Some([p.previous.x, p.previous.y, p.previous.z]),
                     attacker_species: owner_breeze.then_some(Species::Breeze),
+                    direct: true,
+                    direct_on_fire: false,
                 };
                 let mut hurt = false;
                 if let Some(m) = self.mobs.iter_mut().find(|m| m.id == id) {
@@ -464,10 +498,15 @@ impl Game<'_> {
                     if horizon_client::mobs::wither::armor_refuses(m, &p.kind) {
                         return;
                     }
-                    hurt = m.damage(
+                    // `Mob.damage_by`: the charge itself is the direct
+                    // entity (`windCharge(this, owner)`), which the source
+                    // cannot carry, so a killing blow records it —
+                    // Blowback reads it (#20394).
+                    hurt = m.damage_by(
                         crate::game::entity::damage_level_of!(self, scoped),
                         1.0,
                         source,
+                        p.kind.id(),
                     );
                 }
                 if p.owner == Some(Who::Player) {
@@ -538,6 +577,56 @@ impl Game<'_> {
         }
         set.into_iter().collect()
     }
+    /// The connections of the guests a wind burst at `center` swaps in, in row order: those in the level, loaded and
+    /// alive, whose feet are within twice the radius. `wind_push_player` leaves anyone farther away alone, so only the
+    /// guests in reach are swapped in. The rows whose box meets the cube around the burst come from the hub's box
+    /// index (a guest's feet are inside its box, and the cube is a block wider than the reach, so every guest the test
+    /// takes is among them), in row order, and the same test picks from them.
+    pub(in crate::game) fn wind_reach_guests(&self, center: [f64; 3], radius: f32) -> Vec<u32> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let reach = f64::from(radius) * 2.0;
+        let area = horizon_core::geometry::Aabb::new(
+            Vec3::new(
+                center[0] - reach - 1.0,
+                center[1] - reach - 1.0,
+                center[2] - reach - 1.0,
+            ),
+            Vec3::new(
+                center[0] + reach + 1.0,
+                center[1] + reach + 1.0,
+                center[2] + reach + 1.0,
+            ),
+        );
+        let mut rows: Vec<usize> = Vec::new();
+        host.hub.guests.each_meeting(area, |i, _| rows.push(i));
+        rows.sort_unstable();
+        rows.dedup();
+        rows.into_iter()
+            .map(|i| &host.hub.guests[i])
+            .filter(|g| wind_in_reach(&host.hub, g, center, reach))
+            .map(|g| g.conn)
+            .collect()
+    }
+    /// [`Self::wind_reach_guests`] from a walk over every guest: the reference the box index is compared with.
+    #[cfg(test)]
+    pub(in crate::game) fn wind_reach_guests_walk(
+        &self,
+        center: [f64; 3],
+        radius: f32,
+    ) -> Vec<u32> {
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let reach = f64::from(radius) * 2.0;
+        host.hub
+            .guests
+            .iter()
+            .filter(|g| wind_in_reach(&host.hub, g, center, reach))
+            .map(|g| g.conn)
+            .collect()
+    }
     /// `ServerExplosion.hurtEntities` for a calculator that damages nothing:
     /// knockback scaled by distance, exposure and the multiplier. Returns the
     /// guests it pushed and by how much (`hitPlayers`), which their clients
@@ -562,14 +651,8 @@ impl Game<'_> {
         // burst) the player is that guest.
         let own = self.wind_push_player(center, radius, multiplier, src, blocks);
         let mut pushed: Vec<_> = self.lan_acting.zip(own).into_iter().collect();
-        if let Some(host) = self.lan.as_ref() {
-            let guests: Vec<u32> = host
-                .hub
-                .guests
-                .iter()
-                .filter(|g| host.hub.here(g) && g.loaded && !g.dead)
-                .map(|g| g.conn)
-                .collect();
+        {
+            let guests = self.wind_reach_guests(center, radius);
             for conn in guests {
                 let push = self.as_guest(conn, |g| {
                     g.wind_push_player(center, radius, multiplier, src, blocks)
@@ -658,7 +741,9 @@ impl Game<'_> {
         let b = entity.explosion_box();
         let (lo, hi) = (b.min_position(), b.max_position());
         let exposure = self.seen_percent(center, [lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
-        let power = (1.0 - dist) * f64::from(exposure) * multiplier;
+        // `(1.0 - knockbackResistance)` of a living entity (Blast Protection).
+        let resistance = entity.explosion_knockback_resistance(&self.attribute_reads());
+        let power = (1.0 - dist) * f64::from(exposure) * multiplier * (1.0 - resistance);
         let d = [
             to_feet[0],
             to_feet[1] + entity.explosion_eye_height(),
@@ -691,7 +776,8 @@ impl Game<'_> {
         // the changes of the bursts before it, and the rest come back after.
         let mut undone = vec![false; changes.len()];
         for (i, &([x, y, z], before, after)) in changes.iter().enumerate().rev() {
-            undone[i] = self.world.block(x, y, z) == after && self.world.set_stored(x, y, z, before);
+            undone[i] =
+                self.world.block(x, y, z) == after && self.world.set_stored(x, y, z, before);
         }
         let mut redone = 0;
         let mut redo_to = |game: &mut Self, end: usize| {
@@ -777,11 +863,15 @@ impl Game<'_> {
         };
         self.native_explosion_knockback(self.dim.id(), center, blocks, None, &mut push);
         let p = self.player.as_mut()?;
-        p.velocity = Vec3::new(
-            p.velocity.x + push[0],
-            p.velocity.y + push[1],
-            p.velocity.z + push[2],
-        );
+        // A rejected (non-finite) push leaves the velocity standing and is
+        // not reported in the packet; the burst still reaches the player.
+        let applied = match finite_velocity_add(p.velocity, Vec3::new(push[0], push[1], push[2])) {
+            Some(summed) => {
+                p.velocity = summed;
+                true
+            }
+            None => false,
+        };
         // ServerPlayer.onExplosionHit: a wind charge's burst cancels the
         // fall; any other burst ends the grace of the last impulse.
         let at = p.position;
@@ -801,7 +891,7 @@ impl Game<'_> {
             ..EntityView::default()
         });
         self.adv.marks.blast = Some(([at.x, at.y, at.z], cause));
-        (!flying).then_some(push)
+        (!flying && applied).then_some(push)
     }
     /// The burst: knockback, the blocks that react, the gust and the sound.
     pub(super) fn wind_burst(
@@ -844,9 +934,8 @@ impl Game<'_> {
                 return Ok(());
             }
         }
-        // ServerExplosion.explode: the blast is heard first.
-        let ctx = horizon_client::sculk::Context::default();
-        self.post_game_event("minecraft:explode", center, ctx);
+        // ServerExplosion.explode: the blast is heard first, from its source.
+        self.explode_event(center, src.event);
         let mut targets = self.wind_positions(center, radius);
         let pushed = self.wind_knockback(center, radius, multiplier, src, &targets);
         // While pushes are held (this burst's or an earlier one's of the tick),
@@ -894,7 +983,13 @@ impl Game<'_> {
             let pitch = (1.0
                 + (super::explosion::client_float() - super::explosion::client_float()) * 0.2)
                 * 0.7;
-            self.audio.play(src.sound, Some(center), 4.0, pitch);
+            self.audio.play_on(
+                mod_api::SoundSource::Blocks as usize,
+                src.sound,
+                Some(center),
+                4.0,
+                pitch,
+            );
         }
         // Explosion.isSmall: below a radius of 2.
         let ty = if radius < 2.0 {
@@ -1075,6 +1170,23 @@ impl Game<'_> {
         }
     }
 }
+
+/// Whether a guest is in the level, loaded, alive and within `reach` of `center` (feet).
+fn wind_in_reach(
+    hub: &horizon_client::lan::hub::Hub,
+    g: &horizon_client::lan::guest::Guest,
+    center: [f64; 3],
+    reach: f64,
+) -> bool {
+    hub.here(g)
+        && g.loaded
+        && !g.dead
+        && (0..3)
+            .map(|k| (g.position[k] - center[k]).powi(2))
+            .sum::<f64>()
+            <= reach * reach
+}
+
 #[cfg(test)]
 #[path = "tests/wind_charged_tests.rs"]
 mod wind_charged_tests;
@@ -1190,5 +1302,38 @@ mod tests {
         assert_eq!(back.acceleration, 0.05);
         // The power a server sends with the turn is the halved one.
         assert_eq!(p.acceleration_power(), Some(0.05));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn wind_burst_plays_on_blocks_sound_source() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.audio.capture = Some(Vec::new());
+            for (sound, breeze) in [
+                ("minecraft:entity.wind_charge.wind_burst", false),
+                ("minecraft:entity.breeze.wind_burst", true),
+            ] {
+                let src = Source {
+                    sound,
+                    breeze,
+                    wind_charge: !breeze,
+                    mob: breeze,
+                    silent: false,
+                    cause: BurstCause::default(),
+                    ..Source::charge(breeze, false)
+                };
+                game.wind_burst([0.5, 65.0, 0.5], 1.2, 1.22, src).unwrap();
+            }
+            let captured = game.audio.capture.take().unwrap();
+            assert_eq!(captured.len(), 2);
+            for c in &captured {
+                assert_eq!(
+                    c.source,
+                    mod_api::SoundSource::Blocks as usize,
+                    "{} should play on Blocks",
+                    c.event
+                );
+            }
+        });
     }
 }

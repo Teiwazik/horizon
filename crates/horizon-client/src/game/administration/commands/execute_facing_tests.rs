@@ -1,6 +1,7 @@
 //! `execute facing` (`CommandSourceStack.facing`) wraps its yaw with
 //! `Mth.wrapDegrees`, and `execute positioned over` uses `Heightmap.NOT_AIR`,
-//! which skips cave air and void air as well as air.
+//! which skips cave air and void air as well as air, and the heightmap block
+//! tags rather than `BlockState.isSolid()`.
 use super::*;
 use crate::game::game_tests::tests::server_game;
 
@@ -82,4 +83,104 @@ fn over_world_surface_skips_cave_air_and_void_air() {
     }
     let heights: Vec<f64> = game.mobs.iter().map(|m| m.position.y).collect();
     assert_eq!(heights, [61.0, 61.0, 61.0]);
+}
+
+#[test]
+#[ignore = "daily"]
+fn over_motion_heightmaps_pass_through_cobwebs_and_bamboo_saplings() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.build_registries();
+    game.set_allow_commands(true);
+    let registry = game.pack.assets.registry;
+    let stone = registry.default_state("minecraft:stone").unwrap();
+    // Both are `forceSolidOn()` (`BlockState.isSolid()`), but neither is in
+    // `#blocks_motion_in_heightmap`: vanilla's OCEAN_FLOOR, MOTION_BLOCKING and
+    // MOTION_BLOCKING_NO_LEAVES end at the stone below them, WORLD_SURFACE on
+    // top of them.
+    let cobweb = registry.default_state("minecraft:cobweb").unwrap();
+    let sapling = registry.default_state("minecraft:bamboo_sapling").unwrap();
+    for (x, above) in [(0, cobweb), (1, sapling)] {
+        game.world.set(x, 60, 0, stone).unwrap();
+        game.world.set(x, 61, 0, above).unwrap();
+    }
+    let kinds = [
+        "ocean_floor",
+        "motion_blocking",
+        "motion_blocking_no_leaves",
+        "world_surface",
+    ];
+    for x in [0, 1] {
+        for kind in kinds {
+            assert!(
+                game.run_command(&format!(
+                    "execute positioned {x}.5 100 0.5 positioned over {kind} run summon minecraft:pig ~ ~ ~"
+                )),
+                "column {x}, {kind}"
+            );
+        }
+    }
+    let heights: Vec<f64> = game.mobs.iter().map(|m| m.position.y).collect();
+    assert_eq!(heights, [61.0, 61.0, 61.0, 62.0, 61.0, 61.0, 61.0, 62.0]);
+}
+
+/// `Level.getHeight`: inside -30000000 <= x, z < 30000000 the column is
+/// scanned; outside it the answer is the sea level + 1 for every heightmap
+/// type, even when the chunk past the edge is loaded and has blocks. The
+/// inside edge columns go through `execute positioned over` itself; past
+/// the edge `/summon` refuses the position (`isInSpawnableBounds`), so the
+/// outside columns read `heightmap_at` directly.
+#[test]
+#[ignore = "daily"]
+fn over_outside_the_world_edge_is_sea_level_plus_one() {
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
+    game.build_registries();
+    game.set_allow_commands(true);
+    let registry = game.pack.assets.registry;
+    let stone = registry.default_state("minecraft:stone").unwrap();
+    // Stone at y=60 in every column: a scan answers 61.
+    let inside = [(-30_000_000, -30_000_000), (29_999_999, 29_999_999)];
+    let outside = [
+        (30_000_000, 0),
+        (0, 30_000_000),
+        (-30_000_001, 0),
+        (0, -30_000_001),
+    ];
+    for &(x, z) in inside.iter().chain(&outside) {
+        game.world.chunks.insert(
+            (x >> 4, z >> 4),
+            std::sync::Arc::new(horizon_client::chunk::Chunk::empty(x >> 4, z >> 4)),
+        );
+        game.world.set(x, 60, z, stone).unwrap();
+    }
+    for &(x, z) in &inside {
+        assert!(
+            game.run_command(&format!(
+                "execute positioned {} 100 {} positioned over world_surface run summon minecraft:pig ~ ~ ~",
+                f64::from(x) + 0.5,
+                f64::from(z) + 0.5
+            )),
+            "column ({x}, {z})"
+        );
+        let height = game.heightmap_at("world_surface", x, z);
+        assert_eq!(height, 61, "inside ({x}, {z})");
+    }
+    let heights: Vec<f64> = game.mobs.iter().map(|m| m.position.y).collect();
+    assert_eq!(heights, [61.0, 61.0]);
+    let sea_plus_one = game.dim.sea_level() + 1;
+    for &(x, z) in &outside {
+        for kind in [
+            "world_surface",
+            "ocean_floor",
+            "motion_blocking",
+            "motion_blocking_no_leaves",
+        ] {
+            assert_eq!(
+                game.heightmap_at(kind, x, z),
+                sea_plus_one,
+                "{kind} outside ({x}, {z})"
+            );
+        }
+    }
 }

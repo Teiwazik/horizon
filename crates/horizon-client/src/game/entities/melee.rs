@@ -96,12 +96,13 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 0,
             randomization: 0,
+            force: false,
         });
     }
 
     /// `Player.attack` after a target that is not a mob took the hit:
     /// the sprint knockback sound, a living target's critical hit (`living`:
-    /// its entity id; `crit`: whether `melee_damage` decided the hit critical,
+    /// its entity id; `crit`: whether `melee_damage_with_admission` decided the hit critical,
     /// mods' `critical_hit` included), the `sweep` decided before the hit
     /// (`sweep_before_hit`) around the target's box `area` and the strong or weak sound.
     pub(super) fn attack_effects(
@@ -257,7 +258,12 @@ impl Game<'_> {
             return;
         }
         let sweep = self.sweep_attack_position(scale, crit, &target_kind);
-        let (knockback, knockback_attack) = self.extra_knockback(&target_kind, scale);
+        let victim = self.mobs[index].position;
+        let (knockback, knockback_attack) = self.extra_knockback(
+            &target_kind,
+            Some([victim.x, victim.y, victim.z]),
+            scale,
+        );
         let player = self.player.as_ref();
         let from = player.map(|p| [p.position.x, p.position.y, p.position.z]);
         if knockback_attack {
@@ -379,6 +385,7 @@ impl Game<'_> {
                     speed: [0.2; 3],
                     count: (actual * 0.5) as u32 as i32,
                     randomization: 0,
+                    force: false,
                 });
             }
             self.remember_mob_player_credit(self.mobs[index].id);
@@ -411,6 +418,15 @@ impl Game<'_> {
                         self.audio
                             .play(&format!("minecraft:{s}"), Some(at), volume, pitch);
                     }
+                    horizon_client::mobs::MobEvent::SourcedSound(s, source, at, volume, pitch) => {
+                        self.audio.play_on(
+                            source.index(),
+                            &format!("minecraft:{s}"),
+                            Some(at),
+                            volume,
+                            pitch,
+                        );
+                    }
                     horizon_client::mobs::MobEvent::Infested { at, velocities } => {
                         infested.push((at, velocities))
                     }
@@ -439,17 +455,9 @@ impl Game<'_> {
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
     /// scaled by the attack strength, a mace's smash, the critical hit, then
-    /// enchantments.
-    pub(super) fn melee_damage(
-        &mut self,
-        target_kind: &str,
-        living: bool,
-        victim: Option<u32>,
-    ) -> (f32, f32, bool, bool) {
-        self.melee_damage_with_admission(target_kind, living, victim)
-            .0
-    }
-    /// Player.attack admits its hurt/tail before the item's damage bonus. Keep
+    /// enchantments. With it, whether the hit is admitted: Player.attack runs
+    /// its hurt and tail only for `baseDamage > 0.0F || magicBoost > 0.0F`,
+    /// decided before the item's damage bonus, whatever the target is. Keep
     /// that predicate with the one damage evaluation, including its RNG draws.
     pub(super) fn melee_damage_with_admission(
         &mut self,
@@ -474,7 +482,8 @@ impl Game<'_> {
         // enchantment damage: checked before the mace's smash bonus is added.
         let damaging = amount > 0.0 || enchant_bonus * scale > 0.0;
         // Item.getAttackDamageBonus (a mace's smash), before the critical hit.
-        amount += self.smash_damage_bonus(target_kind);
+        let origin = victim.and_then(|id| self.entity_origin(id));
+        amount += self.smash_damage_bonus(target_kind, origin);
         let vanilla_crit = living && self.critical_attack(scale);
         let mut crit = vanilla_crit;
         let mut multiplier = if vanilla_crit { 1.5 } else { 1.0 };

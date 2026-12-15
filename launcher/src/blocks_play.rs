@@ -92,7 +92,15 @@ impl Launcher {
                         )
                         .child(actions),
                 ),
-                None => centered(&waiting, &t).child(actions),
+                None => {
+                    let mid = centered(&waiting, &t);
+                    if self.installing.is_some() {
+                        crate::glass_ui::tabular(mid)
+                    } else {
+                        mid
+                    }
+                    .child(actions)
+                }
             };
             return div()
                 .flex()
@@ -410,7 +418,7 @@ impl Launcher {
             .flex_col()
             .gap(px(28.))
             .child(banner)
-            .children(self.prepare_notice(cx));
+            .children((!t.glass).then(|| self.prepare_notice(cx)).flatten());
         // Home's Stable Update failed, its one retry included: its offer is gone until the list
         // is read again, so Home says why.
         let stable_failed = self.install_error.as_ref().filter(|(tag, _)| {
@@ -429,14 +437,15 @@ impl Launcher {
             page = page.child(self.crash_notice(crash, cx));
         }
         page = page.children(self.api_notice(cx));
+        page = page.children(self.stale_list.clone().map(|text| notice(text, &t)));
         page = if t.glass {
             // What Play still needs (and an open export or launch panel), above the tabs.
             page.child(rows).child(self.glass_home_tabs(cx))
         } else {
             page.child(self.home_tabs(rows, cx))
         };
-        if let Some(e) = self.client_error.clone() {
-            page = page.child(notice(e, &t));
+        if !t.glass {
+            page = page.children(self.client_error.clone().map(|error| notice(error, &t)));
         }
         page
     }
@@ -445,7 +454,7 @@ impl Launcher {
     /// while the window was open, or Download from Mojang when the Minecraft folders lack a
     /// library of the game. An instance whose pinned version isn't installed (and isn't
     /// installing) gets the same notice without a press first: it never plays another version.
-    fn prepare_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn prepare_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.theme;
         let installing = self.installing.as_ref().map(|(tag, _)| tag.as_str());
         let pin = self
@@ -484,7 +493,11 @@ impl Launcher {
             ),
             None => None,
         };
-        Some(notice(error, &t).children(action.map(|a| a.bg(t.plate))))
+        Some(if t.glass {
+            glass_home::play_notice(error).children(action.map(|a| div().child(a)))
+        } else {
+            notice(error, &t).children(action.map(|a| a.bg(t.plate)))
+        })
     }
 
     /// The selected instance's graphics API notice (`backend::api_fallback`): the launcher switched
@@ -646,7 +659,12 @@ impl Launcher {
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             if let Ok(text) = std::fs::read_to_string(&report) {
-                                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(text));
+                                copy_to_clipboard(
+                                    cx,
+                                    gpui::ClipboardItem::new_string(
+                                        crate::telemetry::scrub_crash_report(&text),
+                                    ),
+                                );
                                 if let Some(c) = &mut this.crash {
                                     c.copied = true;
                                 }

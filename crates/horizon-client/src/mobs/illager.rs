@@ -301,12 +301,7 @@ impl Goal for UseSpell {
         self.warmup = reduced(warmup);
         m.extra.counter = casting;
         self.next = i64::from(m.age) + interval;
-        cx.events.push(MobEvent::Sound(
-            sound,
-            [m.position.x, m.position.y, m.position.z],
-            1.0,
-            1.0,
-        ));
+        cx.events.extend(m.play_sound(sound, 1.0, 1.0));
         m.extra.variant2 = self.spell as u8;
     }
     fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
@@ -329,12 +324,8 @@ impl Goal for UseSpell {
                 }
             }
         }
-        cx.events.push(MobEvent::Sound(
-            "entity.evoker.cast_spell",
-            [m.position.x, m.position.y, m.position.z],
-            1.0,
-            1.0,
-        ));
+        cx.events
+            .extend(m.play_sound("entity.evoker.cast_spell", 1.0, 1.0));
     }
 }
 /// `EvokerSummonSpellGoal.performSpellCasting`: three vexes nearby for 30
@@ -460,33 +451,103 @@ enum Crossbow {
 }
 /// `RangedCrossbowAttackGoal`.
 #[derive(Clone, Debug)]
-struct CrossbowAttack {
+pub(crate) struct CrossbowAttack {
     speed: f64,
     radius_sqr: f64,
+    /// Brain (`CrossbowAttack` behaviour) users only: the walk stops at
+    /// `BehaviorUtils.isWithinAttackRange(body, target, 1)`, one block
+    /// inside the charge range, and movement is the fight activity's walk
+    /// target (set whenever the target is unseen or beyond it), not the
+    /// goal's see-time and attack-delay rules. Goal users keep `None`.
+    walk_stop_sqr: Option<f64>,
     state: Crossbow,
     see_time: i32,
     attack_delay: i32,
     path_delay: i32,
+    /// `CrossbowItem.startSoundPlayed` and `midLoadSoundPlayed`.
+    sounds_played: [bool; 2],
 }
 impl CrossbowAttack {
     fn new(speed: f64, radius: f64) -> Self {
         Self {
             speed,
             radius_sqr: radius * radius,
+            walk_stop_sqr: None,
             state: Crossbow::Uncharged,
             see_time: 0,
             attack_delay: 0,
             path_delay: 0,
+            sounds_played: [false; 2],
         }
     }
 }
-/// The crossbow goal for other crossbow users (piglins).
-pub fn crossbow_goal(speed: f64, radius: f64) -> impl Goal {
-    CrossbowAttack::new(speed, radius)
+/// The crossbow goal for other crossbow users (piglins). A piglin's fight
+/// activity pairs the `CrossbowAttack` behaviour (it charges within the
+/// crossbow's default projectile range, `isWithinAttackRange` margin 0)
+/// with `SetWalkTargetFromAttackTargetIfTargetOutOfReach`, which keeps the
+/// walk going until the target is within that range less its margin of 1:
+/// so the piglin walks and charges between the two, and stops at the
+/// inner one.
+pub(crate) fn crossbow_goal(speed: f64, radius: f64) -> CrossbowAttack {
+    CrossbowAttack {
+        walk_stop_sqr: Some((radius - 1.0) * (radius - 1.0)),
+        ..CrossbowAttack::new(speed, radius)
+    }
 }
 /// `CrossbowItem.getChargeDuration` (25 ticks, 5 fewer per level of Quick Charge).
 pub fn charge_ticks(m: &Mob) -> i32 {
     25 - 5 * super::gear::level(m, super::gear::MAIN, "minecraft:quick_charge") as i32
+}
+/// `CrossbowItem.getChargingSounds`: the start and middle sounds of the
+/// highest-level `crossbow_charging_sounds` effect (Quick Charge I–III, a
+/// higher level taking the last), else `DEFAULT_SOUNDS`. Every set ends on
+/// `loading_end`.
+fn charging_sounds(quick_charge: u32) -> [Option<&'static str>; 2] {
+    match quick_charge {
+        0 => [
+            Some("item.crossbow.loading_start"),
+            Some("item.crossbow.loading_middle"),
+        ],
+        1 => [Some("item.crossbow.quick_charge_1"), None],
+        2 => [Some("item.crossbow.quick_charge_2"), None],
+        _ => [Some("item.crossbow.quick_charge_3"), None],
+    }
+}
+/// `CrossbowItem.onUseTick`'s start and middle sounds for a mob that has
+/// used its crossbow for `used` ticks of a `charge`-tick charge: each plays
+/// once its point (20 % and 50 %) is reached, and both are unheard again
+/// while the charge is under the first one. `level.playSound(null, x, y, z,
+/// sound, SoundSource.PLAYERS, 0.5F, 1.0F)` at the mob's feet.
+fn loading_sounds(
+    m: &Mob,
+    used: i32,
+    charge: i32,
+    played: &mut [bool; 2],
+    events: &mut Vec<MobEvent>,
+) {
+    let sounds = charging_sounds(super::gear::level(
+        m,
+        super::gear::MAIN,
+        "minecraft:quick_charge",
+    ));
+    let percent = used as f32 / charge as f32;
+    if percent < 0.2 {
+        *played = [false; 2];
+    }
+    for (i, point) in [0.2f32, 0.5].into_iter().enumerate() {
+        if percent >= point && !played[i] {
+            played[i] = true;
+            if let Some(sound) = sounds[i] {
+                events.push(MobEvent::SourcedSound(
+                    sound,
+                    mod_api::SoundSource::Players,
+                    [m.position.x, m.position.y, m.position.z],
+                    0.5,
+                    1.0,
+                ));
+            }
+        }
+    }
 }
 fn holding_crossbow(m: &Mob) -> bool {
     m.extra.main_hand_id() == Some("minecraft:crossbow")
@@ -565,11 +626,20 @@ impl Goal for CrossbowAttack {
         }
         self.see_time += if sees { 1 } else { -1 };
         let d2 = m.distance_sqr(t.position);
-        let needs_to_move = (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0;
+        // The brain walk target stands while the target is unseen or beyond
+        // the stop range; the goal walks until it has seen the target for
+        // five ticks inside its radius, and rests while its attack delay
+        // runs.
+        let needs_to_move = match self.walk_stop_sqr {
+            // `closerThan` is strict: the walk stands until the target is
+            // strictly inside the stop range.
+            Some(stop_sqr) => !sees || d2 >= stop_sqr,
+            None => (d2 > self.radius_sqr || self.see_time < 5) && self.attack_delay == 0,
+        };
         if needs_to_move {
             self.path_delay -= 1;
             if self.path_delay <= 0 {
-                let speed = if self.state == Crossbow::Uncharged {
+                let speed = if self.walk_stop_sqr.is_some() || self.state == Crossbow::Uncharged {
                     self.speed
                 } else {
                     self.speed * 0.5
@@ -584,23 +654,45 @@ impl Goal for CrossbowAttack {
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 30.0, 30.0);
         match self.state {
             Crossbow::Uncharged => {
-                if !needs_to_move {
+                // `startUsingItem`: the sounds come from the item as it is used.
+                // The brain behaviour charges within its range even while
+                // the walk target still stands (between the two ranges);
+                // the goal charges only once it need not move.
+                let in_range = match self.walk_stop_sqr {
+                    // `isWithinAttackRange(..., 0)` is `closerThan(range)`:
+                    // strictly inside, so exactly at the range no charge.
+                    Some(_) => sees && d2 < self.radius_sqr,
+                    None => !needs_to_move,
+                };
+                if in_range {
                     self.state = Crossbow::Charging;
                     m.extra.flag = true;
                     m.extra.using_item = 0;
-                    let pitch = (m.random.next_float() - m.random.next_float()) * 0.2 + 1.0;
-                    cx.events.push(MobEvent::Sound(
-                        "item.crossbow.loading_start",
-                        m.center(),
-                        1.0,
-                        pitch,
-                    ));
                 }
             }
             Crossbow::Charging => {
+                // `LivingEntity.updateUsingItem` runs before the goals: the
+                // item's `onUseTick` sees the ticks used before this one.
+                let charge = charge_ticks(m);
+                loading_sounds(
+                    m,
+                    m.extra.using_item,
+                    charge,
+                    &mut self.sounds_played,
+                    cx.events,
+                );
                 // A mod may have set the use's ticks left to anything.
                 m.extra.using_item = m.extra.using_item.saturating_add(1);
-                if m.extra.using_item >= charge_ticks(m) {
+                if m.extra.using_item >= charge {
+                    // `releaseUsingItem`: a crossbow is used on release, so
+                    // `onUseTick` runs once more, now at the full charge.
+                    loading_sounds(
+                        m,
+                        m.extra.using_item,
+                        charge,
+                        &mut self.sounds_played,
+                        cx.events,
+                    );
                     m.extra.using_item = 0;
                     m.extra.flag = false;
                     self.state = Crossbow::Charged;
@@ -610,15 +702,17 @@ impl Goal for CrossbowAttack {
                         .cloned()
                         .unwrap_or_else(|| ItemStack::new("minecraft:crossbow", 1));
                     set_crossbow_charged(m, true);
-                    // The attack delay is drawn before the sound's pitch, as before.
-                    self.attack_delay = 20 + m.random.next_int_bound(20).unwrap_or(0);
-                    let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.0) + 0.2;
+                    // `onUseTick`'s end sound: its pitch from the level's
+                    // random, the attack delay after it from the mob's.
+                    let pitch = 1.0 / (cx.level.random().next_float() * 0.5 + 1.0) + 0.2;
                     cx.events.push(MobEvent::CrossbowLoad {
                         mob: m.id,
-                        at: m.center(),
+                        at: [m.position.x, m.position.y, m.position.z],
+                        source: m.sound_source(),
                         pitch,
                         weapon,
                     });
+                    self.attack_delay = 20 + m.random.next_int_bound(20).unwrap_or(0);
                 }
             }
             Crossbow::Charged => {
@@ -637,6 +731,13 @@ impl Goal for CrossbowAttack {
         }
     }
 }
+/// `CrossbowItem.shootProjectile`'s aim offset: a third of the way up the
+/// target (`Entity.getY(0.3333333333333333)`), lifted by a fifth of the
+/// horizontal distance (`distanceToTarget * 0.2F`).
+fn crossbow_aim_dy(start_y: f64, target_min_y: f64, target_max_y: f64, dist: f64) -> f64 {
+    let third = target_min_y + (target_max_y - target_min_y) * 0.3333333333333333;
+    third - start_y + dist * f64::from(0.2_f32)
+}
 /// `CrossbowAttackMob.performCrossbowAttack` at power 1.6: one arrow aimed a
 /// third of the way up the target, lifted by a fifth of the distance.
 fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
@@ -652,13 +753,16 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
     else {
         return;
     };
-    let start = Vec3::new(m.position.x, m.eye_y() - 0.1, m.position.z);
+    let start = Vec3::new(m.position.x, m.eye_y() - f64::from(0.1_f32), m.position.z);
     let dx = t.position.x - m.position.x;
     let dz = t.position.z - m.position.z;
     let dist = (dx * dx + dz * dz).sqrt();
-    let third =
-        t.bounds.min_position().y + (t.bounds.max_position().y - t.bounds.min_position().y) / 3.0;
-    let dy = third - start.y + dist * 0.2;
+    let dy = crossbow_aim_dy(
+        start.y,
+        t.bounds.min_position().y,
+        t.bounds.max_position().y,
+        dist,
+    );
     let mut p = Projectile::new(
         ProjectileKind::Arrow {
             base_damage: 2.0,
@@ -688,12 +792,14 @@ fn shoot_crossbow(m: &mut Mob, who: Who, cx: &mut Cx) {
         (14 - i32::from(cx.w.difficulty.id) * 4) as f32,
     );
     cx.events.push(MobEvent::CrossbowShot { ammo, arrow: p });
-    let pitch = 1.0 / (m.random.next_float() * 0.5 + 1.8) + 0.53;
-    cx.events.push(MobEvent::Sound(
+    // `CrossbowItem.shootProjectile`: `getShotPitch` is 1.0 for the first
+    // projectile, with no draw, in the shooter's own sound source at its feet.
+    cx.events.push(MobEvent::SourcedSound(
         "item.crossbow.shoot",
-        m.center(),
+        m.sound_source(),
+        [m.position.x, m.position.y, m.position.z],
         1.0,
-        pitch,
+        1.0,
     ));
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -742,11 +848,16 @@ fn arm_pose(m: &Mob) -> ArmPose {
 fn celebrating(m: &Mob) -> bool {
     super::raider::state(m).is_some_and(|s| s.celebrating)
 }
-/// Whether the held item shows (vindicators only draw their axe when angry).
+/// Whether the held item shows: vindicators only draw their axe when angry,
+/// illusioners while casting or aggressive, and evokers only while casting
+/// (`IllagerRenderer`'s variants gate their `ItemInHandLayer` the same way;
+/// for an evoker, on `SpellcasterIllager.isCastingSpell`, the spell data
+/// above 0).
 pub fn shows_item(m: &Mob) -> bool {
     match m.species() {
         Species::Vindicator => m.ai.aggressive,
         Species::Illusioner => m.extra.variant2 != 0 || m.ai.aggressive,
+        Species::Evoker => m.extra.variant2 != 0,
         _ => true,
     }
 }
@@ -956,6 +1067,29 @@ mod tests {
         }
     }
 
+    /// `EvokerRenderer`'s `ItemInHandLayer` submits the held item only while
+    /// `isCastingSpell` (the casting data above 0): an equipped evoker at
+    /// rest shows empty hands.
+    #[test]
+    fn an_evoker_shows_its_item_only_while_casting() {
+        assert!(!shows_item(&evoker(0)));
+        assert!(shows_item(&evoker(2)));
+    }
+
+    /// `CrossbowItem.shootProjectile`: `distanceToTarget * 0.2F` widens the
+    /// float (at 16 blocks the lift is 3.200000047683716, not 3.2), and the
+    /// aim point is `getY(0.3333333333333333)`, a multiply, not a divide.
+    #[test]
+    fn crossbow_aim_matches_vanilla_widening() {
+        let lift = crossbow_aim_dy(0.0, 0.0, 0.0, 16.0);
+        assert_eq!(lift.to_bits(), 0x4009_9999_a000_0000);
+        assert_eq!(lift, 3.200000047683716);
+        // Height 0.01: vanilla's multiply by 0.3333333333333333 lands one ulp
+        // below the division by 3.
+        let third = crossbow_aim_dy(0.0, 0.0, 0.01, 0.0);
+        assert_eq!(third.to_bits(), 0x3f6b_4e81_b4e8_1b4e);
+    }
+
     #[test]
     #[ignore = "daily"]
     fn spellcasters_remember_an_unseen_player() {
@@ -1036,6 +1170,228 @@ mod tests {
                 .charged
                 .is_empty()
         );
+    }
+
+    /// `RangedCrossbowAttackGoal` plays nothing itself: the item's
+    /// `CrossbowItem.onUseTick` plays the start and middle sounds on Players
+    /// at volume 0.5 and pitch 1 when the charge is 20 % and 50 % done
+    /// (Quick Charge has its own start sound and no middle one), and the
+    /// load and the shot (`shootProjectile`, pitch 1 for one arrow) on the
+    /// mob's own Hostile source.
+    #[test]
+    #[ignore = "daily"]
+    fn a_pillager_s_crossbow_sounds_like_the_item_as_it_charges_and_fires() {
+        use crate::mobs::world::{test_player, with_test_world};
+        use mod_api::SoundSource::{Hostile, Players};
+        // (Quick Charge level, charge ticks, sounds by tick of the charge).
+        let cases: [(u32, i32, Vec<(i32, &str)>); 2] = [
+            (
+                0,
+                25,
+                vec![
+                    (6, "item.crossbow.loading_start"),
+                    (14, "item.crossbow.loading_middle"),
+                ],
+            ),
+            (3, 10, vec![(3, "item.crossbow.quick_charge_3")]),
+        ];
+        let ran = with_test_world(&[], |w, types| {
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(4.5, 64.0, 0.5)));
+            for (quick_charge, charge, want) in &cases {
+                let kind = Arc::new(types.types["minecraft:pillager"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.extra
+                    .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
+                if *quick_charge > 0 {
+                    crate::mobs::gear::set(
+                        &mut m,
+                        crate::mobs::gear::MAIN,
+                        vec![("minecraft:quick_charge".into(), *quick_charge)],
+                    );
+                }
+                m.ai.target = Some(Who::Player);
+                let mut goal = CrossbowAttack::new(1.0, 8.0);
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut charging_tick = 0;
+                let mut heard = Vec::new();
+                let mut loaded = None;
+                let mut shot = None;
+                for _ in 0..200 {
+                    m.ai.seen_cache = vec![(Who::Player, true)];
+                    let was_charging = goal.state == Crossbow::Charging;
+                    events.clear();
+                    goal.tick(
+                        &mut m,
+                        &mut Cx {
+                            w: &w,
+                            level: &mut test_level.level(),
+                            events: &mut events,
+                        },
+                    );
+                    if was_charging {
+                        charging_tick += 1;
+                    }
+                    for e in events.drain(..) {
+                        match e {
+                            MobEvent::SourcedSound(s, source, _, volume, pitch)
+                                if s.starts_with("item.crossbow.loading_")
+                                    || s.starts_with("item.crossbow.quick_charge") =>
+                            {
+                                assert_eq!((source, volume, pitch), (Players, 0.5, 1.0), "{s}");
+                                heard.push((charging_tick, s));
+                            }
+                            MobEvent::SourcedSound("item.crossbow.shoot", source, _, _, pitch) => {
+                                shot = Some((source, pitch));
+                            }
+                            MobEvent::Sound(s, ..) if s.starts_with("item.crossbow") => {
+                                panic!("{s} without the item's source")
+                            }
+                            MobEvent::CrossbowLoad { source, .. } => {
+                                loaded = Some((charging_tick, source));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if shot.is_some() {
+                        break;
+                    }
+                }
+                assert_eq!(&heard, want, "quick charge {quick_charge}");
+                assert_eq!(
+                    loaded,
+                    Some((*charge, Hostile)),
+                    "quick charge {quick_charge}"
+                );
+                assert_eq!(shot, Some((Hostile, 1.0)), "quick charge {quick_charge}");
+            }
+        });
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// A piglin's fight activity pairs the brain `CrossbowAttack`
+    /// behaviour with `SetWalkTargetFromAttackTargetIfTargetOutOfReach`:
+    /// it starts charging within the crossbow's range (8) while the walk
+    /// target still stands, and the walk stops one block inside that
+    /// (`isWithinAttackRange` margin 1), so seven and a half blocks out it
+    /// charges and walks, and six blocks out it stands charging. Vanilla's
+    /// `closerThan` is strict at both ends: exactly eight blocks out does
+    /// not charge, and exactly seven still walks (the navigation path is
+    /// still set) — the walk stops only strictly inside seven.
+    #[test]
+    #[ignore = "daily"]
+    fn the_piglin_crossbow_charges_while_walking_in_and_stops_at_seven_blocks() {
+        use crate::mobs::world::{test_player, with_built_test_world};
+        let build = |world: &mut crate::world::World,
+                     registry: &horizon_world::registry::BlockRegistry| {
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for cx in -1..2 {
+                for cz in -1..2 {
+                    world
+                        .chunks
+                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                }
+            }
+            for bx in -4..16 {
+                for bz in -4..5 {
+                    world.set(bx, 63, bz, stone).unwrap();
+                }
+            }
+        };
+        let ran = with_built_test_world(&[], build, |w, types| {
+            let kind = Arc::new(types.types["minecraft:piglin"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.on_ground = true;
+            m.extra
+                .set_main_hand_stack(Some(ItemStack::new("minecraft:crossbow", 1)));
+            m.ai.target = Some(Who::Player);
+            let mut goal = crossbow_goal(1.0, 8.0);
+            let mut test_level = crate::health::TestLevel::new(0);
+            // Exactly eight blocks out: `closerThan(8)` is false, so no
+            // charge yet, but the walk target stands — a navigation path
+            // to the player is taken. (This first tick is the one that
+            // calls `nav_move_to_entity`.)
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(8.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(
+                goal.state,
+                Crossbow::Uncharged,
+                "exactly eight blocks is not closerThan(8): no charge"
+            );
+            assert!(
+                m.ai.nav.path.is_some(),
+                "the walk target stands at eight blocks"
+            );
+            // Seven and a half blocks out: inside the charge range, outside
+            // the walk-stop range.
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(8.0, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(
+                goal.state,
+                Crossbow::Charging,
+                "charging starts at 7.5 blocks"
+            );
+            assert!(m.ai.nav.path.is_some(), "the walk target still stands");
+            // Exactly seven blocks out: `closerThan(7)` is false, so the
+            // walk target still stands (stopping it would clear the path).
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(7.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(goal.state, Crossbow::Charging, "still charging");
+            assert!(
+                m.ai.nav.path.is_some(),
+                "exactly seven blocks is not closerThan(7): the walk stands"
+            );
+            // Six blocks out: the walk stops (the goal rests it), charging
+            // goes on.
+            let mut w = w.clone();
+            w.player = Some(test_player(Vec3::new(6.5, 64.0, 0.5)));
+            m.ai.seen_cache = vec![(Who::Player, true)];
+            let mut events = Vec::new();
+            goal.tick(
+                &mut m,
+                &mut Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                },
+            );
+            assert_eq!(goal.state, Crossbow::Charging, "still charging");
+            assert!(
+                m.ai.nav.path.is_none(),
+                "the walk stopped inside seven blocks"
+            );
+        });
+        assert!(ran, "vanilla data is missing");
     }
 
     /// A shot crossbow keeps its stack; only the loaded arrow goes.

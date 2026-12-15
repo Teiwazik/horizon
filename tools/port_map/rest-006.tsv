@@ -1,8 +1,8 @@
 MessageArgument.getMessage	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::expand_selectors	gap: minor: plain text only, no chat signing
-MessageArgument.resolveChatMessage	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_say	gap: minor: no chat signing or decorator; the text filter is chat_filter_command
-MessageArgument.resolveSignedMessage	missing		minor: no signed chat (signature, ChatDecorator); /say sends plain text, its arguments filtered by chat_filter_command
+MessageArgument.resolveChatMessage	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::cmd_say	gap: minor: no chat signing or decorator
+MessageArgument.resolveSignedMessage	missing		minor: no signed chat (signature, ChatDecorator); /say sends plain text
 MessageArgument.resolveDisguisedMessage	inline	crates/horizon-client/src/lan/hub.rs::Hub::say	the /say of a source with no player: a disguised chat of type say_command named after the source
-MessageArgument.filterPlainText	port	crates/horizon-client/src/game/interface/chat_filter.rs::Game::chat_filter_command	the message arguments of a guest's command (/say, /me, /msg, /teammsg) through the server's text filter
+MessageArgument.filterPlainText	skip:service		text filtering; Horizon has no text filter
 MessageArgument.Message.toComponent	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::expand_selectors	@-selector expansion into names
 NbtPathArgument.readUnquotedName	port	crates/horizon-client-core/src/nbt_path.rs::parse_node	unquoted node name read in the bare-name arm of parse_node
 NbtPathArgument.isAllowedInUnquotedName	inline	crates/horizon-client-core/src/nbt_path.rs::parse_node	the excluded-character set of parse_node's bare-name arm
@@ -82,7 +82,7 @@ BlockStateParser.serialize	port	crates/horizon-client/src/game/runtime/blockctl.
 BlockPosArgument.getSpawnablePos	missing		minor: no spawnable-bounds check for /spawnpoint and /setworldspawn positions
 BlockPosArgument.parse	port	crates/horizon-command/src/args.rs::ArgType::parse	ArgType::BlockPos arm
 BlockPosArgument.listSuggestions	port	crates/horizon-command/src/args.rs::suggest_coordinates	3D block coordinates
-ColumnPosArgument.getColumnPos	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::block_pos_arg	gap: minor: returns the full block position; callers drop y
+ColumnPosArgument.getColumnPos	port	crates/horizon-client/src/game/administration/commands/terrain_cmds.rs::Game::column_arg	resolves the coordinates argument and floors to the block column [x, z], dropping y as ColumnPos does
 ColumnPosArgument.listSuggestions	port	crates/horizon-command/src/args.rs::suggest_coordinates	2D coordinates
 LocalCoordinates.apply	port	crates/horizon-command/src/args.rs::Coordinates::position	Local arm: ^ offsets from the source position and rotation
 Vec2Argument.getVec2	port	crates/horizon-client/src/game/administration/commands/mod.rs::Game::resolve_coords	gap: minor: returns the 3D position; callers keep x and z

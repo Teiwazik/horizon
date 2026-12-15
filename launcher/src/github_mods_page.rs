@@ -33,7 +33,7 @@ pub(super) struct Github {
     /// The mods installed from GitHub in `home`, and what the last update check found for each.
     home: Option<PathBuf>,
     newer: std::collections::HashMap<String, Resolved>,
-    confirm_remove: Option<String>,
+    pub(super) confirm_remove: Option<String>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
@@ -198,6 +198,7 @@ impl Launcher {
         let field = div()
             .id("github-link")
             .track_focus(&self.github.focus)
+            .child(crate::pad_nav::field(&self.github.focus))
             .flex()
             .items_center()
             .gap(px(10.))

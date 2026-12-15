@@ -81,6 +81,9 @@ pub struct RenderAssets {
     /// The block sprites' RGBA, layer by layer: as built until a renderer has
     /// them, then kept compressed ([`SpritePixels`]).
     pub pixels: SpritePixels,
+    /// Native-resolution first frames (square RGBA8) retained for layers whose native side
+    /// exceeded `sprite_size`; empty for packs where every texture fits in the array edge.
+    pub oversized_pixels: std::collections::BTreeMap<u32, Vec<u8>>,
     pub texture_layers: u32,
     pub model_catalog: crate::models::StateModels,
     /// Shared parsed resources; item-only validation errors surface at item preparation.
@@ -103,6 +106,7 @@ pub struct RenderAssets {
     pub connected: crate::connected::ConnectedTextures,
     /// Fusion connected textures (empty without Fusion's connecting textures and models).
     pub fusion: crate::fusion::FusionTextures,
+    pub(crate) better_grass: Option<crate::better_grass::BetterGrass>,
     /// The keyframe animations mods and packs ship (`neoforge/animations/entity`), by id.
     pub mod_animations: crate::mod_animations::Animations,
     /// The mods' registered render pipelines as this load built them.
@@ -443,11 +447,21 @@ impl RenderAssets {
             // A side's sprite, for rules that connect by tile: the first quad facing it.
             let catalog = &models.catalog;
             let mut found = Vec::new();
+            let iron_bars = if ctm_rules.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                iron_bars_blocks(root.prepared())?
+            };
             crate::connected::ConnectedTextures::load(
                 root.source(),
                 ctm_rules,
                 registry,
                 &mut sprites,
+                |state| {
+                    registry
+                        .state(state)
+                        .is_some_and(|s| iron_bars.contains(s.name.as_str()))
+                },
                 |state, face| {
                     let side = horizon_assets::model::Direction::ALL[face as usize];
                     catalog
@@ -467,6 +481,9 @@ impl RenderAssets {
         } else {
             Default::default()
         };
+        let better_grass = draws
+            .then(|| crate::better_grass::BetterGrass::load(root, registry, &mut sprites))
+            .transpose()?;
         // After the connected tiles: a tile identical to a block shares its layer, and the
         // overlays skip shared layers.
         if draws {
@@ -486,6 +503,7 @@ impl RenderAssets {
             sprite_minimum_size: sprites.minimum_size,
             texture_layers: u32::try_from(sprites.count())?,
             pixels: SpritePixels::new(sprites.pixels),
+            oversized_pixels: sprites.oversized_pixels,
             model_catalog: models.catalog,
             model_library,
             model_placements: models.placements,
@@ -500,12 +518,40 @@ impl RenderAssets {
             pbr_size: sprites.pbr_size,
             connected,
             fusion,
+            better_grass,
             mod_animations: crate::mod_animations::Animations::load(root.source()),
             // A required pipeline that doesn't build fails the load: nothing of it is published.
             mod_pipelines: crate::mod_pipelines::Pipelines::load(root.source(), generation)?,
             generation,
         })
     }
+}
+
+/// Block ids whose vanilla class chain includes `IronBarsBlock` (iron bars, glass panes, and mod
+/// panes/bars extending the same class), read from prepared `block-behaviours.json`.
+fn iron_bars_blocks(prepared: &Path) -> Result<std::collections::HashSet<String>> {
+    #[derive(Default, serde::Deserialize)]
+    struct BlockClasses {
+        #[serde(default)]
+        blocks: Vec<BlockClassEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BlockClassEntry {
+        name: String,
+        #[serde(default)]
+        class: Vec<String>,
+    }
+    let behaviours = match std::fs::read(prepared.join("block-behaviours.json")) {
+        Ok(bytes) => serde_json::from_slice::<BlockClasses>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => BlockClasses::default(),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(behaviours
+        .blocks
+        .into_iter()
+        .filter(|b| b.class.iter().any(|c| c == "IronBarsBlock"))
+        .map(|b| b.name)
+        .collect())
 }
 
 #[cfg(test)]
@@ -695,5 +741,36 @@ mod tests {
         );
         assert_eq!(*stored.get(), pixels);
         assert_eq!(stored.len(), pixels.len());
+    }
+
+    #[test]
+    fn iron_bars_blocks_reads_class_chain_not_name() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(super::iron_bars_blocks(dir.path())?.is_empty());
+        std::fs::write(
+            dir.path().join("block-behaviours.json"),
+            serde_json::json!({
+                "blocks": [
+                    {
+                        "name": "mod:crystal_pane",
+                        "class": ["StainedGlassPaneBlock", "IronBarsBlock", "CrossCollisionBlock", "Block"]
+                    },
+                    {
+                        "name": "minecraft:iron_bars",
+                        "class": ["IronBarsBlock", "CrossCollisionBlock", "Block"]
+                    },
+                    {
+                        "name": "mod:fake_glass_pane",
+                        "class": ["Block"]
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        let panes = super::iron_bars_blocks(dir.path())?;
+        assert!(panes.contains("mod:crystal_pane"));
+        assert!(panes.contains("minecraft:iron_bars"));
+        assert!(!panes.contains("mod:fake_glass_pane"));
+        Ok(())
     }
 }

@@ -71,6 +71,37 @@ impl Game<'_> {
         true
     }
 
+    /// `AbstractContainerMenu.slotsChanged` of every crafting grid guest `player` has open, the
+    /// grids unchanged, for a mod whose `crafting_recipe_choice` answer changed: the inventory's
+    /// grid, an open crafting table, and a mod's crafting menu (made again by this tick's
+    /// `lan_mod_crafting_tick`). Refuses clients, stale players and the acting player.
+    pub(super) fn player_crafting_changed(&mut self, player: PlayerRef) -> bool {
+        if !self.is_logical_server() {
+            return false;
+        }
+        let Some(super::native_server::PlayerRead::Guest(guest)) = self.player_handle_read(player)
+        else {
+            return false;
+        };
+        let conn = guest.conn;
+        self.guest_craft_result(conn);
+        self.lan_table_slots_changed(conn);
+        let Some(host) = self.lan.as_mut() else {
+            return false;
+        };
+        host.hub
+            .update_guest(conn, |g| {
+                if let Some(m) = g
+                    .menu
+                    .as_mut()
+                    .filter(|m| m.mod_type.is_some_and(|t| t.crafting.is_some()))
+                {
+                    m.craft = None;
+                }
+            })
+            .is_some()
+    }
+
     /// Press button `button` of the local player's open menu as a click on
     /// one of its buttons does (`MultiPlayerGameMode.handleInventoryButtonClick`,
     /// `ContainerButtonClick`): the server's menu decides what it does
@@ -85,6 +116,37 @@ impl Game<'_> {
             && self.remote_button_click(button)
     }
 
+    fn container_screen_visible(&self) -> bool {
+        self.screen == super::Screen::Inventory
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|remote| remote.has_level())
+            && !self.screen_over_playing()
+            && !self.remote_loading()
+    }
+
+    pub(super) fn screen_menu(&self) -> Option<MenuRef> {
+        self.container_screen_visible().then_some(())?;
+        self.local_client_menu()
+    }
+
+    pub(super) fn menu_hovered_slot(&self, menu: MenuRef) -> Option<usize> {
+        let renderer = self.renderer.as_ref()?;
+        let batch = super::HudBatch::new(
+            [renderer.config.width, renderer.config.height],
+            self.settings.gui_scale_inputs(),
+        );
+        self.inventory_menu_hovered_slot(menu, &batch)
+    }
+
+    fn inventory_menu_hovered_slot(&self, menu: MenuRef, batch: &super::HudBatch) -> Option<usize> {
+        self.container_screen_visible().then_some(())?;
+        let name = self.native_client_menu_name(menu)?;
+        let slot = self.slot_at(batch, self.cursor.0, self.cursor.1)?;
+        Self::menu_slot_index(name, slot)
+    }
+
     pub(super) fn menu_slot_boxes(&self, menu: MenuRef) -> Option<Vec<Option<[f32; 4]>>> {
         if self.screen != super::Screen::Inventory || !self.screen_hooks_open() {
             return None;
@@ -96,6 +158,44 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         );
         self.inventory_menu_slot_boxes(name, &batch)
+    }
+
+    pub(super) fn menu_creative_catalog(
+        &self,
+        menu: MenuRef,
+    ) -> Option<Vec<([f32; 4], Option<ItemStack>)>> {
+        if !self.screen_hooks_open() {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let batch = super::HudBatch::new(
+            [renderer.config.width, renderer.config.height],
+            self.settings.gui_scale_inputs(),
+        );
+        self.creative_catalog_cells(menu, &batch)
+    }
+
+    fn creative_catalog_cells(
+        &self,
+        menu: MenuRef,
+        batch: &super::HudBatch,
+    ) -> Option<Vec<([f32; 4], Option<ItemStack>)>> {
+        if self.screen != super::Screen::Creative {
+            return None;
+        }
+        self.native_client_menu_name(menu)?;
+        if self.creative_screen.tab().inventory {
+            return Some(Vec::new());
+        }
+        let (ox, oy) = Self::creative_origin(batch);
+        let window = self.creative_screen.display_window(&self.pack.names);
+        Some(
+            horizon_client::creative::Creative::display_slots()
+                .map(|(slot, (dx, dy))| {
+                    ([ox + dx, oy + dy, 16.0, 16.0], window.stack(slot).cloned())
+                })
+                .collect(),
+        )
     }
 
     fn inventory_menu_slot_boxes(
@@ -146,6 +246,17 @@ impl Game<'_> {
         self.player(remote.profile)
     }
 
+    fn local_client_menu(&self) -> Option<MenuRef> {
+        let remote = self.remote.as_ref()?;
+        let open = remote.menu.as_ref();
+        Self::inventory_screen_slot(open.map_or("inventory", |entry| entry.1.as_str()), 0)?;
+        Some(mod_api::__private::game::menu_ref(
+            self.local_player()?,
+            open.map_or(0, |entry| entry.0),
+            remote.menu.generation,
+        ))
+    }
+
     fn native_menu_guest(&self, menu: MenuRef) -> Option<&Guest> {
         let super::native_server::PlayerRead::Guest(guest) =
             self.player_handle_read(menu.fields().player)?
@@ -172,23 +283,13 @@ impl Game<'_> {
         }
     }
 
-    /// A player's current supported menu. Refuses crafting tables, merchants,
-    /// workstations, lecterns, mounts and menus with hidden slots; also refuses
-    /// clients, stale players and players whose state is swapped out.
+    /// A player's current supported menu. On a client only the local player has one;
+    /// on a server, not every guest menu has backing that can be addressed here.
     pub(super) fn player_container_menu(&self, player: PlayerRef) -> Option<MenuRef> {
         if self.remote.is_some() {
-            let remote = self.remote.as_ref()?;
-            (self.local_player()? == player).then_some(())?;
-            let name = remote
-                .menu
-                .as_ref()
-                .map_or("inventory", |entry| entry.1.as_str());
-            Self::inventory_screen_slot(name, 0)?;
-            return Some(mod_api::__private::game::menu_ref(
-                player,
-                remote.menu.as_ref().map_or(0, |entry| entry.0),
-                remote.menu.generation,
-            ));
+            return self
+                .local_client_menu()
+                .filter(|menu| menu.fields().player == player);
         }
         let super::native_server::PlayerRead::Guest(guest) = self.player_handle_read(player)?
         else {
@@ -207,6 +308,17 @@ impl Game<'_> {
     pub(super) fn menu_container_id(&self, menu: MenuRef) -> Option<i32> {
         self.native_menu_guest(menu)?;
         Some(menu.fields().window)
+    }
+
+    /// Synchronized state id (`AbstractContainerMenu.getStateId`): the value the last content or
+    /// slot sync for this menu carried. None for a stale, foreign or closed menu handle.
+    pub(super) fn menu_state_id(&self, menu: MenuRef) -> Option<i32> {
+        if let Some(remote) = self.remote.as_ref() {
+            self.native_client_menu_name(menu)?;
+            return Some(remote.state_id_for(menu.fields().window));
+        }
+        let guest = self.native_menu_guest(menu)?;
+        Some(guest.menu.as_ref().map_or(guest.menu_state, |m| m.state))
     }
 
     /// Registry menu type; the inventory menu has no MenuType in vanilla.
@@ -332,6 +444,12 @@ impl Game<'_> {
         slot: usize,
         stack: &ItemStack,
     ) -> Option<u32> {
+        if self.remote.is_some() {
+            let name = self.native_client_menu_name(menu)?;
+            Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
+            self.container_screen_visible().then_some(())?;
+            return self.inventory_menu_slot_holds(name, slot, stack);
+        }
         let rules = self.native_menu_rules(menu, slot)?;
         Some(rules.slot_holds(&self.menu_env(), slot, stack))
     }
@@ -339,6 +457,12 @@ impl Game<'_> {
     /// Whether menu slot `slot` gives up what it holds (`Slot.mayPickup`): bound armour stays
     /// on outside creative.
     pub(super) fn menu_slot_gives(&self, menu: MenuRef, slot: usize) -> Option<bool> {
+        if self.remote.is_some() {
+            let name = self.native_client_menu_name(menu)?;
+            Self::inventory_screen_slot(name, i32::try_from(slot).ok()?)?;
+            self.container_screen_visible().then_some(())?;
+            return self.inventory_menu_slot_gives(name, slot);
+        }
         let rules = self.native_menu_rules(menu, slot)?;
         Some(rules.slot_gives(&self.menu_env(), slot))
     }
@@ -422,6 +546,24 @@ impl Game<'_> {
             return Some(self.carried.clone());
         }
         Some(self.native_menu_guest(menu)?.carried.clone())
+    }
+
+    /// Discard the carried (cursor) stack of the local player's open creative
+    /// inventory screen, as clicking its destroy slot does
+    /// (`CreativeModeInventoryScreen.slotClicked`): clears the locally owned
+    /// carried stack and resets drag/click state without telling the server.
+    /// Refuses stale, non-client, and non-creative menus with `None`.
+    pub(super) fn menu_destroy_carried(&mut self, menu: MenuRef) -> Option<bool> {
+        if self.is_logical_server()
+            || self.screen != super::Screen::Creative
+            || self.native_client_menu_name(menu) != Some("inventory")
+        {
+            return None;
+        }
+        let had = self.carried.take().is_some_and(|stack| stack.count > 0);
+        self.inv_drag = None;
+        self.inv_clicks = Default::default();
+        Some(had)
     }
 }
 fn client_click_ops(
@@ -517,6 +659,148 @@ mod tests {
                 game.inventory_menu_slot_boxes("unsupported", &batch)
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn container_screen_reports_live_hover_and_capacity_in_menu_order() {
+        use super::super::{HudBatch, Screen, native_entity_refs::tests::with_client_game};
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::{geometry::Vec3, nbt::Tag};
+        use horizon_protocol::packets::play::{self, Clientbound};
+
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "ContainerScreenTest").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+            let chest_id = remote
+                .builtin
+                .get("minecraft:menu")
+                .unwrap()
+                .id("minecraft:generic_9x3")
+                .unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            assert_eq!(game.screen_menu(), None);
+            game.screen = Screen::Inventory;
+            game.settings.gui_scale = 1;
+            let wide = HudBatch::new([800, 600], game.settings.gui_scale_inputs());
+            let narrow = HudBatch::new([320, 260], game.settings.gui_scale_inputs());
+            let inventory = game.screen_menu().unwrap();
+            let [x, y, _, _] =
+                game.inventory_menu_slot_boxes("inventory", &wide).unwrap()[0].unwrap();
+            // The screen expands its hit box past the visible slot rectangle.
+            game.cursor = (x - 0.5, y + 8.0);
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), Some(0));
+            game.level.recipe_book.open[0] = true;
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), None);
+            game.cursor.0 += game.recipe_book_shift(wide.width);
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), Some(0));
+            let (ox, oy) = game.inventory_origin(&narrow);
+            let (sx, sy) = game.slot_position(200);
+            game.cursor = (ox + sx + 8.0, oy + sy + 8.0);
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &narrow), None);
+
+            let mut stone = ItemStack::new("minecraft:stone", 1);
+            stone
+                .data_mut()
+                .set_other("minecraft:max_stack_size", Some(Tag::Int(16)));
+            assert_eq!(game.menu_slot_holds(inventory, 9, &stone), Some(16));
+            assert_eq!(game.menu_slot_holds(inventory, 0, &stone), Some(0));
+            assert_eq!(game.menu_slot_holds(inventory, 5, &stone), Some(0));
+            let helmet = ItemStack::new("minecraft:iron_helmet", 1);
+            assert_eq!(game.menu_slot_holds(inventory, 5, &helmet), Some(1));
+
+            game.screen = Screen::Creative;
+            assert_eq!(game.screen_menu(), None);
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), None);
+            game.handle_packet(Clientbound::OpenScreen(play::OpenScreen {
+                container: 7,
+                menu: chest_id,
+                title: Tag::String("Chest".into()),
+            }))
+            .unwrap();
+            let chest = game.screen_menu().unwrap();
+            let [x, y, _, _] = game
+                .inventory_menu_slot_boxes("minecraft:generic_9x3", &wide)
+                .unwrap()[0]
+                .unwrap();
+            game.cursor = (x + 8.0, y + 8.0);
+            assert_eq!(game.inventory_menu_hovered_slot(chest, &wide), Some(0));
+            assert_eq!(game.menu_slot_holds(chest, 0, &stone), Some(16));
+            assert_eq!(game.inventory_menu_hovered_slot(inventory, &wide), None);
+            assert_eq!(game.menu_slot_holds(inventory, 0, &stone), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn client_menu_slot_gives_follows_bound_armour_and_stale_menus() {
+        use super::super::{Screen, native_entity_refs::tests::with_client_game};
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::{geometry::Vec3, nbt::Tag};
+        use horizon_protocol::packets::play::{self, Clientbound};
+        use mod_api::ClientHost;
+
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "SlotGivesTest").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+            let chest_id = remote
+                .builtin
+                .get("minecraft:menu")
+                .unwrap()
+                .id("minecraft:generic_9x3")
+                .unwrap();
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.screen = Screen::Inventory;
+            let inventory = game.screen_menu().unwrap();
+
+            let mut bound_helmet = ItemStack::new("minecraft:iron_helmet", 1);
+            bound_helmet
+                .data_mut()
+                .enchantments
+                .push(("minecraft:binding_curse".into(), 1));
+            game.armor[0] = Some(bound_helmet);
+
+            // Survival: bound armour stays on; plain slots give up what they hold.
+            game.creative = false;
+            assert_eq!(game.menu_slot_gives(inventory, 5), Some(false));
+            assert_eq!(game.menu_slot_gives(inventory, 9), Some(true));
+            {
+                let host: &dyn ClientHost = game;
+                assert_eq!(inventory.slot_gives(host, 5), Some(false));
+                assert_eq!(inventory.slot_gives(host, 9), Some(true));
+            }
+
+            // Creative: bound armour may be picked up.
+            game.creative = true;
+            assert_eq!(game.menu_slot_gives(inventory, 5), Some(true));
+            {
+                let host: &dyn ClientHost = game;
+                assert_eq!(inventory.slot_gives(host, 5), Some(true));
+            }
+
+            // Opening another screen makes the previous inventory handle stale.
+            game.handle_packet(Clientbound::OpenScreen(play::OpenScreen {
+                container: 7,
+                menu: chest_id,
+                title: Tag::String("Chest".into()),
+            }))
+            .unwrap();
+            let chest = game.screen_menu().unwrap();
+            assert_eq!(game.menu_slot_gives(chest, 0), Some(true));
+            assert_eq!(game.menu_slot_gives(inventory, 5), None);
+            {
+                let host: &dyn ClientHost = game;
+                assert_eq!(inventory.slot_gives(host, 5), None);
+            }
         });
     }
 
@@ -715,6 +999,12 @@ mod tests {
                 )
                 .unwrap();
             let menu = game.player_container_menu(player).unwrap();
+            let expected_state = game.lan.as_ref().unwrap().hub.guests[0]
+                .menu
+                .as_ref()
+                .unwrap()
+                .state;
+            assert_eq!(menu.state_id(game), Some(expected_state));
             assert_ne!(menu.container_id(game), Some(0));
             assert!(menu.close_container(game));
             let guest = &game.lan.as_ref().unwrap().hub.guests[0];
@@ -730,10 +1020,13 @@ mod tests {
                 4,
                 "to the inventory, none lost or doubled"
             );
+            let inv_state = guest.menu_state;
+            assert_eq!(menu.state_id(game), None, "a closed menu reads None");
             assert!(!menu.close_container(game), "a stale menu is refused");
             // The player's own inventory menu is never closed.
             let inventory = game.player_container_menu(player).unwrap();
             assert_eq!(inventory.container_id(game), Some(0));
+            assert_eq!(inventory.state_id(game), Some(inv_state));
             assert!(!inventory.close_container(game));
         });
     }
@@ -900,6 +1193,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title.clone(),
                 a,
                 Slots::Double(a, b),
@@ -926,6 +1220,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title,
                 vehicle,
                 Slots::Block(vehicle),
@@ -955,6 +1250,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x1",
+                None,
                 title.clone(),
                 a,
                 Slots::Block(a),
@@ -979,6 +1275,7 @@ mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 2,
                 "minecraft:generic_9x1",
+                None,
                 title,
                 a,
                 Slots::Block(a),
@@ -1016,6 +1313,171 @@ mod tests {
                     slot: 0
                 })
             );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn creative_catalog_shows_the_scrolled_list() {
+        use super::super::{HudBatch, Screen, native_entity_refs::tests::with_client_game};
+        use horizon_client::creative::Creative;
+        use horizon_client::motion::PlayerMotion;
+        use horizon_core::{geometry::Vec3, nbt::Tag};
+
+        with_client_game(|game| {
+            let (client, _server) = horizon_protocol::connection::Pipe::pair();
+            game.connect_local(client, "CreativeCatalogTest").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.settings.gui_scale = 1;
+            game.screen = Screen::Creative;
+
+            let mut item_tab_snbt = Vec::with_capacity(60);
+            for i in 0..60 {
+                let snbt = if i == 0 {
+                    "{count:1,id:\"minecraft:diamond_sword\",components:{\"minecraft:custom_name\":\"CatalogBlade\"}}"
+                } else {
+                    "{count:1,id:\"minecraft:dirt\"}"
+                };
+                item_tab_snbt.push(serde_json::Value::String(snbt.into()));
+            }
+            game.creative_screen = Creative::from_json(&serde_json::json!({
+                "tabs": [
+                    {
+                        "id": "minecraft:building_blocks",
+                        "type": "CATEGORY",
+                        "title": "Building Blocks",
+                        "row": "TOP",
+                        "column": 0,
+                        "icon": "{count:1,id:\"minecraft:bricks\"}",
+                        "visible": true,
+                        "items": item_tab_snbt,
+                    },
+                    {
+                        "id": "minecraft:search",
+                        "type": "SEARCH",
+                        "title": "Search Items",
+                        "row": "TOP",
+                        "column": 5,
+                        "icon": "{count:1,id:\"minecraft:compass\"}",
+                        "visible": true,
+                        "items": [
+                            "{count:1,id:\"minecraft:diamond_sword\",components:{\"minecraft:custom_name\":\"CatalogBlade\"}}",
+                            "{count:1,id:\"minecraft:dirt\"}",
+                        ],
+                        "lines": [["Diamond Sword"], ["Dirt"]],
+                    },
+                    {
+                        "id": "minecraft:inventory",
+                        "type": "INVENTORY",
+                        "title": "Survival Inventory",
+                        "row": "BOTTOM",
+                        "column": 6,
+                        "icon": "{count:1,id:\"minecraft:chest\"}",
+                        "visible": true,
+                        "items": [],
+                    }
+                ]
+            }))
+            .unwrap();
+            game.creative_screen.tabs[0].items[1] = ItemStack::new("minecraft:air", 0);
+            game.creative_screen.forget_items();
+            game.creative_screen.select(0);
+
+            let menu = game.local_client_menu().unwrap();
+            // No window / renderer -> None through the public ClientHost read.
+            assert_eq!(menu.creative_catalog(game), None);
+
+            let batch = HudBatch::new([320, 240], game.settings.gui_scale_inputs());
+            let (ox, oy) = super::Game::creative_origin(&batch);
+            assert_eq!((ox, oy), (62.0, 52.0));
+
+            // Unscrolled item tab: all 45 boxes + scrolled stacks with components preserved.
+            let cells = game.creative_catalog_cells(menu, &batch).unwrap();
+            assert_eq!(cells.len(), 45);
+            for (i, (rect, stack)) in cells.iter().enumerate() {
+                let expected_rect = [
+                    62.0 + 9.0 + (i % 9) as f32 * 18.0,
+                    52.0 + 18.0 + (i / 9) as f32 * 18.0,
+                    16.0,
+                    16.0,
+                ];
+                assert_eq!(*rect, expected_rect);
+                assert_eq!(
+                    game.slot_at(&batch, rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0),
+                    Some(Creative::DISPLAY + i)
+                );
+                match i {
+                    0 => {
+                        let s = stack.as_ref().unwrap();
+                        assert_eq!(&*s.item, "minecraft:diamond_sword");
+                        assert_eq!(s.count, 1);
+                        assert_eq!(
+                            s.data().and_then(|d| d.other("minecraft:custom_name")),
+                            Some(&Tag::String("CatalogBlade".into()))
+                        );
+                    }
+                    1 => assert!(stack.is_none()),
+                    _ => {
+                        let s = stack.as_ref().unwrap();
+                        assert_eq!(&*s.item, "minecraft:dirt");
+                        assert_eq!(s.count, 1);
+                    }
+                }
+            }
+            // Verify full API conversion succeeds (including [f32; 4] and component-bearing stack).
+            let api_cells = TryIntoApi::try_into_api(&cells).unwrap();
+            assert_eq!(api_cells.len(), 45);
+            assert!(api_cells[0].1.is_some());
+            assert!(api_cells[1].1.is_none());
+
+            // Scrolled to bottom: 60 items = 7 rows -> first_row = 2 (index 18), cells 42..45 are None.
+            game.creative_screen.scroll = 1.0;
+            let scrolled = game.creative_catalog_cells(menu, &batch).unwrap();
+            assert_eq!(scrolled.len(), 45);
+            for i in 0..42 {
+                assert_eq!(
+                    scrolled[i].1.as_ref().map(|s| &*s.item),
+                    Some("minecraft:dirt")
+                );
+            }
+            for i in 42..45 {
+                assert!(scrolled[i].1.is_none());
+            }
+
+            // Stale handle (wrong generation) -> None.
+            let stale = mod_api::__private::game::menu_ref(
+                menu.fields().player,
+                menu.fields().window,
+                menu.fields().generation + 1,
+            );
+            assert_eq!(game.creative_catalog_cells(stale, &batch), None);
+
+            // Inventory tab -> Some(vec![]).
+            game.creative_screen.select(2);
+            assert_eq!(game.creative_catalog_cells(menu, &batch), Some(Vec::new()));
+
+            // Non-creative screen -> None.
+            game.screen = Screen::Inventory;
+            assert_eq!(game.creative_catalog_cells(menu, &batch), None);
+
+            // Search tab: matches only the diamond sword in cell 0, empty past list end.
+            game.screen = Screen::Creative;
+            game.creative_screen.select(1);
+            game.creative_screen.search.value = "sword".into();
+            game.creative_screen.forget_items();
+            let search_cells = game.creative_catalog_cells(menu, &batch).unwrap();
+            assert_eq!(search_cells.len(), 45);
+            assert_eq!(
+                search_cells[0].1.as_ref().map(|s| &*s.item),
+                Some("minecraft:diamond_sword")
+            );
+            for cell in &search_cells[1..] {
+                assert!(cell.1.is_none());
+            }
         });
     }
 }

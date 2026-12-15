@@ -3,6 +3,21 @@ use super::*;
 
 impl Game<'_> {
     pub(in crate::game) fn mob_world_base<'s>(&'s self, others: &'s [Seen]) -> MobWorld<'s> {
+        self.mob_world_with_teams(others, self.mob_teams())
+    }
+    /// [`Self::mob_world_base`] with no teams in it, for a reader that never asks them (a projectile's
+    /// tick: blocks, fluids, collisions): their pass over every entity of the level is not made.
+    pub(in crate::game) fn mob_world_base_without_teams<'s>(
+        &'s self,
+        others: &'s [Seen],
+    ) -> MobWorld<'s> {
+        self.mob_world_with_teams(others, Default::default())
+    }
+    fn mob_world_with_teams<'s>(
+        &'s self,
+        others: &'s [Seen],
+        teams: horizon_client::mobs::Teams<'s>,
+    ) -> MobWorld<'s> {
         if self.is_logical_server() {
             self.world.enable_path_type_cache();
         }
@@ -20,7 +35,8 @@ impl Game<'_> {
             facts: self.res.facts(),
             fluid_tables: &self.motion.fluids,
             attributes: &self.motion.attributes,
-            movement: &self.motion.blocks,
+            movement: self.world_movement(),
+            climbing: self.world_climbing(),
             collision: self.collision,
             suffocation: self.mob_suffocation(),
             data: self.res.mob_data(),
@@ -32,6 +48,7 @@ impl Game<'_> {
             others,
             live_mobs: None,
             dragon: self.dragon_target(),
+            armor_stands: &self.stand_targets,
             leash_boats: &self.leash_boats,
             others_grid: None,
             others_index: None,
@@ -50,6 +67,7 @@ impl Game<'_> {
             thundering: weather && thunder > 0.9,
             level: self.level_key(),
             block_tags: &self.items().block_tags,
+            entity_tags: self.world_entity_tags(),
             landing: &self.motion.landing,
             biomes: world_biomes!(self),
             mob_griefing: self
@@ -60,6 +78,10 @@ impl Game<'_> {
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::UNIVERSAL_ANGER),
+            pvp: self
+                .ui
+                .rules
+                .bool_at(horizon_client::gamerules::vanilla::PVP),
             mob_drops: self
                 .ui
                 .rules
@@ -71,7 +93,7 @@ impl Game<'_> {
             dimension_type: self.dimension_type(),
             world_seed: self.level.seed,
             sea_level: self.dim.sea_level(),
-            teams: std::sync::Arc::new(self.mob_teams()),
+            teams: std::sync::Arc::new(teams),
             items: Some(self.items()),
             lid_openers: &self.lid_openers,
             mod_effects: if self.remote.is_none() {
@@ -106,6 +128,8 @@ impl Game<'_> {
                 && mod_api::__private::listened(mod_api::HookId::LivingDestroyBlock),
             asks_baby_spawn: self.remote.is_none()
                 && mod_api::__private::listened(mod_api::HookId::BabyEntitySpawn),
+            // Block hook (`IBlockExtension.isLadder`) fires on both client and server sides.
+            asks_is_ladder: mod_api::__private::has_scoped_hook(mod_api::HookId::IsLadder),
             // A warden's away suspects are UUIDs: on the server side, where the
             // entity UUIDs live, they resolve back to the mobs that are here.
             who_lookup: if self.remote.is_none() {

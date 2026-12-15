@@ -16,14 +16,15 @@ use crate::package::Pack;
 use crate::stages::{
     Composed, GROUP, KEPT_BINDING, RAY_ENTITY_RETAINED_BINDING, RAY_ENTITY_STORE_BINDING,
     RAY_LIGHTS_BINDING, RAY_LOOKS_BINDING, RAY_SCENE_BINDING, STEP_NAMES, StageKind, TRACE_NAMES,
-    compose_traced, identifiers, lights_on,
+    compose_traced, identifiers,
 };
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-/// naga expressions a stage may hold, over all its functions.
-pub const MAX_EXPRESSIONS: usize = 20_000;
+/// naga expressions a stage may hold, over all its functions: a traced material stage holds
+/// about 21 000 with the `[ray_tracing]` prelude counted in.
+pub const MAX_EXPRESSIONS: usize = 24_000;
 /// Texture reads (samples, gathers and loads) a stage may write.
 pub const MAX_TEXTURE_READS: usize = 64;
 
@@ -141,6 +142,19 @@ impl CheckedStage {
             naga::TypeInner::Struct { members, .. } => {
                 t.name.as_deref() == Some("MaterialInput")
                     && (members.iter()).any(|m| m.name.as_deref() == Some(LIT_TINT.name))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether `EntityInput` has `entity_material` (`inputs::ENTITY_MATERIAL`): its pack's files
+    /// name it (`stages::names_entity_material`), so the renderer's constructor passes it.
+    pub fn entity_material(&self) -> bool {
+        self.module.types.iter().any(|(_, t)| match &t.inner {
+            naga::TypeInner::Struct { members, .. } => {
+                t.name.as_deref() == Some("EntityInput")
+                    && (members.iter())
+                        .any(|m| m.name.as_deref() == Some(crate::inputs::ENTITY_MATERIAL.name))
             }
             _ => false,
         })
@@ -407,14 +421,45 @@ pub struct Image {
 
 /// Decodes the PNG `bytes` into RGBA8.
 pub fn decode_png(bytes: &[u8]) -> Result<Image, String> {
+    let max = crate::manifest::MAX_TEXTURE_SIZE;
+    decode_png_within(bytes, [max, max], u64::MAX, 1)
+}
+
+/// The PNG `bytes` of a `[[textures]]` entry with `depth` slices, stacked top to bottom: its
+/// height is `depth` slices of equal height, and its width, slice height and bytes are within
+/// `MAX_TEXTURE_3D_SIZE` and `MAX_TEXTURE_3D_BYTES`.
+pub fn texture_3d(bytes: &[u8], depth: u32) -> Result<Image, String> {
+    use crate::manifest::{MAX_TEXTURE_3D_BYTES, MAX_TEXTURE_3D_SIZE};
+    let max = MAX_TEXTURE_3D_SIZE;
+    decode_png_within(bytes, [max, max * depth], MAX_TEXTURE_3D_BYTES, depth)
+}
+
+/// `decode_png` of an image at most `max_width`×`max_height` and `max_bytes` of RGBA8, its height
+/// `slices` of equal height, checked before its pixels are decoded.
+fn decode_png_within(
+    bytes: &[u8],
+    [max_width, max_height]: [u32; 2],
+    max_bytes: u64,
+    slices: u32,
+) -> Result<Image, String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let (width, height) = (reader.info().width, reader.info().height);
-    let max = crate::manifest::MAX_TEXTURE_SIZE;
-    if width == 0 || height == 0 || width > max || height > max {
+    if width == 0 || height == 0 || width > max_width || height > max_height {
         return Err(format!(
-            "{width}×{height}; a texture is at most {max}×{max}"
+            "{width}×{height}; a texture is at most {max_width}×{max_height}"
+        ));
+    }
+    let size = u64::from(width) * u64::from(height) * 4;
+    if size > max_bytes {
+        return Err(format!(
+            "{width}×{height} is {size} bytes of RGBA; at most {max_bytes}"
+        ));
+    }
+    if height % slices != 0 {
+        return Err(format!(
+            "{width}×{height} is not {slices} slices of equal height stacked top to bottom"
         ));
     }
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("too large")?];
@@ -461,18 +506,11 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             (m.kept.before_world.iter().enumerate())
                 .map(|(i, s)| (StageKind::BeforeWorld, s, Some(i))),
         )
+        // Each `[[post]]` entry is built as its own entry says: two may share a file and differ
+        // in the rest, `files` among it (#16234).
         .chain(m.post.iter().enumerate().map(|(i, s)| match s.compute {
             true => (StageKind::Compute, s, Some(i)),
-            // In a pack without kept resources, compute passes or the light sources an ordinary
-            // pass keeps the first entry with its file, as such packs were built before, so they
-            // compose byte-identically; with them, each entry's own `reads` and `files` decide
-            // its declarations and whether it binds the light sources. So do they where an
-            // entry of the file has `trace_step`, which each entry's own files decide.
-            false => (
-                StageKind::Post,
-                s,
-                (m.computes() || lights_on(pack) || steps_in(pack, &s.file)).then_some(i),
-            ),
+            false => (StageKind::Post, s, Some(i)),
         }))
         .chain(m.tonemap.iter().map(|s| (StageKind::Tonemap, s, None)))
         .chain(m.entity.iter().map(|s| (StageKind::Entity, s, None)));
@@ -486,11 +524,14 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
             Err(p) => problems.extend(p),
         }
     }
-    // The options the shadow map's size follows need no `override`: the frame has the size.
+    // The options the shadow map's size, the sun's tilt and the moon's orbit follow need no
+    // `override`: the frame has the size, the directions and the moon.
     let sizes: Vec<&String> = m
         .shadow
         .iter()
         .flat_map(|s| s.resolution_option.iter().chain(&s.distance_option))
+        .chain(m.sky.iter().flat_map(|s| &s.moon_period_option))
+        .chain(m.sky.iter().flat_map(|s| &s.sun_path_rotation_option))
         .collect();
     if problems.is_empty() {
         for option in m.options.iter().filter(|o| !sizes.contains(&&o.id)) {
@@ -515,7 +556,13 @@ pub fn check(pack: &Pack) -> Result<Report, Vec<Problem>> {
     }
     let mut textures = Vec::new();
     for t in &m.textures {
-        match decode_png(pack.source_bytes(&t.file).unwrap_or_default()) {
+        let bytes = pack.source_bytes(&t.file).unwrap_or_default();
+        let decoded = if t.depth > 1 {
+            texture_3d(bytes, t.depth)
+        } else {
+            decode_png(bytes)
+        };
+        match decoded {
             Ok(image) => textures.push((t.clone(), image)),
             Err(e) => problems.push(problem(&t.file, e)),
         }
@@ -712,7 +759,7 @@ fn check_entry(
     problems.extend(translate(&module, &info, joined, options, file, (2, 2)));
     if let (Some((module, info, _)), true) = (&scene, problems.is_empty()) {
         // Metal has ray queries from 2.4.
-        problems.extend(translate(module, info, joined, options, file, (2, 4)));
+        problems.extend(translate(module, info, joined, options, file, MSL_VERSION));
     }
     if !problems.is_empty() {
         return Err(problems);
@@ -736,14 +783,6 @@ fn check_entry(
 /// stage's files name one of `STEP_NAMES`).
 fn stepped(composed: &Composed) -> bool {
     composed.text[composed.parts[0].1.clone()].contains("fn trace_step(")
-}
-
-/// Whether an ordinary `[[post]]` entry of `pack` whose file is `file` has `trace_step`: its own
-/// files name one of `STEP_NAMES` under `[ray_tracing] step = true`.
-fn steps_in(pack: &Pack, file: &str) -> bool {
-    (pack.manifest.post.iter().enumerate())
-        .filter(|(_, e)| !e.compute && e.file == file)
-        .any(|(i, _)| stepped(&compose_traced(pack, StageKind::Post, file, Some(i), false)))
 }
 
 /// naga's validation of a composed stage, for a device with `capabilities`.
@@ -1529,7 +1568,8 @@ fn kind_name(kind: &OptionKind) -> &'static str {
     }
 }
 
-fn cost(module: &naga::Module) -> (usize, usize) {
+/// Counts expressions and texture reads across all functions and entry points in `module`.
+pub fn cost(module: &naga::Module) -> (usize, usize) {
     let functions = module
         .functions
         .iter()
@@ -1634,6 +1674,90 @@ fn overridden(module: &naga::Module) -> (naga::Module, ModuleInfo) {
     (module, info)
 }
 
+/// SPIR-V target version pinned to the engine's shipped Vulkan shader backend.
+pub const SPIRV_VERSION: (u8, u8) = (1, 3);
+/// Metal Shading Language target version pinned to the engine's shipped Metal shader backend.
+pub const MSL_VERSION: (u8, u8) = (2, 4);
+/// HLSL shader model pinned to the engine's shipped DirectX 12 shader backend.
+pub const HLSL_SHADER_MODEL: naga::back::hlsl::ShaderModel = naga::back::hlsl::ShaderModel::V6_0;
+
+fn translate_entry_backends(
+    m: &naga::Module,
+    i: &ModuleInfo,
+    stage: naga::ShaderStage,
+    entry_point: &str,
+    metal: (u8, u8),
+) -> [(&'static str, Option<String>); 3] {
+    let spv = naga::back::spv::write_vec(
+        m,
+        i,
+        &naga::back::spv::Options {
+            lang_version: SPIRV_VERSION,
+            ..Default::default()
+        },
+        Some(&naga::back::spv::PipelineOptions {
+            shader_stage: stage,
+            entry_point: entry_point.to_owned(),
+        }),
+    )
+    .err()
+    .map(|e| e.to_string());
+    let msl = naga::back::msl::write_string(
+        m,
+        i,
+        &naga::back::msl::Options {
+            lang_version: metal,
+            ..Default::default()
+        },
+        &naga::back::msl::PipelineOptions {
+            entry_point: Some((stage, entry_point.to_owned())),
+            ..Default::default()
+        },
+    )
+    .err()
+    .map(|e| e.to_string());
+    let mut hlsl_out = String::new();
+    let hlsl = naga::back::hlsl::Writer::new(
+        &mut hlsl_out,
+        &naga::back::hlsl::Options {
+            shader_model: HLSL_SHADER_MODEL,
+            ..Default::default()
+        },
+        &naga::back::hlsl::PipelineOptions {
+            entry_point: Some((stage, entry_point.to_owned())),
+        },
+    )
+    .write(m, i, None)
+    .err()
+    .map(|e| e.to_string());
+    [
+        ("Vulkan (SPIR-V)", spv),
+        ("Metal", msl),
+        ("DirectX 12 (HLSL)", hlsl),
+    ]
+}
+
+/// Translates every entry point of a validated `module` for Vulkan (SPIR-V 1.3), Metal (MSL 2.4),
+/// and DirectX 12 (HLSL SM 6.0), matching the engine's shipped backend targets.
+///
+/// Callers in the game should wrap this in `crash::contain` so any naga backend panic is contained
+/// without triggering the crash hook.
+pub fn translate_backends(module: &naga::Module, info: &ModuleInfo) -> Result<(), String> {
+    for e in &module.entry_points {
+        let mut errors = Vec::new();
+        for (backend, err) in translate_entry_backends(module, info, e.stage, &e.name, MSL_VERSION)
+        {
+            if let Some(err) = err {
+                errors.push(format!("{backend} refuses it: {err}"));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+    }
+    Ok(())
+}
+
 /// Translates every entry point for Vulkan (SPIR-V), Metal and DirectX 12
 /// (HLSL) with each option set, as wgpu does when it builds the pipelines; Metal's shading
 /// language at the version `metal`. A stage the game has `joined` to its own shader is taken with
@@ -1690,45 +1814,7 @@ fn translate(
                     return problems;
                 }
             };
-            let spv = naga::back::spv::write_vec(
-                &m,
-                &i,
-                &naga::back::spv::Options::default(),
-                Some(&naga::back::spv::PipelineOptions {
-                    shader_stage: e.stage,
-                    entry_point: e.name.clone(),
-                }),
-            );
-            let msl = naga::back::msl::write_string(
-                &m,
-                &i,
-                &naga::back::msl::Options {
-                    lang_version: metal,
-                    ..Default::default()
-                },
-                &naga::back::msl::PipelineOptions {
-                    entry_point: Some((e.stage, e.name.clone())),
-                    ..Default::default()
-                },
-            );
-            let mut hlsl = String::new();
-            let hlsl_result = naga::back::hlsl::Writer::new(
-                &mut hlsl,
-                &naga::back::hlsl::Options::default(),
-                &naga::back::hlsl::PipelineOptions {
-                    entry_point: Some((e.stage, e.name.clone())),
-                },
-            )
-            .write(&m, &i, None);
-            let errors = [
-                ("Vulkan (SPIR-V)", spv.err().map(|e| e.to_string())),
-                ("Metal", msl.err().map(|e| e.to_string())),
-                (
-                    "DirectX 12 (HLSL)",
-                    hlsl_result.err().map(|e| e.to_string()),
-                ),
-            ];
-            for (backend, err) in errors {
+            for (backend, err) in translate_entry_backends(&m, &i, e.stage, &e.name, metal) {
                 if let Some(err) = err {
                     problems.push(fail(backend, err));
                 }

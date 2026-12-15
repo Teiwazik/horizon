@@ -30,6 +30,8 @@ pub mod stack_dump;
 /// Alt+Space and a bare Alt never open the window's system menu, as in GLFW.
 #[cfg(target_os = "windows")]
 pub mod system_menu;
+#[cfg(feature = "test-game-dir")]
+pub mod test_game_dir;
 pub mod unwind;
 pub mod work;
 
@@ -105,7 +107,9 @@ pub fn par_chunks_mut_with<T: Send>(
     let pending: std::sync::Mutex<Vec<&mut [T]>> =
         std::sync::Mutex::new(items.chunks_mut(chunk).collect());
     let work = || {
-        while let Some(slice) = pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        loop {
+            let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let Some(slice) = next else { break };
             f(slice);
         }
     };
@@ -150,6 +154,37 @@ mod par_chunks_tests {
             );
             assert_eq!(items, (1..=10_000).collect::<Vec<_>>(), "{parallel}");
         }
+    }
+
+    #[test]
+    fn two_chunk_callbacks_can_run_at_the_same_time() {
+        let mut items = [0, 0];
+        let entered = std::sync::Mutex::new(0);
+        let ready = std::sync::Condvar::new();
+
+        par_chunks_mut_with(
+            &mut items,
+            1,
+            |chunk| {
+                let mut count = entered.lock().unwrap();
+                *count += 1;
+                ready.notify_all();
+                // Let a broken serial path time out instead of hanging the test.
+                let (count, _) = ready
+                    .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                        *count < 2
+                    })
+                    .unwrap();
+                chunk[0] = *count;
+            },
+            true,
+        );
+
+        assert_eq!(
+            items,
+            [2, 2],
+            "one callback finished before the other entered"
+        );
     }
 
     /// A slice one chunk long never starts a helper, whichever way it is
@@ -263,7 +298,80 @@ fn performance_cores() -> Option<usize> {
     None
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+#[cfg(windows)]
+fn performance_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+
+    let mut length = 0u32;
+    // SAFETY: probing the required buffer size with a null pointer is documented.
+    unsafe {
+        GetSystemCpuSetInformation(
+            std::ptr::null_mut(),
+            0,
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if length == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; length as usize];
+    // SAFETY: `buf` has `length` bytes; `length` receives the bytes written.
+    let ok = unsafe {
+        GetSystemCpuSetInformation(
+            buf.as_mut_ptr().cast(),
+            length,
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut classes = Vec::new();
+    let mut offset = 0usize;
+    let total_len = length as usize;
+    while offset + 8 <= total_len {
+        // SAFETY: `offset + 8 <= total_len`, reading header Size and Type fields.
+        let size = unsafe { buf.as_ptr().add(offset).cast::<u32>().read_unaligned() } as usize;
+        if size < 8 || offset + size > total_len {
+            break;
+        }
+        // SAFETY: `offset + 8 <= total_len`.
+        let kind = unsafe { buf.as_ptr().add(offset + 4).cast::<i32>().read_unaligned() };
+        if kind == CpuSetInformation && size >= std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() {
+            // SAFETY: size is checked to cover `SYSTEM_CPU_SET_INFORMATION`.
+            let info = unsafe {
+                buf.as_ptr()
+                    .add(offset)
+                    .cast::<SYSTEM_CPU_SET_INFORMATION>()
+                    .read_unaligned()
+            };
+            // SAFETY: `kind == CpuSetInformation` selects the `CpuSet` union variant.
+            let eff = unsafe { info.Anonymous.CpuSet.EfficiencyClass };
+            classes.push(eff);
+        }
+        offset += size;
+    }
+
+    let min_eff = *classes.iter().min()?;
+    let max_eff = *classes.iter().max()?;
+    if min_eff < max_eff {
+        let p_threads = classes.iter().filter(|&&e| e == max_eff).count();
+        if p_threads > 0 && p_threads < classes.len() {
+            return Some(p_threads);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 fn performance_cores() -> Option<usize> {
     None
 }
@@ -409,12 +517,14 @@ pub fn put_helpers_behind() {
 
 /// Called by a helper thread as it starts (world generation, lighting and
 /// meshing, a connection's packet writer): work no tick or frame waits for.
-/// Once `put_helpers_behind` was called, on Linux and Android, where the server and
-/// render threads can't be raised (`favour_current`), the helper lowers
-/// itself instead, which an unprivileged thread may: 10 nice levels below
+/// Once `put_helpers_behind` was called, the helper lowers itself instead,
+/// which an unprivileged thread may: on Linux and Android, where the server and
+/// render threads can't be raised (`favour_current`), 10 nice levels below
 /// the process, or, where nice runs out (a game started under nice 10 or
 /// more), the idle class, which runs the thread only when no ordinary thread
-/// wants its core. A tick or a frame then gets a core when it starts instead
+/// wants its core; on macOS and Windows the same one-step lowering as
+/// [`far_terrain_current`] (utility quality of service, below-normal priority).
+/// A tick or a frame then gets a core when it starts instead
 /// of waiting behind them. Nothing elsewhere. Whether the OS took it.
 pub fn behind_server() -> bool {
     // Avoid the server core when this thread's existing selection permits it.
@@ -446,16 +556,171 @@ fn behind() -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(any(target_vendor = "apple", windows))]
+fn behind() -> bool {
+    far()
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    windows
+)))]
 fn behind() -> bool {
     false
+}
+
+/// Sleeps for `duration` using a high-resolution waitable timer on Windows
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) so frame pacing does not suffer
+/// from the default 15.6 ms system timer tick. Falls back to `std::thread::sleep`
+/// on non-Windows platforms or if the timer API is unavailable.
+pub fn sleep_high_res(duration: std::time::Duration) {
+    if duration.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if windows_high_res_sleep(duration) {
+            return;
+        }
+    }
+    std::thread::sleep(duration);
+}
+
+#[cfg(windows)]
+fn windows_high_res_sleep(duration: std::time::Duration) -> bool {
+    use std::cell::Cell;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct TimerHandle(Cell<HANDLE>);
+    impl Drop for TimerHandle {
+        fn drop(&mut self) {
+            let h = self.0.get();
+            if !h.is_null() {
+                // SAFETY: `h` was created by `CreateWaitableTimerExW` and is valid.
+                unsafe { CloseHandle(h) };
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: TimerHandle = const { TimerHandle(Cell::new(std::ptr::null_mut())) };
+    }
+
+    TIMER.with(|cell| {
+        let mut handle = cell.0.get();
+        if handle.is_null() {
+            // SAFETY: creating an unnamed, auto-reset high-resolution waitable timer.
+            handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() {
+                return false;
+            }
+            cell.0.set(handle);
+        }
+
+        // 100-ns intervals, negative = relative due time.
+        let ticks = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks;
+        // SAFETY: `handle` is a valid waitable timer and `due_time` points to a local i64.
+        let ok = unsafe { SetWaitableTimer(handle, &due_time, 0, None, std::ptr::null(), 0) };
+        if ok == 0 {
+            return false;
+        }
+        // SAFETY: waiting on our own thread-local timer handle.
+        unsafe { WaitForSingleObject(handle, INFINITE) == WAIT_OBJECT_0 }
+    })
+}
+
+/// Physical RAM size in bytes via Win32 (`GlobalMemoryStatusEx`), avoiding process spawns.
+#[cfg(windows)]
+pub fn physical_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    // SAFETY: `MEMORYSTATUSEX` is a plain Win32 struct; `dwLength` is initialized below.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is properly initialized with `dwLength`.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ullTotalPhys > 0 {
+        Some(status.ullTotalPhys)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub fn physical_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Physical CPU core count via Win32 (`GetLogicalProcessorInformationEx`), avoiding process spawns.
+#[cfg(windows)]
+pub fn physical_core_count() -> Option<u16> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    let mut length = 0u32;
+    // SAFETY: probing required buffer size with null pointer is documented.
+    unsafe {
+        GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut length)
+    };
+    if length == 0 {
+        return None;
+    }
+
+    let mut buf = vec![0u8; length as usize];
+    // SAFETY: `buf` has `length` bytes; `length` receives the bytes written.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            buf.as_mut_ptr()
+                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+            &mut length,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut count = 0u16;
+    let mut offset = 0usize;
+    let total_len = length as usize;
+    while offset + 8 <= total_len {
+        // SAFETY: `offset + 8 <= total_len`; `Size` is the second u32 in the header.
+        let size = unsafe { buf.as_ptr().add(offset + 4).cast::<u32>().read_unaligned() } as usize;
+        if size < 8 || offset + size > total_len {
+            break;
+        }
+        count = count.saturating_add(1);
+        offset += size;
+    }
+    (count > 0).then_some(count)
+}
+
+#[cfg(not(windows))]
+pub fn physical_core_count() -> Option<u16> {
+    None
 }
 
 /// Called by a far terrain thread as it starts (sampling, meshing and decorating
 /// distant tiles): work the near chunks, the ticks and the frames must never
 /// wait behind. On Linux and Android that is `behind_server`. On macOS and
-/// Windows, where `behind_server` changes nothing, the thread lowers itself one
-/// step: utility quality of service on macOS (background would throttle it to a
+/// Windows the thread lowers itself one step, unconditionally (whereas
+/// `behind_server` does the same only once `put_helpers_behind` was called):
+/// utility quality of service on macOS (background would throttle it to a
 /// crawl on battery) and below-normal priority on Windows, so the helpers that
 /// mesh and light the chunks around the player go first. Whether the OS took it.
 pub fn far_terrain_current() -> bool {
@@ -507,6 +772,30 @@ pub fn far_terrain_behind(_behind: bool) -> bool {
 fn far_back() -> bool {
     // SAFETY: sets the calling thread's own QoS class; no pointers.
     unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0) == 0 }
+}
+
+/// Puts a thread [`favour_current`] raised back at the default priority, the
+/// one a new thread has on Windows (the default quality of service on macOS):
+/// for the tick's helpers, which take the render thread's priority only while
+/// frames can share them. Nothing elsewhere, where nothing was raised. Whether
+/// the OS took it.
+#[cfg(target_vendor = "apple")]
+pub fn unfavour_current() -> bool {
+    far_back()
+}
+
+#[cfg(windows)]
+pub fn unfavour_current() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+    };
+    // SAFETY: GetCurrentThread's pseudo handle needs no closing.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) != 0 }
+}
+
+#[cfg(not(any(target_vendor = "apple", windows)))]
+pub fn unfavour_current() -> bool {
+    false
 }
 
 /// Run the calling thread only on a core nothing else wants: work that may
@@ -624,6 +913,9 @@ pub fn heap_tag(name: &'static str) -> Option<heap_census::Tag> {
 /// `mi_option_purge_delay` in mimalloc.h (index 15 in v2 and v3); the bindings
 /// don't name it.
 const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+/// `mi_option_page_commit_on_demand` in mimalloc.h (index 40 in v3): commit a page's memory as its
+/// blocks are touched instead of all of it when the page is made.
+const PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
 /// `mi_option_allow_thp` in mimalloc.h (index 43 in v3); unnamed in the bindings too.
 #[cfg(target_os = "linux")]
 const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
@@ -633,15 +925,25 @@ const ALLOW_THP: libmimalloc_sys::mi_option_t = 43;
 /// quarter more memory than with the system heap; without it a few percent,
 /// and generation keeps most of its speed-up.
 ///
+/// It also commits a page's memory as its blocks are used rather than whole when the page is made.
+/// A page of the larger size classes is up to 512 KiB and a heap that grows by a block or two into
+/// each new class otherwise pays for the whole page: after a render distance cycle (#19332) the
+/// committed memory no thread has touched was 622 MB in the arenas with eager commit and 133 MB
+/// with this, and the process's own committed bytes at the same resident set fell by about 500 MB.
+/// What it costs is a page fault per block first touched; on the game's flight benchmark at
+/// render distance 128, median frame time was unchanged (15.29 against 15.44 ms with eager
+/// commit), and filling the view took 123 s against 122 s on this machine.
+///
 /// On Linux it also turns transparent huge pages off for the process.
 /// mimalloc asks for them on its arenas (`MADV_HUGEPAGE`, so `madvise` systems
 /// give them too), and a 2 MiB huge page stays resident whole while one
 /// 64 KiB mimalloc page in it is used: in a world at render distance 12 the
 /// game held 200 MiB more that way, at the same load time and frame rate.
 pub fn configure_allocator() {
-    // SAFETY: sets one integer option, which mimalloc reads at each purge.
+    // SAFETY: sets integer options, which mimalloc reads at each purge and each new page.
     unsafe {
         libmimalloc_sys::mi_option_set(PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(PAGE_COMMIT_ON_DEMAND, 1);
     }
     #[cfg(target_os = "linux")]
     // SAFETY: an integer option mimalloc reads at each new mapping, and a prctl
@@ -717,6 +1019,146 @@ pub fn release_seen() -> u64 {
 pub fn release_asked(seen: &mut u64) -> bool {
     let now = release_seen();
     std::mem::replace(seen, now) != now
+}
+
+/// A long-lived thread that answers [`release_everywhere`], as [`release_summary`] reports it: which
+/// thread, and the ask it last answered.
+struct Answer {
+    thread: std::thread::ThreadId,
+    name: String,
+    answered: u64,
+}
+
+static ANSWERS: std::sync::Mutex<Vec<Answer>> = std::sync::Mutex::new(Vec::new());
+
+/// A thread's own view of [`ANSWERS`]: the ask it last answered, and the id it registered under,
+/// kept here because `std::thread::current` may no longer be usable in a thread-local destructor.
+struct AnswerWatched {
+    answered: Option<u64>,
+    thread: Option<std::thread::ThreadId>,
+}
+
+impl Drop for AnswerWatched {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread {
+            ANSWERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|entry| entry.thread != thread);
+        }
+    }
+}
+
+thread_local! {
+    /// The ask this thread last answered, for [`release_if_asked`]: `None` until its first call, as
+    /// an ask nobody saw is not this thread's. When the thread exits, its destructor forgets the
+    /// entry in [`ANSWERS`] so [`release_summary`] does not list exited workers as silent.
+    static ASK_ANSWERED: std::cell::RefCell<AnswerWatched> =
+        const { std::cell::RefCell::new(AnswerWatched { answered: None, thread: None }) };
+}
+
+fn record_answer(ask: u64) {
+    let current = std::thread::current();
+    let thread = current.id();
+    let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+    match answers.iter_mut().find(|entry| entry.thread == thread) {
+        Some(entry) => entry.answered = ask,
+        None => answers.push(Answer {
+            thread,
+            name: current.name().unwrap_or("unnamed").to_owned(),
+            answered: ask,
+        }),
+    }
+}
+
+/// For a long-lived thread between jobs: give back this thread's free pages if
+/// [`release_everywhere`] was asked since its last call, and say whether it was. mimalloc collects
+/// only the calling thread's heap, so a thread that never calls this keeps them however long it
+/// idles: call it once per loop, or on a wait's timeout, and its heap follows the settle too.
+///
+/// The first call registers the thread for [`release_summary`] and answers nothing: an ask made
+/// before the thread looked is not its own.
+pub fn release_if_asked() -> bool {
+    answer_ask(release_seen())
+}
+
+/// [`release_if_asked`] for the ask `ask` (the value [`release_seen`] returned): the thread answers
+/// it unless it answered it already, or it is the thread's first look.
+fn answer_ask(ask: u64) -> bool {
+    let asked = ASK_ANSWERED.with(|watched| {
+        let mut watched = watched.borrow_mut();
+        match watched.answered {
+            Some(seen) if seen == ask => false,
+            Some(_) => {
+                watched.answered = Some(ask);
+                true
+            }
+            None => {
+                watched.answered = Some(ask);
+                watched.thread = Some(std::thread::current().id());
+                record_answer(ask);
+                false
+            }
+        }
+    });
+    if asked {
+        record_answer(ask);
+        release_free_memory();
+    }
+    asked
+}
+
+/// What a settle can put in the log, one line: the allocator's pages, its address space and commit,
+/// what it has given back, and which threads answered the last [`release_everywhere`] ask. A thread
+/// that never answers is one whose heap keeps the peak's pages, which `mi_collect` cannot reach
+/// from another thread.
+pub fn release_summary() -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let ask = release_seen();
+    // A thread answers within `RELEASE_POLL` of an ask, so at the ask itself most have not yet:
+    // the count for the ask before it is what says whether the wiring reaches them.
+    let (watchers, now, previous, stale) = {
+        let answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = answers.iter().filter(|entry| entry.answered == ask).count();
+        let previous = answers
+            .iter()
+            .filter(|entry| entry.answered + 1 >= ask)
+            .count();
+        let mut stale: Vec<&str> = answers
+            .iter()
+            .filter(|entry| entry.answered + 1 < ask)
+            .map(|entry| entry.name.as_str())
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        (answers.len(), now, previous, stale.join(", "))
+    };
+    let (commit, peak) = allocator_commit();
+    let resident = process_memory::resident_bytes();
+    let arenas = allocator_stats::arenas();
+    let allocator = match arenas {
+        Some(arenas) => format!(
+            "resident {:.0} MB, arenas reserved {:.0} MB of {} arenas, committed {:.0} MB, \
+             purged {:.0} MB since start",
+            resident.map_or(0.0, |bytes| bytes as f64 / MB),
+            arenas.reserved as f64 / MB,
+            arenas.count,
+            arenas.committed as f64 / MB,
+            arenas.purged as f64 / MB,
+        ),
+        None => "no allocator statistics".to_owned(),
+    };
+    let stale = if stale.is_empty() {
+        String::new()
+    } else {
+        format!("; silent for two asks: {stale}")
+    };
+    format!(
+        "Horizon: release ask {ask}, answered by {now} of {watchers} watchers now and {previous} \
+         within a poll{stale}; commit {:.0} MB (peak {:.0} MB), {allocator}",
+        commit as f64 / MB,
+        peak as f64 / MB,
+    )
 }
 
 /// Give back to the OS the memory the allocator holds free, after something
@@ -862,6 +1304,62 @@ pub fn keep_stdio_from_children() {
 
 #[cfg(test)]
 mod tests {
+    /// A thread answers an ask once, and only when it looks: the first look registers it and answers
+    /// nothing, and an ask it already answered is not answered again. Asks are passed in, not read
+    /// from the process-wide counter, which other tests in this binary bump. A thread that exits is
+    /// forgotten by `release_summary` instead of being listed as silent.
+    #[test]
+    fn a_release_ask_is_answered_once_and_only_by_a_thread_that_looks() {
+        let id = std::thread::current().id();
+        let registered = || {
+            super::ANSWERS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|entry| entry.thread == id)
+                .map(|entry| entry.answered)
+        };
+        assert!(
+            !super::answer_ask(100),
+            "the first look registers the thread, it does not answer an ask made before it looked"
+        );
+        assert_eq!(registered(), Some(100));
+        assert!(
+            !super::answer_ask(100),
+            "no ask since the one it registered at"
+        );
+        assert!(
+            super::answer_ask(101),
+            "an ask since it last looked is answered"
+        );
+        assert_eq!(registered(), Some(101));
+        assert!(!super::answer_ask(101), "and answered once");
+        assert!(super::answer_ask(102));
+        assert_eq!(registered(), Some(102));
+    }
+
+    /// A worker that exits drops out of the summary's watchers and its silence: it answered ask 0,
+    /// and the asks have since moved on by several, so without the exit it would be listed silent.
+    #[test]
+    fn an_exited_thread_is_forgotten_by_the_release_summary() {
+        std::thread::Builder::new()
+            .name("test-exited-watcher".into())
+            .spawn(|| {
+                assert!(!super::answer_ask(0), "the first look registers at ask 0");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // Asks only grow (other tests may add more): at least five since the exited thread's.
+        super::RELEASE_ASKED.fetch_add(5, std::sync::atomic::Ordering::SeqCst);
+        let summary = super::release_summary();
+        assert!(summary.contains("watchers"), "{summary}");
+        assert!(
+            !summary.contains("test-exited-watcher"),
+            "an exited thread is forgotten and not reported as silent: {summary}"
+        );
+    }
+
     /// Without `HORIZON_WORKER_THREADS`, the count is the machine's.
     #[test]
     fn worker_count_defaults_to_the_machine() {
@@ -913,11 +1411,12 @@ mod tests {
         assert_eq!(workers_for(2, || Some(1)), 1);
     }
 
-    /// Platforms without asymmetric core detection (Windows, etc.) are unchanged: the count is the one the pool always had.
+    /// Platforms without asymmetric core detection are unchanged: the count is the one the pool always had.
+    /// Windows has detection too (hybrid CPUs report `Some`), so it goes with Apple/Linux above.
     #[test]
     fn default_workers_are_unchanged_on_uniform_systems() {
         let before = super::worker_count().saturating_sub(1).max(1);
-        if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+        if cfg!(any(target_vendor = "apple", target_os = "linux", windows)) {
             assert!((1..=before).contains(&super::default_workers()));
         } else {
             assert_eq!(super::performance_cores(), None);
@@ -1048,6 +1547,26 @@ mod tests {
         assert_eq!(frame, THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
+    /// A thread `favour_current` raised goes back to the ordinary priority a
+    /// new thread has: a tick helper once frames stop sharing it.
+    #[cfg(windows)]
+    #[test]
+    fn an_unfavoured_thread_is_back_at_the_ordinary_priority() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = std::thread::spawn(|| {
+            super::favour_current();
+            assert!(super::unfavour_current());
+            // SAFETY: reads the priority of the thread it runs on; the
+            // pseudo handle needs no closing.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(priority, THREAD_PRIORITY_NORMAL);
+    }
+
     /// #19952: on Windows a far terrain thread stays below normal priority
     /// once the near terrain is in, so the frame, the near terrain and the
     /// desktop keep going first however many far threads there are.
@@ -1095,7 +1614,14 @@ mod tests {
         })
         .join()
         .unwrap();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(any(target_vendor = "apple", windows))]
+        assert!(std::thread::spawn(super::behind_server).join().unwrap());
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            windows
+        )))]
         assert!(!std::thread::spawn(super::behind_server).join().unwrap());
     }
 
@@ -1173,5 +1699,31 @@ mod junction_tests {
         assert!(super::mount_point_buffer(&name).is_err());
         assert!(super::mount_point_buffer(&vec![0; 32_768]).is_err());
         assert!(super::mount_point_buffer(&[0; 100]).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod low_end_platform_tests {
+    #[test]
+    fn sleep_high_res_zero_and_short_complete() {
+        super::sleep_high_res(std::time::Duration::ZERO);
+        let start = std::time::Instant::now();
+        super::sleep_high_res(std::time::Duration::from_millis(2));
+        // Should not stall for 15.6 ms+ on modern Windows, and must always return cleanly.
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn behind_server_does_not_panic() {
+        let _ = super::behind_server();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ram_and_physical_cores_are_non_zero() {
+        assert!(super::physical_ram_bytes().is_some_and(|b| b > 0));
+        assert!(super::physical_core_count().is_some_and(|c| c > 0));
+        // `performance_cores()` returns `Some` on hybrid CPUs and `None` on homogeneous CPUs; either must not panic.
+        let _ = super::performance_cores();
     }
 }

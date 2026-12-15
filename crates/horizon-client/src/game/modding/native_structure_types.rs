@@ -16,7 +16,7 @@ use mod_api::{
 use mod_api::{BlockKey, BlockMetadata, BlockState};
 use std::sync::Arc;
 
-fn engine_heightmap(kind: HeightmapType) -> horizon_world::heightmap::HeightmapType {
+pub(super) fn engine_heightmap(kind: HeightmapType) -> horizon_world::heightmap::HeightmapType {
     use horizon_world::heightmap::HeightmapType as Engine;
     match kind {
         HeightmapType::WorldSurfaceWg => Engine::WorldSurfaceWg,
@@ -398,7 +398,8 @@ impl Adapter {
 
 #[cfg(test)]
 #[path = "../../../../../docs/modding/examples/src/worldgen.rs"]
-#[allow(dead_code)] // The book example is compiled for its signatures only; TODO(arismoko/horizon#2273)
+#[allow(dead_code)]
+// The book example is compiled for its signatures only; TODO(arismoko/horizon#2273)
 mod book_example;
 #[cfg(test)]
 #[path = "native_structure_types/tests.rs"]

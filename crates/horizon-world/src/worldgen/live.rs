@@ -25,6 +25,17 @@ use std::{
 
 type Cache<T> = Mutex<HashMap<String, Option<Arc<T>>>>;
 
+/// Outcome of direct `PlacedFeature.place` (without a biome-checked top feature).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacedFeatureOutcome {
+    /// The placed feature ran; the bool is whether any placement succeeded.
+    Placed(bool),
+    /// No placed feature of that id is installed in the world's feature catalog.
+    UnknownFeature,
+    /// Evaluation reached a `minecraft:biome` filter without a top feature.
+    BiomeFilter,
+}
+
 pub struct LiveFeatures {
     data: Arc<GeneratorData>,
     catalog: FeatureCatalog,
@@ -40,6 +51,9 @@ pub struct LiveFeatures {
     bone_meal: Vec<Vec<String>>,
     /// Temperature settings per biome (`Biome.getTemperature`).
     temperatures: Vec<super::biome_temperature::BiomeTemperatureSettings>,
+    /// `Biome.shouldFreeze` / `shouldSnow`'s block sets; None when the
+    /// registry lacks water, lava or snow.
+    weather: Option<super::biome_weather::BiomeWeatherBindings>,
 }
 
 fn resource(message: impl Into<String>) -> GeneratorError {
@@ -206,8 +220,10 @@ impl LiveFeatures {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let weather = super::biome_weather::BiomeWeatherBindings::new(&bindings).ok();
         Ok(Some(Self {
             temperatures,
+            weather,
             data: data.clone(),
             catalog,
             bindings,
@@ -223,6 +239,10 @@ impl LiveFeatures {
     }
     pub fn data(&self) -> &Arc<GeneratorData> {
         &self.data
+    }
+    /// The block registry the live features were decoded over.
+    pub(crate) fn block_registry(&self) -> &crate::registry::BlockRegistry {
+        self.bindings.registry()
     }
     /// Registry identities are admitted by the same codecs used for live placement,
     /// not by the presence of source JSON in the worldgen bundle.
@@ -262,6 +282,24 @@ impl LiveFeatures {
     pub fn registry_contains(&self, registry: &str, id: &str) -> Option<bool> {
         Some(self.registry_ids(registry)?.contains(id))
     }
+    fn configured_feature_tags(&self) -> &std::collections::BTreeMap<String, Vec<String>> {
+        self.configured_tags.get_or_init(|| {
+            let mut definitions = TagDefinitions::default();
+            if let Some(resources) = &self.data.feature_resources {
+                for (name, json) in &resources.feature_tags {
+                    let _ = definitions.apply_json(name, "live features", json);
+                }
+            }
+            definitions
+                .build(|name, _| {
+                    self.registry_contains("minecraft:worldgen/feature", name)
+                        .filter(|accepted| *accepted)
+                        .map(|_| name.to_owned())
+                })
+                .map(|built| built.tags)
+                .unwrap_or_default()
+        })
+    }
     pub fn registry_tag_contains(&self, registry: &str, id: &str, tag: &str) -> Option<bool> {
         if !self.registry_contains(registry, id)? {
             return None;
@@ -272,26 +310,20 @@ impl LiveFeatures {
         if registry != "minecraft:worldgen/feature" {
             return Some(false);
         }
-        let tags = self.configured_tags.get_or_init(|| {
-            let mut definitions = TagDefinitions::default();
-            if let Some(resources) = &self.data.feature_resources {
-                for (name, json) in &resources.feature_tags {
-                    let _ = definitions.apply_json(name, "live features", json);
-                }
-            }
-            definitions
-                .build(|name, _| {
-                    self.registry_contains(registry, name)
-                        .filter(|accepted| *accepted)
-                        .map(|_| name.to_owned())
-                })
-                .map(|built| built.tags)
-                .unwrap_or_default()
-        });
         Some(
-            tags.get(tag)
+            self.configured_feature_tags()
+                .get(tag)
                 .is_some_and(|members| members.iter().any(|member| member == id)),
         )
+    }
+    pub fn registry_tag_members(&self, registry: &str, tag: &str) -> Option<&[String]> {
+        if registry == "minecraft:worldgen/placed_feature" {
+            return self.catalog.placed_tag_members(tag);
+        }
+        if registry != "minecraft:worldgen/feature" {
+            return None;
+        }
+        self.configured_feature_tags().get(tag).map(Vec::as_slice)
     }
     /// The structure templates and processor lists of this bundle, for the
     /// pieces a level places live (`/place structure`).
@@ -422,14 +454,34 @@ impl LiveFeatures {
     where
         W::Error: std::fmt::Display,
     {
+        matches!(
+            self.place_placed_outcome(name, world, random, origin),
+            PlacedFeatureOutcome::Placed(true)
+        )
+    }
+    /// Direct `PlacedFeature.place` (modifiers depth-first, no top feature),
+    /// distinguishing an unknown id and a reached `minecraft:biome` filter.
+    pub fn place_placed_outcome<W: FeatureWorld + PlacementContext>(
+        &self,
+        name: &str,
+        world: &mut W,
+        random: &mut impl RandomSource,
+        origin: [i32; 3],
+    ) -> PlacedFeatureOutcome
+    where
+        W::Error: std::fmt::Display,
+    {
         let Some(feature) = self.placed(name) else {
-            return false;
+            return PlacedFeatureOutcome::UnknownFeature;
         };
         match feature.place(world, random, origin, self.blocks) {
-            Ok(placed) => placed,
+            Ok(placed) => PlacedFeatureOutcome::Placed(placed),
+            Err(super::feature_graph::FeatureExecutionError::Query(
+                super::placement::PlacementQueryError::MissingTopFeature,
+            )) => PlacedFeatureOutcome::BiomeFilter,
             Err(e) => {
                 eprintln!("Horizon: placing {name} failed: {e}");
-                false
+                PlacedFeatureOutcome::Placed(false)
             }
         }
     }
@@ -439,6 +491,10 @@ impl LiveFeatures {
         biome: BiomeId,
     ) -> Option<super::biome_temperature::BiomeTemperatureSettings> {
         self.temperatures.get(biome.0 as usize).copied()
+    }
+    /// The block sets `Biome.shouldFreeze` and `shouldSnow` test.
+    pub fn biome_weather(&self) -> Option<&super::biome_weather::BiomeWeatherBindings> {
+        self.weather.as_ref()
     }
     /// Whether the named biome is in a biome tag (`minecraft:...`).
     pub fn biome_in_tag(&self, biome: &str, tag: &str) -> bool {
@@ -450,6 +506,13 @@ impl LiveFeatures {
     /// A block tag's members in registry tag order (for `getRandomElementOf`).
     pub fn block_tag_entries(&self, tag: &str) -> &[String] {
         self.data.block_tags.get(tag).map_or(&[], Vec::as_slice)
+    }
+    /// Whether the block named `block` is in the block tag `tag` (`minecraft:...`); a tag
+    /// the world has none of holds nothing.
+    pub fn block_tag_contains(&self, tag: &str, block: &str) -> bool {
+        self.block_tag_entries(tag)
+            .iter()
+            .any(|member| member == block)
     }
     /// `BiomeGenerationSettings.getBoneMealFeatures` of a biome.
     pub fn bone_meal_features(&self, biome: BiomeId) -> &[String] {

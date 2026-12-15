@@ -59,9 +59,14 @@ const LOOK: u64 = std::mem::size_of::<QuadLook>() as u64;
 const FIRST_STORE: u64 = 1 << 20;
 /// Vertices the store holds at most: an instance's custom data holds its first quad in 24 bits.
 const MOST_STORE: u64 = 1 << 26;
-/// Chunks around the camera the TLAS spans, unless `HORIZON_RT_CHUNKS` says otherwise. The
-/// #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render distance 32.
+/// Chunks around the camera the TLAS spans, unless `HORIZON_RT_CHUNKS` says otherwise (at most
+/// `MAX_REACH`). The #1180 spike's TLAS over every section cost 2-7 ms of CPU a frame at render
+/// distance 32.
 const REACH: i32 = 8;
+/// The most chunks around the camera `HORIZON_RT_CHUNKS` may ask for: past this the TLAS spans
+/// more than the render distance can populate, and the margin added to the reach when sections
+/// are evicted would be one extreme value away from overflowing.
+const MAX_REACH: i32 = 64;
 /// Bytes per vertex of the entity stream.
 const ENTITY_STRIDE: u64 = std::mem::size_of::<Vertex>() as u64;
 /// What the entity vertex buffer needs on top of its own usages for the entity layer: its BLAS
@@ -121,7 +126,7 @@ impl Renderer {
         follow(
             &mut self.ray_scene,
             &self.device,
-            super::query::wanted(super::query::switch(), traces),
+            super::query::wanted(super::query::switch_with(self.ray_tracing_mode), traces),
         );
         // TAA's history holds what the pipeline that ran drew (rule 6 of docs/hdr-passes.md).
         if pack.is_some() || self.external.is_some() {
@@ -279,6 +284,21 @@ fn grown_for_ray_prep(
         }
         None => false,
     }
+}
+
+/// `HORIZON_RT_CHUNKS` parsed: its value trimmed, only `0..=MAX_REACH` taken, and `REACH` for a
+/// missing, non-integer, negative or larger one. Pure, so tests never set the environment.
+fn parse_reach(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|reach| (0..=MAX_REACH).contains(reach))
+        .unwrap_or(REACH)
+}
+
+/// The reach a section keeps its BLAS to: `reach` plus the margin past it a walking camera
+/// would build again (`prepare`), saturated so no `reach` overflows it.
+fn keep_reach(reach: i32) -> i32 {
+    reach.saturating_add(2)
 }
 
 /// The camera-relative corners of the columns within `reach` chunks of `camera`'s, which the
@@ -573,10 +593,7 @@ impl RayScene {
         if !super::query::on(device) {
             return None;
         }
-        let reach = std::env::var("HORIZON_RT_CHUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(REACH);
+        let reach = parse_reach(std::env::var("HORIZON_RT_CHUNKS").ok().as_deref());
         let most = largest_store(&device.limits());
         let slots = Slots::new(FIRST_STORE.min(most), most);
         Some(Self {
@@ -605,10 +622,13 @@ impl RayScene {
         })
     }
 
-    /// The scene a renderer starts with: one only when `HORIZON_RAY_TRACING=1` asks for it with
-    /// any pack or none; otherwise the pack that loads brings it (`Renderer::replace_executor`).
-    pub(in crate::gfx) fn forced(device: &wgpu::Device) -> Option<Self> {
-        super::query::wanted(super::query::switch(), false)
+    /// The scene a renderer starts with: one when `HORIZON_RAY_TRACING=1` or `RayTracingMode::On`
+    /// asks for it with any pack or none; otherwise the pack that loads brings it (`Renderer::replace_executor`).
+    pub(in crate::gfx) fn forced(
+        device: &wgpu::Device,
+        mode: crate::graphics::RayTracingMode,
+    ) -> Option<Self> {
+        super::query::wanted(super::query::switch_with(mode), false)
             .then(|| Self::new(device))
             .flatten()
     }
@@ -743,7 +763,7 @@ impl RayScene {
         // Only sections within `reach` get a BLAS (at render distance 32 all of them took 1.3 GB
         // of video memory); those past `reach + 2` lose theirs, so walking along a chunk border
         // doesn't build the same ones over and over.
-        let keep = self.reach + 2;
+        let keep = keep_reach(self.reach);
         let mut changed = self.compact(device, queue) | std::mem::take(&mut self.rebuild);
         if self.removals != sections.removals() {
             self.removals = sections.removals();
@@ -1019,7 +1039,7 @@ impl RayScene {
 }
 
 /// `scene` for a pack that `wants` one: the one there is, or a new one; none otherwise.
-fn follow(scene: &mut Option<RayScene>, device: &wgpu::Device, wants: bool) {
+pub(in crate::gfx) fn follow(scene: &mut Option<RayScene>, device: &wgpu::Device, wants: bool) {
     if !wants {
         *scene = None;
     } else if scene.is_none() {
@@ -1682,6 +1702,33 @@ mod tests {
         assert_eq!(distance, 131.25);
         // A reach of no chunks is the anchor column alone.
         assert_eq!(scene_space(camera, (1_875_000, -1_875_000), 0).1, 3.25);
+    }
+
+    #[test]
+    fn horizon_rt_chunks_reach_accepts_only_zero_through_sixty_four() {
+        assert_eq!(parse_reach(Some("0")), 0);
+        assert_eq!(parse_reach(Some("64")), 64);
+        assert_eq!(parse_reach(Some(" 16 ")), 16);
+        // Missing, empty, non-integer, negative and over the cap all fall back to the default.
+        for value in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("-1"),
+            Some("65"),
+            Some("2147483647"),
+        ] {
+            assert_eq!(parse_reach(value), 8, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_keep_reach_adds_its_margin_without_overflowing() {
+        assert_eq!(keep_reach(0), 2);
+        // At the cap the eviction margin still fits, and past any reach it saturates.
+        assert_eq!(keep_reach(64), 66);
+        assert_eq!(keep_reach(parse_reach(Some("64"))), 66);
+        assert_eq!(keep_reach(i32::MAX), i32::MAX);
     }
 
     const A: Part = ((0, 0, 0), Layer::Solid);

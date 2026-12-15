@@ -8,7 +8,9 @@ use super::{
 mod uuid_index;
 use crate::join_seq::JoinSeq;
 use horizon_core::fast_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
+use std::ops::Bound;
 use uuid_index::UuidIndex;
 
 /// Stable storage identity, never a cached element index.
@@ -59,6 +61,44 @@ pub struct EntityTable {
     rows: FxHashMap<NonZeroU32, ResidentRow>,
     extracted: FxHashMap<NonZeroU32, Location>,
     lifted: FxHashMap<Owner, usize>,
+    /// Every row's `(join, id)` in join order: what was admitted after a given join, without a walk of the lists.
+    by_join: BTreeSet<(JoinSeq, NonZeroU32)>,
+    /// The ids whose row was retired since the log was last taken (`take_removed`), per dimension: what may
+    /// have left that level. A level has a log from its `clear_removed` on: before it has looked at everything
+    /// it has nothing to trust, and a level that never asks keeps no log.
+    removed: FxHashMap<DimensionKey, RemovedLog>,
+}
+/// One dimension's removal log.
+#[derive(Default)]
+struct RemovedLog {
+    ids: Vec<u32>,
+    /// The log outgrew its cap and was dropped: the next taker must look at everything.
+    overflow: bool,
+}
+/// The most ids the removal log keeps before it is dropped for a full look.
+const REMOVED_LOG_CAP: usize = 1 << 20;
+/// Retire the row of `id` when it is filed at `location`, and note the id in the removal log. A macro over the
+/// fields, so that it can run while `pending` is being drained.
+macro_rules! forget_row {
+    ($table:expr, $id:expr, $location:expr) => {{
+        let (id, location): (NonZeroU32, Location) = ($id, $location);
+        if let Some(&row) = $table.rows.get(&id)
+            && row.location == location
+        {
+            $table.uuids.retire(id, row);
+            $table.rows.remove(&id);
+            $table.by_join.remove(&(row.location.join, id));
+            // Only a dimension that cleared its log (and so looks at it) keeps one.
+            if let Some(log) = $table.removed.get_mut(&row.location.owner.dimension) {
+                if log.ids.len() >= REMOVED_LOG_CAP {
+                    log.ids.clear();
+                    log.overflow = true;
+                } else {
+                    log.ids.push(id.get());
+                }
+            }
+        }
+    }};
 }
 impl EntityTable {
     /// Observe this game's existing structural-event sink.
@@ -71,6 +111,8 @@ impl EntityTable {
             rows: FxHashMap::default(),
             extracted: FxHashMap::default(),
             lifted: FxHashMap::default(),
+            by_join: BTreeSet::new(),
+            removed: FxHashMap::default(),
         }
     }
     /// Check the current owner and id once, returning its already located value.
@@ -83,6 +125,15 @@ impl EntityTable {
         locate: impl FnOnce(Location) -> Option<SourceEntity<T>>,
     ) -> EntityLookup<T> {
         self.lookup(Some(dimension), id, locate)
+    }
+    /// Where the table files `id` now (any level), for a read that checks the place itself and walks
+    /// the lists when it does not hold. Unlike the lookups above it never retires a row: a mod's
+    /// `EntityRef` read (`Game::native_walk_entity`) leaves the table as it found it, as the walk it
+    /// stands for did.
+    pub fn peek_location(&mut self, id: u32) -> Option<Location> {
+        let id = NonZeroU32::new(id)?;
+        self.drain();
+        self.rows.get(&id).map(|row| row.location)
     }
     /// Resolve an id across all loaded dimensions. The resolver still validates
     /// exactly the named owner; it must not swap levels or search other owners.
@@ -122,7 +173,7 @@ impl EntityTable {
         {
             return EntityLookup::Taken;
         }
-        forget_row(&mut self.rows, &mut self.uuids, id, location);
+        forget_row!(self, id, location);
         forget(&mut self.extracted, id, location);
         EntityLookup::Missing
     }
@@ -154,6 +205,7 @@ impl EntityTable {
                             .map_or_else(JoinSeq::next, |row| row.admission),
                     };
                     if let Some(old) = self.rows.insert(identity.id, row) {
+                        self.by_join.remove(&(old.location.join, identity.id));
                         debug_assert_eq!(old.location, location, "duplicate loaded entity id");
                         debug_assert_eq!(
                             old.details, identity.details,
@@ -162,11 +214,12 @@ impl EntityTable {
                     } else {
                         self.uuids.admit(identity.id, row);
                     }
+                    self.by_join.insert((location.join, identity.id));
                     self.extracted.remove(&identity.id);
                 }
                 Change::Remove(identity) => {
                     let location = location(identity);
-                    forget_row(&mut self.rows, &mut self.uuids, identity.id, location);
+                    forget_row!(self, identity.id, location);
                     forget(&mut self.extracted, identity.id, location);
                 }
                 Change::Extract(identity) => {
@@ -283,21 +336,49 @@ impl EntityTable {
         self.saved_uuid_updates.clear();
         self.uuids = UuidIndex::default();
         self.rows.clear();
+        self.by_join.clear();
+        self.removed.clear();
         self.extracted.clear();
         self.lifted.clear();
     }
-}
-fn forget_row(
-    rows: &mut FxHashMap<NonZeroU32, ResidentRow>,
-    uuids: &mut UuidIndex,
-    id: NonZeroU32,
-    location: Location,
-) {
-    if let Some(&row) = rows.get(&id)
-        && row.location == location
-    {
-        uuids.retire(id, row);
-        rows.remove(&id);
+    /// The ids whose row was retired in `dimension` since the last call, in the order it happened, with repeats;
+    /// `None` when the log was dropped (cap, or the table was reset) or this dimension has not cleared it yet
+    /// (`clear_removed`), and the caller must look at everything. A retired row is the only way an id the table
+    /// held leaves a level through a list's own operations. Another dimension's log is not touched.
+    pub fn take_removed(&mut self, dimension: DimensionKey) -> Option<Vec<u32>> {
+        self.drain();
+        let log = self.removed.get_mut(&dimension)?;
+        if std::mem::take(&mut log.overflow) {
+            log.ids.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut log.ids))
+    }
+    /// Drops `dimension`'s removal log: a caller that looked at everything in it has seen what it holds.
+    pub fn clear_removed(&mut self, dimension: DimensionKey) {
+        self.drain();
+        *self.removed.entry(dimension).or_default() = RemovedLog::default();
+    }
+    /// The first row, in join order, whose join is above `after` (and at most `through`)
+    /// that `accept` takes: the rows are `(id, location)` and `accept` only reads the lists, never this table.
+    pub fn first_joined_after<T>(
+        &mut self,
+        after: JoinSeq,
+        through: Option<JoinSeq>,
+        mut accept: impl FnMut(u32, Location) -> Option<T>,
+    ) -> Option<(JoinSeq, u32, T)> {
+        self.drain();
+        let upper = through.map_or(Bound::Unbounded, |t| Bound::Included((t, NonZeroU32::MAX)));
+        let lower = Bound::Excluded((after, NonZeroU32::MAX));
+        for &(join, id) in self.by_join.range((lower, upper)) {
+            let Some(row) = self.rows.get(&id) else {
+                continue;
+            };
+            if let Some(found) = accept(id.get(), row.location) {
+                return Some((join, id.get(), found));
+            }
+        }
+        None
     }
 }
 fn forget(map: &mut FxHashMap<NonZeroU32, Location>, id: NonZeroU32, location: Location) {
@@ -452,6 +533,30 @@ mod tests {
                 .server_entity_lookup::<()>(0, |_| panic!("zero reached storage")),
             EntityLookup::Missing
         );
+    }
+
+    #[test]
+    fn peek_location_names_the_row_and_retires_nothing() {
+        let mut f = Fixture::new();
+        let home = f.admit(7, HOME);
+        let nether = f.admit(
+            9,
+            Owner {
+                dimension: DimensionKey::NETHER,
+                kind: Kind::Boat,
+            },
+        );
+        assert_eq!(f.table.peek_location(0), None);
+        assert_eq!(f.table.peek_location(8), None);
+        assert_eq!(f.table.peek_location(7), Some(home));
+        // Another level too: the caller compares the level itself.
+        assert_eq!(f.table.peek_location(9), Some(nether));
+        // The source lost the entity: the checking lookup retires the row, the peek leaves it for the walk to judge.
+        f.source.remove(&home);
+        assert_eq!(f.table.peek_location(7), Some(home));
+        assert_eq!(f.table.peek_location(7), Some(home));
+        assert_eq!(f.entity_lookup(7), EntityLookup::Missing);
+        assert_eq!(f.table.peek_location(7), None);
     }
 
     struct Stored(u32, JoinSeq);

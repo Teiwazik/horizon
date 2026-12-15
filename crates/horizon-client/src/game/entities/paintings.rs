@@ -300,6 +300,8 @@ impl Game<'_> {
         if self.hanging_place_cancelled("minecraft:painting", pos) {
             return true;
         }
+        // The item's `entity_data` is a compound `Entity.load` reads, `Tags` included.
+        Self::normalize_loaded_tags(&mut raw);
         self.persist.raw.insert(candidate.id, raw);
         let (lo, hi) = candidate.bounds();
         let at = [
@@ -314,9 +316,9 @@ impl Game<'_> {
         let ctx = self.player_context(None);
         self.post_game_event("minecraft:entity_place", at, ctx);
         self.paintings.push(candidate);
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         self.award_stat("used", &stack.item, 1);
         // HangingEntityItem.useOn returns SUCCESS: the hand swings.
@@ -329,6 +331,11 @@ impl Game<'_> {
         let reach: f64 = self.entity_reach;
         let mut best: Option<(usize, f64)> = None;
         for (i, p) in self.paintings.iter().enumerate() {
+            let mut canceled = false;
+            self.native_client_targeting("painting", p.id as i32, &mut canceled);
+            if canceled {
+                continue;
+            }
             let (lo, hi) = p.bounds();
             let (mut t0, mut t1) = (0.0f64, reach);
             let mut hit = true;
@@ -371,7 +378,7 @@ impl Game<'_> {
         };
         // BlockAttachedEntity.kill, before dropItem.
         self.entity_killed_event_by(at, source);
-        self.drop_painting(p, at, by_player);
+        self.drop_painting_from(p, at, source);
         true
     }
     /// `BlockAttachedEntity.tick`: a painting whose `survives()` failed is
@@ -399,12 +406,24 @@ impl Game<'_> {
             (lo[1] + hi[1]) / 2.0,
             (lo[2] + hi[2]) / 2.0,
         ];
-        self.world.modified.insert((p.pos[0] >> 4, p.pos[2] >> 4));
+        self.world.mark_dirty((p.pos[0] >> 4, p.pos[2] >> 4));
         Some((p, at))
     }
     /// `Painting.dropItem`: the break sound, then the item unless drops are off
-    /// or the player who broke it has infinite materials.
+    /// or the player who broke it has infinite materials. The item carries the
+    /// painting's `getCustomName` as `DataComponents.CUSTOM_NAME`.
     fn drop_painting(&mut self, p: Painting, at: [f64; 3], by_player: bool) {
+        let source = by_player.then_some(super::commands::Target::Player);
+        self.drop_painting_from(p, at, source);
+    }
+    /// `drop_painting` with the damage source's entity: a blast's cause can be
+    /// the player whose infinite materials suppress the drop.
+    fn drop_painting_from(
+        &mut self,
+        p: Painting,
+        at: [f64; 3],
+        source: Option<super::commands::Target>,
+    ) {
         if !self
             .ui
             .rules
@@ -414,15 +433,22 @@ impl Game<'_> {
         }
         self.audio
             .play("minecraft:entity.painting.break", Some(at), 1.0, 1.0);
-        if by_player && self.creative {
+        // Painting.dropItem: a causing player with infinite materials drops
+        // nothing, and neither does a blast they set off.
+        if self.causing_abilities(source).0 {
             return;
         }
-        let stack = ItemStack {
-            item: Arc::from("minecraft:painting"),
-            count: 1,
-            damage: 0,
-            extra: None,
-        };
+        let mut stack = ItemStack::new("minecraft:painting", 1);
+        // `getCustomName`: the painting's saved `CustomName` (the placing
+        // stack's name, or one `/data` gave it), still kept by its id.
+        if let Some(name) = self
+            .persist
+            .raw
+            .get(&p.id)
+            .and_then(|raw| raw.get("CustomName"))
+        {
+            stack.data_mut().custom_name = Some(name.clone());
+        }
         self.spawn_item(
             stack,
             super::frames::hanging_drop_position(at, p.step()),
@@ -456,10 +482,14 @@ impl Game<'_> {
     /// PaintingRenderer: the variant on the front, the back texture behind and
     /// on the edges.
     pub(super) fn painting_geometry(&self, camera: glam::DVec3, out: &mut Vec<Vertex>) {
+        if self.paintings.is_empty() {
+            return;
+        }
         let sprites = &self.gui.atlas.sprites;
         let Some(back) = sprites.get("painting/back").copied() else {
             return;
         };
+        let mut key = String::with_capacity(32);
         for p in &self.paintings {
             // EntityRenderer.shouldRender: the default range and its box,
             // measured from the box's centre (HangingEntity's position).
@@ -476,7 +506,10 @@ impl Game<'_> {
             let Some(v) = self.painting_variants.get(&p.variant) else {
                 continue;
             };
-            let Some(front) = sprites.get(&format!("painting/{}", v.asset)).copied() else {
+            key.clear();
+            key.push_str("painting/");
+            key.push_str(&v.asset);
+            let Some(front) = sprites.get(key.as_str()).copied() else {
                 continue;
             };
             let (lo, hi) = p.bounds();
@@ -668,6 +701,10 @@ mod tests {
         assert!(!painting_use_on_swings([0, 0, 1], false));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/painting_drop_tests.rs"]
+mod painting_drop_tests;
 
 #[cfg(test)]
 mod face_tests {

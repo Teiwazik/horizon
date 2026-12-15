@@ -78,8 +78,14 @@ impl GlobalPos {
     }
 }
 /// The identifier of a dimension as a `'static` string, for loading saves.
+/// A valid identifier keeps its own namespace (a custom level stays custom);
+/// a missing or invalid one is the overworld, as old saves assumed.
 pub fn dimension_id(id: &str) -> &'static str {
-    horizon_core::LevelKey::builtin_or_overworld(id).id()
+    horizon_core::LevelKey::parse(id)
+        .ok()
+        .filter(|key| !key.path().is_empty())
+        .unwrap_or(horizon_core::LevelKey::OVERWORLD)
+        .id()
 }
 /// `Level.dimension` of the level the mob ticks in.
 pub fn dimension(w: &MobWorld) -> &'static str {
@@ -718,11 +724,19 @@ mod allay_parity_tests {
         mob.no_ai = false;
         set_jukebox_playing(&mut mob, [0, 64, 0], true);
         assert!(mob.extra.flag, "AI");
-        // A burning allay panics: it does not start dancing.
+        // A panicking allay does not start dancing. Burning is not a panic:
+        // `isOnFire` only picks the water a panicking mob runs to.
         let mut burning = test_allay();
         burning.fire_ticks = 20;
         set_jukebox_playing(&mut burning, [0, 64, 0], true);
-        assert!(!burning.extra.flag);
+        assert!(burning.extra.flag, "burning is not panicking");
+        let mut panicking = test_allay();
+        panicking.last_damage = Some((
+            crate::mobs::Damage::of(crate::mobs::DamageKind::MobAttack),
+            i64::from(panicking.age),
+        ));
+        set_jukebox_playing(&mut panicking, [0, 64, 0], true);
+        assert!(!panicking.extra.flag, "panicking");
     }
 
     fn test_allay() -> Mob {

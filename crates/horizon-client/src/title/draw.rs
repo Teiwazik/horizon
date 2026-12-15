@@ -55,7 +55,7 @@ impl Title {
         hide_splash: bool,
         phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
     ) {
-        self.draw_with_items(atlas, None, batch, cursor, hide_splash, false, phases);
+        self.draw_with_items(atlas, None, batch, cursor, hide_splash, false, phases, None);
     }
     /// [`Title::draw`] with the item models, which draw the item icons of the
     /// Superflat screens the way `GuiGraphicsExtractor.item` does.
@@ -69,6 +69,7 @@ impl Title {
         hide_splash: bool,
         hide_server_address: bool,
         phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
+        decorate_server_row: Option<&mut crate::multiplayer::DecorateServerRow<'_>>,
     ) {
         let (w, h) = (batch.width.ceil(), batch.height.ceil());
         if self.rules.borrow().is_some() {
@@ -117,6 +118,7 @@ impl Title {
             return screen.draw(batch, atlas, cursor, phases);
         }
         let mut fade_from = None;
+        let mut row_tooltip = Vec::new();
         if crate::widgets::narrating()
             && let Some(info) = self.narration()
         {
@@ -125,8 +127,14 @@ impl Title {
         match &self.mode {
             Mode::Main => {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
-                draw_logo(atlas, batch, w);
-                if !hide_splash && let Some(splash) = self.splash.as_deref() {
+                if self.title_banner_parallax.get()
+                    && crate::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.draw_main_logo(atlas, batch, w, h, cursor);
+                } else {
+                    draw_logo(atlas, batch, w);
+                }
+                if let Some(splash) = self.splash_text(hide_splash) {
                     let tw = HudBatch::text_width(atlas, splash);
                     let start = batch.vertices.len();
                     batch.text(
@@ -198,13 +206,16 @@ impl Title {
                     8.0,
                     u32::MAX,
                 );
-                self.caret.borrow_mut().draw(
+                let rect = [(w / 2.0).floor() - 100.0, 21.0, 200.0, 20.0];
+                let hovered = crate::ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
+                self.caret.borrow_mut().draw_hovered(
                     batch,
                     atlas,
                     (SEARCH, &self.search, 50),
-                    [(w / 2.0).floor() - 100.0, 21.0, 200.0, 20.0],
+                    rect,
                     self.search_focused,
                     self.started,
+                    hovered,
                 );
                 crate::widgets::name_last_edit_box(|| narration_text("selectWorld.search", &[]));
                 if self.search.is_empty() && !self.search_focused {
@@ -374,7 +385,7 @@ impl Title {
                 phases(crate::screen_draw::RenderPhase::Background, batch);
             }
             Mode::Edit { name, focused, .. } => {
-                self.draw_edit(atlas, batch, (w, h), name, *focused, phases)
+                self.draw_edit(atlas, batch, cursor, (w, h), name, *focused, phases)
             }
             Mode::AdoptBiomeRegions { .. } => self.draw_adopt_regions(atlas, batch, (w, h), phases),
             Mode::Delete { world } => {
@@ -800,15 +811,18 @@ impl Title {
                 self.ban_buttons
                     .set([layout.buttons[0], layout.buttons[1], layout.buttons[2]]);
             }
-            Mode::Multiplayer(screen) => screen.draw(
-                atlas,
-                batch,
-                &mut self.caret.borrow_mut(),
-                self.started,
-                cursor,
-                hide_server_address,
-                phases,
-            ),
+            Mode::Multiplayer(screen) => {
+                row_tooltip = screen.draw(
+                    atlas,
+                    batch,
+                    &mut self.caret.borrow_mut(),
+                    self.started,
+                    cursor,
+                    hide_server_address,
+                    phases,
+                    decorate_server_row,
+                );
+            }
             Mode::Realms(screen) => screen.draw(
                 batch,
                 atlas,
@@ -912,7 +926,7 @@ impl Title {
             self.select_tooltip(atlas, batch, cursor, (w, h), worlds, *selected);
         }
         if let Mode::Multiplayer(screen) = &self.mode {
-            screen.draw_tooltip(atlas, batch, cursor);
+            screen.draw_tooltip(atlas, batch, cursor, row_tooltip);
         }
         if let Mode::Realms(screen) = &self.mode {
             screen.draw_tooltip(atlas, batch, cursor, (w, h));

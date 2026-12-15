@@ -59,18 +59,34 @@ class Budgets(unittest.TestCase):
         self.assertNotIn(str(root), log)
         self.assertNotIn('PRIVATE', log)
         for rejected in (f'/another-checkout/{path}:2:1',
-                         f'{root}-other/{path}:2:1',
-                         f'{root}/../{root.name}/{path}:2:1',
-                         f'{root}/{path}:3:1',
-                         f'{root}/{path}:2:0',
-                         f'{root}/crates/horizon-client/src/not_tracked.rs:1:1',
-                         f'{root}/.local/private.rs:1:1'):
+                         f'{root.with_name(root.name + "-other") / path}:2:1',
+                         f'{root / ".." / root.name / path}:2:1',
+                         f'{Path(root.anchor) / "foreign" / ".." / ".." / path}:2:1',
+                         f'{root / path}:3:1',
+                         f'{root / path}:2:0',
+                         f'{root / "crates/horizon-client/src/not_tracked.rs"}:1:1',
+                         f'{root / ".local/private.rs"}:1:1'):
             with self.subTest(location=rejected):
                 log = self.render(f"test safe ... FAILED\nthread 'safe' panicked at {rejected}:\n"
                                   "assertion failed: PRIVATE\n", tracked=tracked)
                 self.assertIn('panic location withheld', log)
                 self.assertNotIn('  panicked at ', log)
                 self.assertNotIn(str(root), log)
+
+    def test_windows_verbatim_location_uses_only_this_checkout_root(self):
+        # game-discovery canonicalizes #[path] declarations: \\?\C:\... on Windows.
+        root = Path(ci.__file__).resolve().parents[2]
+        path = 'crates/fixture/src/lib.rs'
+        tracked = {path: ['', '']}
+        windows = (root / path).as_posix().replace('/', '\\')
+        with patch.object(ci.os, 'sep', '\\'):
+            log = self.render(f"test safe ... FAILED\nthread 'safe' panicked at \\\\?\\{windows}:2:1:\n"
+                              "assertion failed: PRIVATE\n", tracked=tracked)
+            self.assertIn(f'panicked at {path}:2:1', log)
+            log = self.render(f"test safe ... FAILED\nthread 'safe' panicked at "
+                              f"\\\\?\\UNC\\host\\share\\{windows}:2:1:\n"
+                              "assertion failed: PRIVATE\n", tracked=tracked)
+            self.assertIn('panic location withheld', log)
 
     def test_relative_and_cross_crate_raw_panic_headers(self):
         path = 'crates/fixture/src/lib.rs'
@@ -240,14 +256,14 @@ class Budgets(unittest.TestCase):
         self.assertLessEqual(len(payload.encode()), 500)
         self.assertGreater(len(payload.encode()), 497)
 
-    def test_duplicate_names_use_first_context_for_each_occurrence(self):
+    def test_duplicate_names_use_latest_context_for_each_occurrence(self):
         log = self.render("test same ... FAILED\nthread 'same' panicked at private.rs:1:1:\n"
                           "attempt to divide by zero\n"
                           "test same ... FAILED\nthread 'same' panicked at private.rs:2:1:\n"
                           "attempt to add with overflow\n")
         self.assertEqual(log.count('failed test: same'), 2)
-        self.assertEqual(log.count('attempt to divide by zero'), 2)
-        self.assertNotIn('attempt to add with overflow', log)
+        self.assertEqual(log.count('attempt to add with overflow'), 2)
+        self.assertNotIn('attempt to divide by zero', log)
 
     def test_exact_total_edge_uses_independent_record_size(self):
         record = '  failed test: edge\n  panic context missing from captured output\n'

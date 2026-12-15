@@ -10,6 +10,7 @@ use crate::{
     worldgen::{
         anchor::WorldGenerationContext,
         biome::BiomeId,
+        biome_temperature::BiomeTemperature,
         feature::FeatureWorld,
         live::LiveFeatures,
         placement::{LayerBlock, PlacementContext, PlacementQueryError},
@@ -23,6 +24,8 @@ pub(crate) struct LevelFeatureWorld<'s, 'a, L: LevelAccess + ?Sized> {
     /// The entities a structure template placed (`add_entity`), for the caller
     /// to spawn.
     pub entities: Vec<horizon_core::nbt::Compound>,
+    /// The positions this feature changed, in order, for `structure_grow`.
+    pub placed: Vec<[i32; 3]>,
 }
 
 fn pos([x, y, z]: [i32; 3]) -> BlockPos {
@@ -53,11 +56,18 @@ impl<L: LevelAccess + ?Sized> FeatureWorld for LevelFeatureWorld<'_, '_, L> {
         state: BlockStateId,
         flags: i32,
     ) -> Result<bool, Self::Error> {
-        Ok(self.sim.set_block(pos(position), state, flags))
+        let changed = self.sim.set_block(pos(position), state, flags);
+        if changed {
+            self.placed.push(position);
+        }
+        Ok(changed)
     }
 }
 
 impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        Some(self.features.block_registry())
+    }
     /// `BlockEntity.loadWithComponents` on the block a template just placed.
     fn set_block_entity(
         &mut self,
@@ -123,7 +133,12 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         position: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
-        self.sim.level.set_raw(pos(position), state);
+        let at = pos(position);
+        let changed = self.sim.state(at) != state;
+        self.sim.level.set_raw(at, state);
+        if changed {
+            self.placed.push(position);
+        }
         Ok(())
     }
     /// LevelChunk.setBlockState without neighbour or shape updates.
@@ -132,7 +147,9 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         position: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
-        self.sim.set_block(pos(position), state, 2 | 16);
+        if self.sim.set_block(pos(position), state, 2 | 16) {
+            self.placed.push(position);
+        }
         Ok(())
     }
     fn collision_full_block(
@@ -185,14 +202,103 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
         self.sim.level.load_block_entity(pos(position), nbt);
         Ok(())
     }
-    /// Live levels hold no loot-table containers placed by these features.
+    /// `RandomizableContainer.setBlockEntityLootTable`: a randomizable
+    /// container at `position` takes the table and a seed from `random`
+    /// (`setLootTable(table, random.nextLong())`); any other block draws nothing.
     fn set_block_entity_loot_table(
         &mut self,
-        _position: [i32; 3],
-        _table: &str,
-        _random: &mut impl RandomSource,
+        position: [i32; 3],
+        table: &str,
+        random: &mut impl RandomSource,
     ) -> Result<(), PlacementQueryError> {
+        let at = pos(position);
+        let name = self.sim.b.table.name(self.sim.state(at));
+        if let Some(nbt) =
+            crate::worldgen::generator_decoration::loot_table_nbt_for(name, table, random)
+        {
+            self.sim.level.load_block_entity(at, nbt);
+        }
         Ok(())
+    }
+    /// `SpikeFeature.placeSpike`: `level.addFreshEntity(endCrystal)`. The
+    /// crystal goes to the caller with the template entities, to spawn.
+    fn spawn_end_crystal(
+        &mut self,
+        position: [f64; 3],
+        yaw: f32,
+        beam_target: Option<[i32; 3]>,
+        invulnerable: bool,
+    ) -> Result<(), PlacementQueryError> {
+        self.entities
+            .push(crate::worldgen::generator_decoration::end_crystal_nbt(
+                position,
+                yaw,
+                beam_target,
+                invulnerable,
+            ));
+        Ok(())
+    }
+    /// `EndGatewayFeature.place`: `getBlockEntity(pos) instanceof
+    /// TheEndGatewayBlockEntity` → `setExitPosition(exit, exact)`.
+    fn configure_end_gateway(
+        &mut self,
+        position: [i32; 3],
+        exit: [i32; 3],
+        exact: bool,
+    ) -> Result<(), PlacementQueryError> {
+        let at = pos(position);
+        if self.sim.b.table.name(self.sim.state(at)) == "minecraft:end_gateway" {
+            let nbt = crate::worldgen::generator_decoration::end_gateway_exit_nbt(exit, exact);
+            self.sim.level.load_block_entity(at, nbt);
+        }
+        Ok(())
+    }
+    /// `Biome.shouldFreeze(level, pos, requireEdge)` on the live level.
+    fn biome_should_freeze(
+        &mut self,
+        biome: BiomeId,
+        position: [i32; 3],
+        require_edge: bool,
+    ) -> Result<bool, PlacementQueryError> {
+        let features = self.features;
+        let weather = features
+            .biome_weather()
+            .ok_or(PlacementQueryError::Unavailable)?;
+        let settings = features
+            .biome_temperature(biome)
+            .ok_or(PlacementQueryError::Unavailable)?;
+        if crate::worldgen::generator_decoration::cannot_freeze_fast(
+            settings,
+            position[1],
+            self.sea(),
+        ) {
+            return Ok(false);
+        }
+        let mut temperature = BiomeTemperature::new(settings);
+        weather.should_freeze(self, &mut temperature, position, require_edge)
+    }
+    /// `Biome.shouldSnow(level, pos)` on the live level.
+    fn biome_should_snow(
+        &mut self,
+        biome: BiomeId,
+        position: [i32; 3],
+    ) -> Result<bool, PlacementQueryError> {
+        let features = self.features;
+        let weather = features
+            .biome_weather()
+            .ok_or(PlacementQueryError::Unavailable)?;
+        let settings = features
+            .biome_temperature(biome)
+            .ok_or(PlacementQueryError::Unavailable)?;
+        if crate::worldgen::generator_decoration::cannot_snow_fast(
+            settings,
+            position[1],
+            self.sea(),
+        ) {
+            return Ok(false);
+        }
+        let mut temperature = BiomeTemperature::new(settings);
+        weather.should_snow(self, &mut temperature, position)
     }
     fn block_brightness(&mut self, position: [i32; 3]) -> Result<i32, PlacementQueryError> {
         Ok(self.sim.level.block_light(pos(position)))
@@ -336,8 +442,12 @@ impl<L: LevelAccess + ?Sized> PlacementContext for LevelFeatureWorld<'_, '_, L> 
     fn min_y(&mut self) -> Result<i32, PlacementQueryError> {
         Ok(self.sim.level.min_y())
     }
-    /// `Level.getHeight(type, x, z)`: one above the highest matching block.
+    /// `Level.getHeight(type, x, z)`: one above the highest matching block;
+    /// outside ±30000000 it is the sea level + 1 instead of a scan.
     fn height(&mut self, kind: HeightmapType, x: i32, z: i32) -> Result<i32, PlacementQueryError> {
+        if !(x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000) {
+            return Ok(self.sea() + 1);
+        }
         let (min, max) = (self.sim.level.min_y(), self.sim.level.max_y());
         for y in (min..max).rev() {
             let state = self.sim.state(BlockPos::new(x, y, z));
@@ -406,5 +516,101 @@ mod dungeon_spawner_default_tests {
         );
         assert_eq!(level.loads, 0);
         assert_eq!(level.random.next_long(), before);
+    }
+}
+
+#[cfg(test)]
+mod level_get_height_tests {
+    use super::*;
+    use crate::{
+        level::{
+            Ticks,
+            tests::{TestLevel, fixture},
+        },
+        worldgen::{generator::GeneratorData, live::LiveFeatures},
+    };
+    use horizon_core::random::LegacyRandom;
+
+    /// A test level at a fixed sea level, so the expected answers do not
+    /// depend on the registered sea levels other tests set.
+    const SEA_LEVEL: i32 = 17;
+
+    struct FixedSeaLevel<'a> {
+        inner: &'a mut TestLevel,
+    }
+    impl crate::level::BlockEntityNeighbors for FixedSeaLevel<'_> {}
+    impl LevelAccess for FixedSeaLevel<'_> {
+        fn sea_level(&self) -> i32 {
+            SEA_LEVEL
+        }
+        fn block_state(&self, pos: BlockPos) -> BlockStateId {
+            self.inner.block_state(pos)
+        }
+        fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+            self.inner.set_raw(pos, state)
+        }
+        fn is_loaded(&self, pos: BlockPos) -> bool {
+            self.inner.is_loaded(pos)
+        }
+        fn random(&mut self) -> &mut LegacyRandom {
+            self.inner.random()
+        }
+        fn game_time(&self) -> i64 {
+            self.inner.game_time()
+        }
+    }
+
+    /// `Level.getHeight`: inside -30000000 <= x,z < 30000000 the column is
+    /// scanned (height of an all-air column is the minimum Y, -64); outside
+    /// it the answer is the sea level + 1, for every heightmap type.
+    /// Needs the prepared resources, like the other level tests.
+    #[test]
+    #[ignore = "daily"]
+    fn height_outside_the_world_edge_is_sea_level_plus_one() {
+        let f = fixture();
+        let root = crate::test_prepared::mandatory_prepared_root("worldgen/world_presets.json");
+        let data = GeneratorData::load(&root.join("worldgen"), &f.registry).expect("worldgen data");
+        let features = LiveFeatures::new(&data)
+            .expect("features")
+            .expect("feature bundle");
+        let mut level = TestLevel::new(&f.behaviours);
+        let mut ticks = Ticks::new(0);
+        let mut wrapper = FixedSeaLevel { inner: &mut level };
+        let mut sim = f.behaviours.sim(&mut wrapper, &mut ticks);
+        let mut world = LevelFeatureWorld {
+            sim: &mut sim,
+            features: &features,
+            entities: Vec::new(),
+            placed: Vec::new(),
+        };
+        for kind in [
+            HeightmapType::WorldSurface,
+            HeightmapType::OceanFloor,
+            HeightmapType::MotionBlocking,
+            HeightmapType::MotionBlockingNoLeaves,
+        ] {
+            for (x, z) in [
+                (30_000_000, 0),
+                (0, 30_000_000),
+                (30_000_000, 30_000_000),
+                (-30_000_001, 0),
+                (0, -30_000_001),
+            ] {
+                assert_eq!(
+                    world.height(kind, x, z).expect("height"),
+                    SEA_LEVEL + 1,
+                    "{kind:?} at ({x}, {z})"
+                );
+            }
+        }
+        for (x, z) in [(-30_000_000, -30_000_000), (29_999_999, 29_999_999), (0, 0)] {
+            assert_eq!(
+                world
+                    .height(HeightmapType::WorldSurface, x, z)
+                    .expect("height"),
+                -64,
+                "all-air column at ({x}, {z}) scans to the minimum Y"
+            );
+        }
     }
 }

@@ -1106,6 +1106,7 @@ fn guests_see_each_other_and_the_world_entities() {
         spectator: false,
         watching: false,
         hidden: None,
+        tracking_range: None,
     };
     let first = thread::spawn(move || {
         let mut bot = connect(port, "Alex", false)?;
@@ -1259,6 +1260,7 @@ fn menu_extra_data_comes_right_before_its_menu() {
     s.hub.open_container(
         conn,
         "minecraft:generic_3x3",
+        None,
         title(),
         key,
         Slots::Block(key),
@@ -1270,6 +1272,7 @@ fn menu_extra_data_comes_right_before_its_menu() {
     s.hub.open_container(
         conn,
         "minecraft:generic_3x3",
+        None,
         title(),
         key,
         Slots::Block(key),
@@ -1340,6 +1343,7 @@ fn a_spectators_container_click_is_taken_back() {
     s.hub.open_container(
         conn,
         "minecraft:generic_9x3",
+        None,
         horizon_protocol::text::translatable("container.chest", &[]),
         key,
         Slots::Block(key),
@@ -1499,6 +1503,7 @@ fn a_click_past_the_menu_is_ignored() {
     s.hub.open_container(
         conn,
         "minecraft:generic_9x3",
+        None,
         horizon_protocol::text::translatable("container.chest", &[]),
         key,
         Slots::Block(key),
@@ -2142,7 +2147,9 @@ fn a_26_2_client_joins_only_a_server_that_accepts_older_clients() {
                     | cb::ENTITY_POSITION_SYNC
                     | cb::ANIMATE
                     // Its tag displays are 26.2's bare tag ids.
-                    | cb::RECIPE_BOOK_ADD => continue,
+                    | cb::RECIPE_BOOK_ADD
+                    // Its display icons are 26.2 items.
+                    | cb::UPDATE_ADVANCEMENTS => continue,
                     _ => {}
                 }
             }
@@ -2258,6 +2265,7 @@ fn a_26_2_clients_walk_dig_swing_and_teleport_confirmations_read_as_26_3s() {
                         | cb::ENTITY_POSITION_SYNC
                         | cb::ANIMATE
                         | cb::RECIPE_BOOK_ADD
+                        | cb::UPDATE_ADVANCEMENTS
                 ) {
                     continue;
                 }

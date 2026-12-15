@@ -138,7 +138,7 @@ fn posed_parts_are_the_poses_the_draw_made_and_change_nothing() {
         "the leg's face leaves the CPU draw"
     );
     let mut poses = Poses::pooled();
-    let name = hide_parts(&mut poses, &absent).unwrap_err();
+    let name = hide_parts(&mut poses, &absent, false).unwrap_err();
     assert_eq!(name, "nose");
     assert_eq!(cpu(&cow, absent), 0, "unknown names refuse the draw");
     let gpu = |mob: &Mob, hidden| {
@@ -297,4 +297,117 @@ fn posed_parts_are_the_poses_the_draw_made_and_change_nothing() {
     assert_eq!(cpu(&layered, nose), cpu(&layered, Default::default()) - 12);
     assert_eq!(gpu(&layered, nose), gpu(&layered, Default::default()) - 12);
     super::villager_client::install(&table, &Default::default());
+}
+
+#[test]
+fn a_player_s_hidden_cape_leaves_the_body_as_it_is() {
+    let (mob, data) = humanoid_zombie();
+    let atlas = |_: &str| Some([0.0, 0.0, 1.0, 1.0]);
+    let draw = |mob: &Mob, hidden| {
+        let mut out = Vec::new();
+        render_with_hidden(
+            mob,
+            0.5,
+            glam::DVec3::ZERO,
+            &atlas,
+            0xf0f0,
+            &data,
+            &Default::default(),
+            &[],
+            hidden,
+            None,
+            &mut out,
+        );
+        out.len()
+    };
+    let mut cape = mod_api::HiddenParts::default();
+    cape.hide_named(CAPE_PART).unwrap();
+    // A model with no cape layer has no part of that name: refused, as any unknown name.
+    assert_eq!(draw(&mob, cape), 0);
+    assert!(!hides_cape(&mob, &cape));
+    // With the cape layer (a player's), the body draws every part and the cape is left out.
+    let mut kind = (*mob.kind).clone();
+    let layer = serde_json::json!({ "children": { "body": { "children": { "cape": {} } } } });
+    kind.layers.insert(
+        "player#cape".into(),
+        std::sync::Arc::new(Part::parse("root", &layer)),
+    );
+    let mut player = Mob::new(
+        1,
+        std::sync::Arc::new(kind),
+        horizon_core::geometry::Vec3::ZERO,
+        0.0,
+    );
+    player.age = mob.age;
+    let whole = draw(&player, Default::default());
+    assert!(whole > 0);
+    assert_eq!(draw(&player, cape), whole);
+    assert!(hides_cape(&player, &cape));
+    assert!(!hides_cape(&player, &Default::default()));
+}
+
+/// `setupRotations` translates `(boundingBoxHeight + 0.1F) / scale`
+/// inside the already-scaled pose stack, so the flipped model's origin
+/// lands at `scale * (lift - 1.501)` after the `-1.501` model pivot and
+/// the 180-degree turn: the scaled box height plus 0.1, less the scaled
+/// pivot. At scale 1 that is the familiar `height + 0.1 - 1.501`.
+#[test]
+fn a_scaled_upside_down_mob_flips_by_its_scaled_height() {
+    use horizon_core::geometry::Vec3;
+    let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+    kind.id = "minecraft:cow".into();
+    kind.species = Species::Cow;
+    (kind.width, kind.height, kind.eye_height) = (0.9, 1.4, 1.3);
+    let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+    m.custom_name = Some("Dinnerbone".into());
+    // (scale, expected origin height): 1.4 * scale + 0.1 - 1.501 * scale.
+    for (scale, want) in [
+        (1.0_f32, 1.4 + 0.1 - 1.501),
+        (2.0, 2.8 + 0.1 - 3.002),
+        (0.5, 0.7 + 0.1 - 0.7505),
+    ] {
+        m.extra.model_scale = scale;
+        let origin =
+            base_transform_at(&m, 0.5, glam::Mat4::IDENTITY).transform_point3(glam::Vec3::ZERO);
+        assert!(
+            (origin.y - want).abs() < 1.0e-4,
+            "scale {scale}: flipped origin at {}, want {want}",
+            origin.y
+        );
+    }
+}
+
+/// `setupRotations` checks `Pose.SLEEPING` ahead of `isUpsideDown`, so a
+/// sleeping mob named Dinnerbone keeps its bed pose: it draws exactly as
+/// the same sleeper unnamed, while an awake namesake still flips.
+#[test]
+fn a_sleeping_upside_down_mob_is_not_flipped() {
+    use horizon_core::geometry::Vec3;
+    let mut kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+    kind.id = "minecraft:villager".into();
+    kind.species = Species::Villager;
+    (kind.width, kind.height, kind.eye_height) = (0.6, 1.95, 1.62);
+    let mut m = Mob::new(1, std::sync::Arc::new(kind), Vec3::ZERO, 0.0);
+    let same = |a: &glam::Mat4, b: &glam::Mat4| {
+        a.to_cols_array()
+            .iter()
+            .zip(b.to_cols_array())
+            .all(|(x, y)| (x - y).abs() < 1.0e-4)
+    };
+    let awake_unnamed = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+    m.custom_name = Some("Grumm".into());
+    let awake_named = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+    assert!(!same(&awake_named, &awake_unnamed), "an awake Grumm flips");
+    m.extra.ints[1] = 1;
+    let sleeping_named = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+    m.custom_name = None;
+    let sleeping_unnamed = base_transform_at(&m, 0.5, glam::Mat4::IDENTITY);
+    assert!(
+        same(&sleeping_named, &sleeping_unnamed),
+        "a sleeping Grumm keeps its bed orientation"
+    );
+    assert!(
+        !same(&sleeping_named, &awake_unnamed),
+        "the sleeper is laid down, not standing"
+    );
 }

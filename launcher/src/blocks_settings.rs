@@ -21,13 +21,6 @@ impl Launcher {
                 cx.notify();
             },
         ));
-        let opening = switch("opening", !self.settings.skip_opening, &t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.settings.skip_opening = !this.settings.skip_opening;
-                this.save_settings();
-                cx.notify();
-            },
-        ));
         // Linux: the launcher's entry in the applications menu (`horizon_launcher::desktop`).
         let menu_entry = switch("desktop-entry", self.settings.desktop_entry(), &t).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -184,7 +177,6 @@ impl Launcher {
                 glass_settings::Built {
                     install: toggle,
                     prune,
-                    opening,
                     menu_entry,
                     horizon,
                     horizon_action,
@@ -218,7 +210,11 @@ impl Launcher {
                     .child(index_row(
                         n + 1,
                         tr("Launcher"),
-                        Some(plain(&launcher)),
+                        Some(
+                            crate::glass_ui::tabular(div())
+                                .child(launcher)
+                                .into_any_element(),
+                        ),
                         launcher_action,
                         &t,
                     ))
@@ -251,13 +247,6 @@ impl Launcher {
                     .child(self.home_background_row(cx))
                     .child(self.language_row(cx))
                     .child(self.while_playing_row(n + 3, cx))
-                    .child(index_row(
-                        n + 3,
-                        tr("Show the Horizon logo at startup"),
-                        Some(plain("Shown for a moment while the version list loads.")),
-                        Some(opening.into_any_element()),
-                        &t,
-                    ))
                     .child(group("Network", "globe"))
                     .child(self.proxy_row(n + 4, cx))
                     .child(group("Game", "gamepad"))
@@ -306,12 +295,33 @@ impl Launcher {
 
     pub(crate) fn request_native_build_consent(&mut self) {
         self.native_consent_build = None;
-        self.pending_consent = Some(PendingConsent::Build(
-            native_status::enabled(&self.mods.home())
+        let home = self.mods.home();
+        // A mod that cannot be read has no digest to consent to: asking would loop (allow
+        // records nothing for it, the next ask names it again), so report it instead, as a
+        // build that reached staging always did.
+        let unreadable = native_status::unreadable_enabled(&home);
+        if !unreadable.is_empty() {
+            self.native_error = Some(
+                trf(
+                    "These native mods can't be read, so they can't be allowed: {mods}. \
+                     Remove or reinstall them, then build again.",
+                    &[("mods", &unreadable.join(", "))],
+                )
+                .to_string(),
+            );
+            return;
+        }
+        // Name the mods never consented to as they now stand; a build refused for having
+        // no permission at all has every enabled mod in that set. None left (a stale call)
+        // names them all, as before.
+        let mut ids = native_status::unconsented_enabled(&self.settings, &home);
+        if ids.is_empty() {
+            ids = native_status::enabled(&home)
                 .into_iter()
                 .map(|(id, _, _)| id)
-                .collect(),
-        ));
+                .collect();
+        }
+        self.pending_consent = Some(PendingConsent::Build(ids, home));
     }
 
     /// Cancel and Escape share the transition; neither can execute a pending action.
@@ -339,7 +349,7 @@ impl Launcher {
             .as_ref()
             .map(PendingConsent::name)
             .filter(|name| !name.is_empty());
-        let build = matches!(self.pending_consent, Some(PendingConsent::Build(_)));
+        let build = matches!(self.pending_consent, Some(PendingConsent::Build(..)));
         let bytes = horizon_launcher::rust_toolchain::host().map(|host| host.download_bytes());
         let size = bytes
             .map(storage::format_bytes)
@@ -351,6 +361,11 @@ impl Launcher {
                 .children(name.map(|name| div().font_weight(FontWeight::BOLD).child(name)))
                 .child(tr("These mods are programs that run inside your game. Like any program you install, they can read and change your files. Allow them only if you trust who made them."))
                 .children(horizon_launcher::rust_toolchain::installed().is_none().then(|| trf("Horizon will first download a compiler ({size}) to build them.", &[("size", &size)])))
+                .children(bytes.is_some().then(|| {
+                    div().flex().flex_col().gap(px(4.))
+                        .child(crate::location_page::data_path(tr("Build data"), &backend::build_dir()))
+                        .children(crate::location_page::move_hint())
+                }))
                 .child(tr("You can take this permission back in Settings > Storage."))
                 .children(self.consent_error.clone().map(|error| div().text_color(t.danger).child(error)))
                 .children(bytes.is_none().then(|| div().text_color(t.danger).child(tr("Native mods can't be built on this computer, so they can't be allowed here."))))
@@ -368,7 +383,7 @@ impl Launcher {
                         match native_consent::resolve(&mut this.pending_consent, true, true, &mut this.settings, &this.mods.home()) {
                             Err(error) => this.consent_error = Some(error),
                             Ok(Some(action)) => { this.consent_error = None; this.storage_revoke_error = None; match action {
-                                PendingConsent::Build(_) => {
+                                PendingConsent::Build(..) => {
                                     let (base, back_up) = this.native_consent_build.take().unwrap_or_default();
                                     this.build_native_on(base, back_up)
                                 }
@@ -444,6 +459,7 @@ impl Launcher {
         let field = div()
             .id("game-args")
             .track_focus(&self.args_focus)
+            .child(crate::pad_nav::field(&self.args_focus))
             .flex()
             .items_center()
             .w(px(300.))
@@ -511,9 +527,12 @@ impl Launcher {
     pub(crate) fn proxy_row(&self, n: usize, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let focused = self.proxy_focused;
+        let glass = glass_ui::flat();
+        let placeholder = tr("For example http://127.0.0.1:7890");
         let field = div()
             .id("proxy")
             .track_focus(&self.proxy_focus)
+            .child(crate::pad_nav::field(&self.proxy_focus))
             .flex()
             .items_center()
             .w(px(300.))
@@ -526,14 +545,18 @@ impl Launcher {
             .font_family(theme::MONO)
             .text_size(px(12.))
             .cursor_text()
-            .child(line_edit::content(
-                &self.proxy_input,
-                &t,
-                focused,
-                false,
-                false,
-                tr("For example http://127.0.0.1:7890"),
-            ))
+            .child(if glass {
+                line_edit::content_in_width(&self.proxy_input, &t, focused, placeholder)
+            } else {
+                line_edit::content_with(
+                    &self.proxy_input,
+                    &t,
+                    focused,
+                    false,
+                    false,
+                    placeholder.into(),
+                )
+            })
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 window.focus(&this.proxy_focus, cx);
                 cx.notify();
@@ -563,7 +586,7 @@ impl Launcher {
                 ))
                 .into_any_element(),
         };
-        if glass_ui::flat() {
+        if glass {
             return glass_ui::setting_row_stacked(
                 tr("Proxy"),
                 Some(detail),
@@ -616,20 +639,11 @@ impl Launcher {
             let plays = selected.as_ref() == Some(&a.uuid);
             let uuid = a.uuid.clone();
             let mut actions = div().flex().gap(px(4.));
-            if plays {
-                actions = actions.child(
-                    button(format!("offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let mut accounts = Accounts::load();
-                            accounts.selected = None;
-                            if accounts.save().is_ok() {
-                                this.accounts = accounts;
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                );
-            } else {
+            // No "Play offline" button: clearing the selection means the first
+            // account (see `launch_for_game`), so it played online as that
+            // account — and the launcher does not offer offline play on its own
+            // (docs/microsoft-account.md). The playing row needs no action here.
+            if !plays {
                 let uuid = uuid.clone();
                 actions = actions.child(
                     button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(

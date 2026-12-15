@@ -107,6 +107,22 @@ pub(super) fn surface_config(
     config
 }
 
+/// Frames the swapchain may hold ahead of the display (its images, less one). Fifo shows
+/// every frame in order, so each extra image is a frame of input lag: it keeps 2. Mailbox
+/// and Immediate always show the newest frame, so extra images cost only memory — but only
+/// the compositor that scans the game's frames out directly needs them (fullscreen on GNOME
+/// Wayland, `direct_scanout`): it hands images back only at the display's refresh, so with
+/// 2 frames ahead the game drew one frame per refresh even with VSync off, with 3 two, with
+/// 6 up to five. Elsewhere the presenter hands images back as frames complete, and 6 ahead
+/// only piles submissions on the GPU: on Windows Vulkan an Intel integrated GPU lost its
+/// device repeatedly above 100 FPS with Immediate (#23086), so every mode keeps 2 there.
+pub(super) fn frame_latency(mode: wgpu::PresentMode, direct_scanout: bool) -> u32 {
+    match mode {
+        wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate if direct_scanout => 6,
+        _ => 2,
+    }
+}
+
 /// How long Auto keeps HDR on once the display stops reporting it. A fixed window that
 /// coalesces the report's churn as a display wakes or the window moves to another one; not a
 /// measured sleep/wake time.
@@ -359,6 +375,7 @@ impl Present for Applying<'_> {
                 surface,
                 &surface_config(&r.config, output.encoding),
                 hdr.filter(|_| output.encoding.is_some()),
+                super::window_on_wayland(&r.window),
                 &r.device_lost,
             );
             r.frame_gen.refused = configured.is_err();
@@ -412,9 +429,15 @@ impl Renderer {
         if let Some(surface) = &self.surface {
             self.frame_gen.stop_to_configure();
             self.queue.wait();
-            self.surface_unconfigured =
-                Self::configure(&self.device, surface, &self.config, None, &self.device_lost)
-                    .is_err();
+            self.surface_unconfigured = Self::configure(
+                &self.device,
+                surface,
+                &self.config,
+                None,
+                super::window_on_wayland(&self.window),
+                &self.device_lost,
+            )
+            .is_err();
         }
     }
 
@@ -487,6 +510,7 @@ impl Renderer {
         settings: &crate::graphics::Graphics,
         marker: &std::path::Path,
     ) {
+        self.set_ray_tracing(settings.ray_tracing);
         let now = Instant::now();
         self.watch_hdr(settings.hdr);
         // Auto's grace ends on a fresh read, also where a settings change comes before the
@@ -683,6 +707,24 @@ mod tests {
     use crate::graphics::{Graphics, HdrMode, Reported};
     use hdr::Output::{Pq, ScRgb};
     use output::tests::{snapshot, window};
+
+    /// Only direct scanout (a Wayland window) keeps more images, and only in the modes that
+    /// show the newest frame: elsewhere 6 ahead piles submissions on the GPU and lost the
+    /// device on a Windows Intel iGPU (#23086).
+    #[test]
+    fn newest_frame_modes_keep_more_images_only_for_direct_scanout() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        for mode in [Fifo, Mailbox, Immediate] {
+            assert_eq!(frame_latency(mode, false), 2, "{mode:?} off scanout");
+        }
+        assert_eq!(
+            frame_latency(Fifo, true),
+            2,
+            "Fifo shows every frame in order"
+        );
+        assert_eq!(frame_latency(Mailbox, true), 6);
+        assert_eq!(frame_latency(Immediate, true), 6);
+    }
 
     /// A swapchain that records what it was asked to present, and fails `fails`.
     #[derive(Default)]

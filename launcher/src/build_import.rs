@@ -6,8 +6,11 @@
 //! research-lock.json, preparer sources and prepared resources) with the picked program in
 //! place of that version's own, as a native build is (`native_mods::install`).
 //!
-//! Nothing signed it: the Versions page says so. Its tag (`imported-<date>-<sha>`) is no
-//! release's, so no update replaces it, prunes it or moves the selection off it.
+//! Nothing signed it, so every import needs the player's explicit trust (`import`'s
+//! `trust_unsigned`): `import-build --trust-unsigned`, or the window's question before it imports
+//! a picked or dropped build. Agents get no tool for it, and the Versions page says it is
+//! unsigned. Its tag (`imported-<date>-<sha>`) is no release's, so no update replaces it, prunes
+//! it or moves the selection off it.
 
 use crate::backend::{self, CLIENT};
 use crate::i18n::{tr, trf};
@@ -94,16 +97,30 @@ fn base_for(
 /// Installs the game program at `path` (or the one inside an archive there) as a new version on
 /// the game files of `requested` (default: [`base_for`]), prepared from another version where it
 /// can be, and uses it for the selected Horizon instance. Importing the same program again uses
-/// the version it made before.
-pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
-    import_for(path, requested, &crate::instances::selected())
+/// the version it made before. Refused before anything is read unless the player said they trust
+/// the build (`trust_unsigned`), as a developer installation is (`developer_install::install`).
+pub fn import(
+    path: &Path,
+    requested: Option<&str>,
+    trust_unsigned: bool,
+) -> Result<String, String> {
+    import_for(
+        path,
+        requested,
+        &crate::instances::selected(),
+        trust_unsigned,
+    )
 }
 
 pub fn import_for(
     path: &Path,
     requested: Option<&str>,
     instance: &crate::instances::Instance,
+    trust_unsigned: bool,
 ) -> Result<String, String> {
+    if !trust_unsigned {
+        return Err(tr("An imported build is unsigned: Horizon can't check where it came from. If you trust it, pass --trust-unsigned.").into());
+    }
     let file = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -269,7 +286,7 @@ fn is_game(program: &[u8]) -> bool {
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
 /// `base`'s game, and returns its tag. Copied beside it and renamed when complete, as an
 /// install is: an interrupted import is never installed.
-fn install_in(
+pub(crate) fn install_in(
     versions: &Path,
     base: &str,
     program: &[u8],
@@ -311,6 +328,8 @@ fn install_in(
     let made = fs::create_dir_all(&partial)
         .map_err(|e| e.to_string())
         .and_then(|()| {
+            // The base whole: an install of the same tag meanwhile waits for the copy.
+            let _copying = crate::backend::version_lock_in(versions, base, false)?;
             native_mods::copy_base(&versions.join(base), &partial, Target::Client, false)
         })
         .and_then(|()| finish(&partial, &dir, program, &record).map_err(|e| e.to_string()));
@@ -353,7 +372,7 @@ fn finish(
 
 /// `step`, tried for a second: Windows refuses to rename or delete a folder while a scan still
 /// holds a file just written in it (`backend::remove` waits the same).
-fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+pub(crate) fn retried(mut step: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     let mut attempt = 1;
     loop {
         match step() {
@@ -389,7 +408,7 @@ mod tests {
         fs::read_dir(dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name() != ".importing")
+            .filter(|e| e.file_name() != ".importing" && e.file_name() != ".locks")
             .count()
     }
 

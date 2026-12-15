@@ -285,6 +285,39 @@ fn with_interaction_game(client: bool, test: impl FnOnce(&mut Game<'_>)) {
     with_interaction_game_at(client, root, test);
 }
 
+#[test]
+#[ignore = "daily"]
+fn changing_terrain_distances_keeps_resident_sections() {
+    with_interaction_game(true, |game| {
+        game.remote.as_mut().unwrap().view_distance = 8;
+        game.streaming
+            .insert_remote(&mut game.world, Chunk::empty(0, 0));
+
+        game.settings.render_distance = 6;
+        game.apply_settings();
+        game.world.dirty_sections.clear();
+
+        game.settings.render_distance = 12;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 9);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.render_distance = 5;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 5);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.horizon.lod_distance = 32;
+        game.apply_settings();
+        assert_eq!(game.streaming.radius, 5);
+        assert!(game.world.dirty_sections.is_empty());
+
+        game.settings.smooth_lighting = !game.settings.smooth_lighting;
+        game.apply_settings();
+        assert!(!game.world.dirty_sections.is_empty());
+    });
+}
+
 fn with_interaction_game_at(
     client: bool,
     root: std::path::PathBuf,
@@ -805,6 +838,44 @@ fn canceled_item_results_keep_the_stack_wrappers_side_effects() {
                 }
             });
         }
+    });
+}
+
+/// `ItemStack.useOn`: a consuming item PartHook answer is a SUCCESS item
+/// interaction, so the server counts one use of the held item, exactly as
+/// the broadcast ItemAfterBlock path does.
+#[test]
+#[ignore = "daily"]
+fn item_part_use_on_awards_the_used_statistic_once() {
+    let observer = Observer::default();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "use_on_stat_observer",
+        Box::new(observer.clone()),
+    )]
+    .into();
+    crate::game::api_values::install_parts(&mods).unwrap();
+    mod_platform::testing::with_mods(mods, || {
+        with_interaction_game(false, |game| {
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            game.world.set(0, 64, 0, stone).unwrap();
+            game.forced_hit = Some(hit());
+            for expected in 1..=2 {
+                *observer.0.lock().unwrap() = Controls::default();
+                let used = game.stats.get("used", "minecraft:stick");
+                assert!(use_block(game, false));
+                assert_eq!(
+                    observer.0.lock().unwrap().steps.last(),
+                    Some(&Step::UseOnPart)
+                );
+                assert_eq!(game.stats.get("used", "minecraft:stick"), used + 1);
+                assert_eq!(game.stats.get("used", "minecraft:stick"), expected);
+            }
+        });
     });
 }
 
@@ -1749,7 +1820,11 @@ fn resource_gated_unknown_held_item_forced_use_predicts_pass_without_a_swing() {
                 let stack = ItemStack::new("minecraft:pig_spawn_egg", 2);
                 assert!(mod_api::__private::item_key(&stack.item).is_some());
                 let mut items = game.items().clone();
-                assert!(items.items.remove(&stack.item).is_some());
+                assert!(
+                    Arc::make_mut(&mut items.items)
+                        .remove(&stack.item)
+                        .is_some()
+                );
                 game.server_items = Some(Arc::new(items));
                 assert!(game.items().get(&stack.item).is_none());
                 game.inventory[game.selected] = Some(stack.clone());
@@ -1781,6 +1856,114 @@ fn resource_gated_unknown_held_item_forced_use_predicts_pass_without_a_swing() {
                 );
             });
         }
+    });
+}
+
+/// `BeehiveBlock.useItemOn`'s glass-bottle branch on this client: the
+/// bottle becomes a honey bottle in the acting hand at once, not when the
+/// server's inventory sync arrives. The shears branch is server-only and
+/// swaps nothing here.
+#[test]
+#[ignore = "daily"]
+fn a_glass_bottle_on_a_full_hive_swaps_to_a_honey_bottle_in_hand() {
+    with_interaction_game(true, |game| {
+        game.set_mode_id(0);
+        let registry = &game.pack.assets.registry;
+        let mut hive = registry
+            .state(registry.default_state("minecraft:beehive").unwrap())
+            .unwrap()
+            .clone();
+        hive.properties.insert("honey_level".into(), "5".into());
+        let full = registry.id(&hive).unwrap();
+        let place_full = |game: &mut Game<'_>| {
+            game.world.set(0, 64, 0, full).unwrap();
+            game.forced_hit = Some(hit());
+        };
+        // One bottle: the hand itself becomes the honey bottle.
+        place_full(game);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:glass_bottle", 1));
+        assert!(game.remote_use_item_on(Hand::Main), "the hive takes the click");
+        assert_eq!(
+            game.held().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:honey_bottle", 1)),
+            "the predicting client already holds the honey bottle"
+        );
+        // Two bottles and a full inventory: the hand loses one bottle and
+        // the honey bottle fits nowhere, but no local item entity is
+        // spawned for it — the server's drop, with its own entity id, is
+        // the only one, so no phantom second honey bottle stands beside it.
+        place_full(game);
+        for slot in game.inventory.iter_mut() {
+            *slot = Some(ItemStack::new("minecraft:stone", 64));
+        }
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:glass_bottle", 2));
+        game.dropped.clear();
+        assert!(game.remote_use_item_on(Hand::Main), "the hive takes the click");
+        assert_eq!(
+            game.held().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:glass_bottle", 1)),
+            "one bottle is spent even when the honey bottle fits nowhere"
+        );
+        assert!(
+            !game
+                .inventory
+                .iter()
+                .flatten()
+                .any(|s| &*s.item == "minecraft:honey_bottle"),
+            "no honey bottle was predicted into the full inventory"
+        );
+        assert!(
+            !game
+                .dropped
+                .iter()
+                .any(|e| &*e.stack.item == "minecraft:honey_bottle"),
+            "no local honey-bottle entity was spawned for the overflow"
+        );
+        // Shears on a full hive: SUCCESS, and the hand is untouched here.
+        place_full(game);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:shears", 1));
+        assert!(game.remote_use_item_on(Hand::Main), "the hive takes the click");
+        assert_eq!(
+            game.held().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:shears", 1)),
+            "shears stay the server's harvest"
+        );
+    });
+}
+
+/// The bottle branch shrinks unconditionally, creative included (vanilla
+/// inlines `shrink(1)`; there is no `createFilledResult` creative keep):
+/// a creative stack of two bottles leaves one in hand and puts the honey
+/// bottle in the inventory, exactly as the server copy's sequence does.
+#[test]
+#[ignore = "daily"]
+fn a_creative_glass_bottle_on_a_full_hive_shrinks_and_gains_a_honey_bottle() {
+    with_interaction_game(true, |game| {
+        game.set_mode_id(1);
+        let registry = &game.pack.assets.registry;
+        let mut hive = registry
+            .state(registry.default_state("minecraft:beehive").unwrap())
+            .unwrap()
+            .clone();
+        hive.properties.insert("honey_level".into(), "5".into());
+        let full = registry.id(&hive).unwrap();
+        game.world.set(0, 64, 0, full).unwrap();
+        game.forced_hit = Some(hit());
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:glass_bottle", 2));
+        assert!(game.remote_use_item_on(Hand::Main), "the hive takes the click");
+        assert_eq!(
+            game.held().map(|s| (&*s.item, s.count)),
+            Some(("minecraft:glass_bottle", 1)),
+            "creative shrinks the stack too"
+        );
+        assert!(
+            game.inventory
+                .iter()
+                .flatten()
+                .any(|s| &*s.item == "minecraft:honey_bottle" && s.count == 1),
+            "the honey bottle is added beside the shrunk stack: {:?}",
+            game.inventory
+        );
     });
 }
 
@@ -1818,5 +2001,37 @@ fn a_server_client_keeps_a_bundle_use_until_the_server_completes_it() {
                 )]
             );
         });
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn mining_destroy_delay_reads_five_after_a_creative_attack_then_counts_down() {
+    use mod_api::prelude::ClientViewClientHost;
+
+    with_interaction_game(true, |game| {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 0);
+
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        game.world.set(0, 64, 0, stone).unwrap();
+        game.forced_hit = Some(hit());
+
+        game.remote_start_attack();
+        assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 5);
+
+        game.remote_continue_attack(true);
+        assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 4);
+
+        game.remote_continue_attack(true);
+        assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 3);
+
+        game.remote = None;
+        assert_eq!(ClientViewClientHost::mining_destroy_delay(game), 0);
     });
 }

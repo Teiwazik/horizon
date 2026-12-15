@@ -1,4 +1,5 @@
 //! The engine can dispatch without the platform ever loading mods.
+
 #[test]
 fn dispatch_before_initialization_is_inert_and_seals_the_socket() {
     let guard = mod_vocab::__private::enter("unloaded", "client_tick_pre");

@@ -24,10 +24,23 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Whether the debug overlay will draw this frame (`DebugScreenOverlay.showDebugScreen`):
+    /// true when any debug entry is enabled (including always-on entries while F3 is off) and
+    /// either the HUD is not hidden or a screen is open.
+    #[access(ClientSetup)]
+    fn debug_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]
     fn set_hud_mode(&mut self, mode: HudMode);
+    /// Side: client.
+    /// Show styled `line` in this client's action bar, replacing the previous overlay
+    /// message and restarting its normal 60-tick lifetime. Available while playing,
+    /// including from local key callbacks on a remote server; sends nothing to the server.
+    /// An invalid component returns [`TextFormError`] without changing the overlay.
+    #[access(WorldOnly)]
+    fn show_action_bar(&mut self, line: Text) -> Result<(), TextFormError>;
     /// Side: client.
     /// The window's camera type (`Options.getCameraType`), including its latest pending request.
     #[access(ClientSetup)]
@@ -81,6 +94,46 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn local_item_use(&self) -> Option<ItemUse>;
     /// Side: client.
+    /// Local attack charge (`Player.getAttackStrengthScale(partial)`), clamped to 0 through 1.
+    /// None without a logged-in local player or when `partial` is not finite.
+    #[access(ClientSetup)]
+    fn local_attack_strength_scale(&self, partial: f32) -> Option<f32>;
+    /// Side: client.
+    /// Ticks to fully recharge the local player's melee attack at the current main-hand
+    /// attack speed (`Player.getCurrentItemAttackStrengthDelay`). None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_attack_strength_delay(&self) -> Option<f32>;
+    /// Side: client.
+    /// The local player's sleep timer (`Player.getSleepTimer`): 0 when awake, up to 100
+    /// while sleeping, and 100 through 109 during the wake fade. None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_sleep_timer(&self) -> Option<u32>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in `hand`, including its component patch.
+    /// Use [`ItemResource::value`] with the client host to read effective components.
+    /// None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_stack(&self, hand: Hand) -> Option<ItemStack>;
+    /// Side: client.
+    /// Fraction of the held stack's cooldown remaining (`ItemCooldowns.getCooldownPercent`
+    /// at partial tick 0), respecting the stack's cooldown group. Returns 0 for an empty
+    /// hand or inactive cooldown, and None without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_cooldown_percent(&self, hand: Hand) -> Option<f32>;
+    /// Side: client.
+    /// The held item's untranslated description key (`Item.getDescriptionId`), not the
+    /// stack's display name. None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_item_translation_key(&self, hand: Hand) -> Option<String>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in the slot recorded for the current use,
+    /// with its component patch. None when no stack is in use or without a logged-in local
+    /// player. Use [`Self::local_item_use`] for the use timing and hand.
+    #[access(ClientSetup)]
+    fn local_item_in_use(&self) -> Option<ItemStack>;
+    /// Side: client.
     /// Turns the local player's view to `yaw` and `pitch` (degrees), as `setYRot` and `setXRot`
     /// store them: yaw as given (not wrapped; the server wraps it), pitch `% 360` then clamped to
     /// -90..90. The previous-frame angles move by the same amount, as `Entity.turn` does for the
@@ -108,6 +161,31 @@ pub trait ClientViewClientHost {
         heightmap: Heightmap,
     ) -> Result<Vec<Option<i32>>, String>;
     /// Side: client.
+    /// The surface of each requested `(x, z)` column, in input order (including repeats).
+    /// Uses the same first free Y as `client_surface_heights`; block, biome and light are
+    /// read from the client level's retained data at the surface, not from generation.
+    /// None for a column whose chunk this client does not hold; never loads a chunk.
+    /// `Err` without reading any column if there is no client world or more than 65,536
+    /// columns (`MAX_COLUMNS`) were requested.
+    #[access(WorldOnly)]
+    fn client_surface_columns(
+        &self,
+        columns: &[(i32, i32)],
+        heightmap: Heightmap,
+    ) -> Result<Vec<Option<SurfaceColumn>>, String>;
+    /// Side: client.
+    /// Chunk arrivals, changes and removals in the current client level (including
+    /// singleplayer). Each touched key occurs once with its current residency.
+    /// Pass None for a full snapshot; a cursor from another level or map, or outside
+    /// the retained history, also returns a full snapshot. A stale or unavailable
+    /// level handle returns None. Loads nothing.
+    #[access(WorldOnly)]
+    fn level_chunk_deltas(
+        &self,
+        level: LevelRef,
+        since: Option<ChunkDeltaCursor>,
+    ) -> Option<ChunkDeltas>;
+    /// Side: client.
     /// For a client mod drawing a map past the loaded chunks: each column's surface as this window's far
     /// terrain (the LOD Distance setting) holds it, whether or not the chunk is loaded. It is the finest
     /// far tile sampled there, so a far column is the reduced surface of a cell up to many blocks wide, and
@@ -122,6 +200,20 @@ pub trait ClientViewClientHost {
         &self,
         columns: &[(i32, i32)],
     ) -> Result<Vec<Option<TerrainColumn>>, String>;
+    /// Side: client.
+    /// Read the CPU footprints of exact far-terrain tiles by `(tile_x, tile_z, level)`.
+    /// A tile's world origin is `(tile_x, tile_z) * (16 << level)`; each response
+    /// corresponds to one input. `None` means that exact tile is unavailable
+    /// or far terrain is off, not that its cells are empty. A ready tile still
+    /// covers the terrain the renderer keeps, which can lag live chunk edits.
+    /// It does not generate, request, or load anything and never substitutes
+    /// another level. Returns `Err` before reading if there is no client
+    /// world or more than 256 tiles (65,536 cells) were requested.
+    #[access(WorldOnly)]
+    fn client_lod_columns(
+        &self,
+        tiles: &[(i32, i32, u8)],
+    ) -> Result<Vec<Option<LodTileFootprint>>, String>;
     /// Side: client.
     /// Points the view at `entity` (`Minecraft.setCameraEntity`), as a server's camera packet
     /// does; the local player's own ref puts it back. True when the view now follows it; false,
@@ -152,4 +244,11 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// Ticks remaining before the local player's next block begins breaking
+    /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks (or creative's
+    /// instant break), counting down by one per continued-destroy tick, and 0
+    /// outside a world.
+    #[access(ClientSetup)]
+    fn mining_destroy_delay(&self) -> u32;
 }

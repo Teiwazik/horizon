@@ -163,8 +163,11 @@ pub fn saddle_sound(m: &Mob) -> &'static str {
         "item.nautilus_saddle_equip"
     }
 }
+/// `Entity.playSound` (through `makeSound`): nothing from a silent nautilus.
 fn sound(m: &Mob, name: &'static str, events: &mut Vec<MobEvent>) {
-    events.push(MobEvent::Sound(name, m.center(), 1.0, 1.0));
+    if !m.silent {
+        events.push(MobEvent::Sound(name, m.center(), 1.0, 1.0));
+    }
 }
 /// `AbstractNautilus.travelInWater`: its own speed, no fluid drag but 0.9.
 pub fn travel(
@@ -295,6 +298,9 @@ pub fn ai_step(
     level_random: &mut horizon_core::random::LevelRandom,
     events: &mut Vec<MobEvent>,
 ) {
+    if m.extra.client_side {
+        return rider_client_tick(m, events);
+    }
     // customServerAiStep: the home is kept before the rest of the step.
     check_restriction(m);
     if m.extra.scratch[1] != 0 {
@@ -402,9 +408,27 @@ fn bubbles(m: &mut Mob, events: &mut Vec<MobEvent>) {
         velocity,
     });
 }
-/// `AbstractNautilus.tick` on a client of a server: the bubbles of a nautilus
-/// in the water, from the motion the server sent.
+/// `AbstractNautilus.tick` on the client of the rider that moves it
+/// (`isLocalInstanceAuthoritative`): the client tick below.
+/// `applyEffects` and the brain are the server's, and `makeSound` plays
+/// nothing on a client (`ClientLevel.playSeededSound` plays only a sound
+/// meant for its own player), so the dash and dash-ready sounds come from
+/// the server.
+fn rider_client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    m.extra.scratch[1] = 0;
+    client_tick(m, events);
+}
+/// `AbstractNautilus.tick` on a client of a server: the dash clock, which runs
+/// on every client copy (so a nautilus left during its cooldown is ready when
+/// the server's is), then the bubbles of a nautilus in the water, from the
+/// motion the server sent.
 pub fn client_tick(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    if m.extra.flag2 && m.extra.anim_ticks < 35 {
+        m.extra.flag2 = false;
+    }
+    if m.extra.anim_ticks > 0 {
+        m.extra.anim_ticks -= 1;
+    }
     if m.fluids.in_water {
         bubbles(m, events);
     }
@@ -610,12 +634,12 @@ impl Goal for Charge {
     }
 }
 /// The body texture: the baby's, the adult's, or the zombie's variant.
-pub fn texture(m: &Mob) -> String {
+pub fn texture(m: &Mob) -> &'static str {
     match (zombie(m), m.is_baby(), m.extra.variant) {
-        (true, _, 1) => "entity/nautilus/zombie_nautilus_coral".into(),
-        (true, _, _) => "entity/nautilus/zombie_nautilus".into(),
-        (false, true, _) => "entity/nautilus/nautilus_baby".into(),
-        (false, false, _) => "entity/nautilus/nautilus".into(),
+        (true, _, 1) => "entity/nautilus/zombie_nautilus_coral",
+        (true, _, _) => "entity/nautilus/zombie_nautilus",
+        (false, true, _) => "entity/nautilus/nautilus_baby",
+        (false, false, _) => "entity/nautilus/nautilus",
     }
 }
 /// The body model: `ZombieNautilusRenderer` picks the coral model for the
@@ -629,16 +653,18 @@ pub fn model(m: &Mob) -> &'static str {
     }
 }
 /// The `NAUTILUS_BODY` equipment texture of a nautilus armour item.
-pub fn armor_texture(item: &str) -> Option<String> {
+pub fn armor_texture(item: &str) -> Option<std::borrow::Cow<'static, str>> {
     let material = item
         .strip_prefix("minecraft:")?
         .strip_suffix("_nautilus_armor")?;
-    let material = if material == "golden" {
-        "gold"
-    } else {
-        material
-    };
-    Some(format!("entity/equipment/nautilus_body/{material}"))
+    Some(match material {
+        "copper" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/copper"),
+        "iron" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/iron"),
+        "golden" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/gold"),
+        "diamond" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/diamond"),
+        "netherite" => std::borrow::Cow::Borrowed("entity/equipment/nautilus_body/netherite"),
+        other => std::borrow::Cow::Owned(format!("entity/equipment/nautilus_body/{other}")),
+    })
 }
 /// `NautilusModel.setupAnim` (and `ZombieNautilusCoralModel`'s corals,
 /// hidden under armour).
@@ -687,7 +713,7 @@ pub fn to_nbt(m: &Mob, map: &mut horizon_core::nbt::Compound) {
 /// `TamableAnimal.readAdditionalSaveData`: Sitting is independent of Owner.
 pub fn from_nbt(m: &mut Mob, tag: &horizon_core::nbt::Tag) {
     use horizon_core::nbt::Tag;
-    m.extra.owner = crate::save::uuid_from_tag(tag.get("Owner"));
+    m.extra.owner = crate::save::owner_uuid_from_tag(tag.get("Owner"));
     m.extra.tame = m.extra.owner.is_some();
     crate::mobs::tame::restore_sitting(m, crate::entity_nbt::flag(tag, "Sitting"));
     if let Some(Tag::String(v)) = tag.get("variant") {
@@ -872,6 +898,57 @@ mod tests {
         m.extra.set_saddled(false);
         assert!(!on_player_jump(&mut m, 50));
         assert_eq!(m.rider.expect("the rider stays on").jump, 0.0);
+    }
+
+    /// #20756: `AbstractNautilus.tick` on the client of the rider that moves
+    /// it runs the dash clock, and nothing of the server's: no breath for the
+    /// rider (`applyEffects` is the server's) and no dash or dash-ready sound
+    /// (`makeSound` plays nothing on a client; the server's reach the rider).
+    #[test]
+    #[ignore = "daily"]
+    fn the_riders_client_ticks_only_the_dash_clock() {
+        let mut m = ridden();
+        m.extra.client_side = true;
+        // A dash the client ran last tick, one tick before it is ready again.
+        (m.extra.scratch[1], m.extra.anim_ticks, m.extra.flag2) = (1, 1, true);
+        let mut events = Vec::new();
+        let ran = with_test_world(&[], |w, _| {
+            ai_step(
+                &mut m,
+                w,
+                &mut crate::mobs::world::level_random(0),
+                &mut events,
+            );
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(m.extra.anim_ticks, 0, "the dash clock runs");
+        assert!(!m.extra.flag2, "DASH ends under 35 ticks");
+        assert_eq!(m.extra.scratch[1], 0, "the dash sound is dropped");
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                MobEvent::Sound(..) | MobEvent::EffectPlayer { .. } | MobEvent::ForPlayer { .. }
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// `AbstractNautilus.tick` runs the dash clock on every client copy, not
+    /// only on the one its rider moves: a nautilus left during its cooldown is
+    /// ready to dash again once the cooldown has run out, as the server's is.
+    #[test]
+    fn a_nautilus_left_in_its_dash_cooldown_is_ready_after_it() {
+        let mut m = ridden();
+        (m.extra.anim_ticks, m.extra.flag2) = (DASH_COOLDOWN, true);
+        let mut events = Vec::new();
+        for _ in 0..DASH_COOLDOWN {
+            client_tick(&mut m, &mut events);
+        }
+        assert_eq!(m.extra.anim_ticks, 0, "the dash clock ran out");
+        assert!(!m.extra.flag2, "DASH ended");
+        assert!(on_player_jump(&mut m, 100), "the next rider dashes at once");
     }
 }
 
@@ -1176,5 +1253,34 @@ mod feed_heal_tests {
     #[test]
     fn item_without_food_component_heals_one() {
         assert_eq!(feed_heal(None), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod silent_sound_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// The eat/dash/dash-ready sounds go through `makeSound` →
+    /// `Entity.playSound` (#20950): a silent nautilus makes none of them.
+    #[test]
+    fn a_silent_nautilus_makes_no_action_sound() {
+        for silent in [false, true] {
+            let mut kind = crate::mobs::sensor_scan_tests::kind();
+            let ty = Arc::make_mut(&mut kind);
+            ty.id = "minecraft:nautilus".into();
+            ty.species = Species::Nautilus;
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.silent = silent;
+            let mut events = Vec::new();
+            sound(&m, "entity.nautilus.eat", &mut events);
+            assert_eq!(events.len(), usize::from(!silent), "silent: {silent}");
+            if !silent {
+                assert!(
+                    matches!(events[0], MobEvent::Sound("entity.nautilus.eat", ..)),
+                    "a non-silent nautilus still eats audibly"
+                );
+            }
+        }
     }
 }

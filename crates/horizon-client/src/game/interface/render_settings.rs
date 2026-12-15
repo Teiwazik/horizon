@@ -98,8 +98,16 @@ impl Game<'_> {
             (path, outcome)
         });
         // The renderer's offer can change while the game runs (Vulkan's formats follow desktop
-        // HDR and the window's output), and the frame with it.
-        let request = shader_packs::picked_pack_shape(&self.settings).frame();
+        // HDR and the window's output), and the frame with it. The pick's shape is read as often
+        // as `resolve_path` looks: reading it scans every pack.
+        let request = if picked.is_empty() {
+            shader_packs::PickedPack::default()
+        } else {
+            let settings = &self.settings;
+            self.native_shaders
+                .shape(outcome, || shader_packs::picked_pack_shape(settings))
+        }
+        .frame();
         let wanted = self
             .renderer
             .as_ref()
@@ -159,34 +167,48 @@ impl Game<'_> {
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
         let abilities = self.chat_abilities();
         self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
-        let render_distance_changed = self.streaming.radius != self.settings.render_distance;
-        self.streaming.radius = self.settings.render_distance;
-        // Options.renderDistance, biomeBlendRadius, ambientOcclusion,
-        // cutoutLeaves, Opaque Ice and the leaf-culling mode:
-        // LevelExtractor.allChanged when they change.
+        let old_radius = self.streaming.radius;
+        // The streaming sweep and LOD plan resize their views around resident terrain.
+        self.streaming.radius =
+            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance));
+        // Measured on the effective radius, not on the setting: a server's view distance can cap
+        // it, and then lowering the setting changes nothing that is resident (#19332).
+        let render_distance_changed = old_radius != self.streaming.radius;
+        // These settings change the mesh itself, so resident sections need rebuilding.
         let leaf_culling = self.effective_leaf_culling();
         let (s, st) = (&self.settings, &self.streaming);
-        let reload = render_distance_changed
-            || (
-                s.biome_blend,
-                s.smooth_lighting,
-                s.cutout_leaves,
-                s.horizon.opaque_ice,
-                leaf_culling,
-            ) != (
-                st.biome_blend,
-                st.smooth_lighting,
-                st.cutout_leaves,
-                st.opaque_ice,
-                st.leaf_culling,
-            );
+        let reload = (
+            s.biome_blend,
+            s.smooth_lighting,
+            s.cutout_leaves,
+            s.better_grass_mode(),
+            s.horizon.opaque_ice,
+            leaf_culling,
+        ) != (
+            st.biome_blend,
+            st.smooth_lighting,
+            st.cutout_leaves,
+            st.better_grass_mode,
+            st.opaque_ice,
+            st.leaf_culling,
+        );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
         self.streaming.cutout_leaves = self.settings.cutout_leaves;
+        self.streaming.better_grass_mode = self.settings.better_grass_mode();
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
         if reload {
             self.all_sections_changed();
+        }
+        // A render distance that went down frees the peak view's sections and
+        // meshes: ask every thread's heap to give the memory back now, and
+        // again once the smaller view has settled (`update_world`, #19332).
+        if render_distance_changed && self.settings.render_distance < old_radius {
+            self.release_when_settled = true;
+            // Armed afresh: only the unloads this shrink causes count (`update_world`).
+            self.release_last_unload = None;
+            horizon_threads::release_everywhere();
         }
         self.audio.master = self.settings.master_volume;
         if self.settings.sound_device != self.audio.device() {
@@ -241,6 +263,14 @@ impl Game<'_> {
         }
     }
 
+    /// The client streams to its chosen distance within the server's one-chunk margin.
+    pub(super) fn streaming_render_distance(&self, server_distance: Option<i32>) -> i32 {
+        let distance = self.settings.render_distance;
+        server_distance.map_or(distance, |server| {
+            distance.min(server.saturating_add(1)).max(2)
+        })
+    }
+
     /// `Options.getEffectiveRenderDistance`: the render distance option, capped
     /// by the server's view distance once a login has reported one
     /// (`serverRenderDistance > 0`). What the border wall and the entity view
@@ -265,6 +295,9 @@ impl Game<'_> {
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
         self.kept_block_entities.get_mut().clear();
+        // Mods' dynamic textures keep their names: only their pixels go up again.
+        self.dynamic_textures.forget_uploads();
+        horizon_client::title_edition::reset_live_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
 
@@ -277,6 +310,25 @@ impl Game<'_> {
     /// settings are applied again.
     pub(super) fn adopt_renderer(&mut self, renderer: Renderer) {
         self.adopt(renderer, false);
+    }
+
+    /// First launch only (`options.txt` was absent at startup): pick the safe
+    /// initial preset for this machine's hardware tier. Called where startup
+    /// installs the first renderer, before `apply_settings`, so the preset is
+    /// the settings the session starts with; never from `adopt`, where a later
+    /// renderer rebuild would overwrite choices the player already made. The
+    /// pending flag is consumed here every time, override or not.
+    pub(super) fn apply_first_launch_preset(&mut self) {
+        if !crate::game::take_first_launch() || self.options.distance_override.is_some() {
+            return;
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            horizon_client::graphics::apply_first_launch_tier(
+                r.hardware_tier(),
+                &mut self.settings,
+            );
+            self.settings.save(&Self::options_path());
+        }
     }
 
     /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
@@ -306,8 +358,7 @@ impl Game<'_> {
     /// discarded, then every loaded section is rebuilt.
     pub(super) fn all_sections_changed(&mut self) {
         self.clear_lod();
-        self.streaming
-            .free(std::mem::take(&mut self.pending_uploads));
+        self.streaming.free(self.pending_uploads.take_all());
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.clear_sections(self.world.layout());
         }

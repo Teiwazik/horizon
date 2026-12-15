@@ -29,12 +29,15 @@ impl Game<'_> {
         let Some((index, loved)) = self.animal_love_decision(index, eligible) else {
             return true;
         };
+        let cause = self.acting_player_uuid();
         let m = &mut self.mobs[index];
         let loved = loved && m.extra.tame;
         let mut used = eligible;
         if loved {
             m.extra.in_love = 600;
             m.extra.love_player = true;
+            // Animal.setInLove: the feeder, saved as LoveCause.
+            m.extra.love_cause = Some(cause);
         }
         if m.health < m.attrs.max_health {
             m.heal(&self.loop_context, heal);
@@ -51,7 +54,25 @@ impl Game<'_> {
             used = true;
         }
         if happy {
-            // AbstractHorse.handleEating: one at rest about the body.
+            // `Llama.handleEating`: the HAPPY_VILLAGER's `getRandomX(1.0)`,
+            // `getRandomY() + 0.5` and `getRandomZ(1.0)` each draw a double
+            // from the llama's own random. The discards advance its stream
+            // as on a server (whose `Level.addParticle` shows nothing); the
+            // sparkle shown here is drawn by the particle system, as
+            // `feed_mount` leaves its own to the client's copy.
+            let (feet, width, height) = (
+                [m.position.x, m.position.y, m.position.z],
+                f64::from(m.width()),
+                f64::from(m.height()),
+            );
+            horizon_client::particles::around_self(
+                &mut m.random,
+                feet,
+                width,
+                height,
+                horizon_client::particles::Burst::HORSE_EATING,
+                |_, _| {},
+            );
             let id = m.id;
             self.particles_around_mob(
                 id,
@@ -92,8 +113,41 @@ impl Game<'_> {
         let sneaking = self.keys.held(Action::Sneak);
         let vehicle = m.rider.is_some() || self.mount_passenger_count(m.id) > 0;
         let (baby, tamed) = (m.is_baby(), m.extra.tame);
+        // Entity.interact, before mobInteract: shears take a carpet off
+        // (`Equippable.canBeSheared`), not from a ridden llama
+        // (`canShearEquipment`) nor by a sneaking player.
+        if item == "minecraft:shears"
+            && !vehicle
+            && !sneaking
+            && let Some(carpet) = m.extra.body_stack()
+            && carpet.item.starts_with("minecraft:")
+            && carpet.item.ends_with("_carpet")
+            && !self.kept_on(carpet)
+        {
+            self.shear_equipment(
+                index,
+                horizon_items::equipment::BODY,
+                "minecraft:item.llama_carpet.unequip",
+            );
+            return true;
+        }
         let open_inventory = !baby && tamed && sneaking;
-        if !vehicle && !open_inventory && !item.is_empty() {
+        // AbstractChestedHorse.mobInteract's prologue: a baby while the
+        // player holds a golden dandelion in either hand
+        // (`LivingEntity.isHolding`, both hands) goes straight to
+        // `AbstractHorse.mobInteract` -- no `fedFood`, anger or chest.
+        // A baby fed there still ages through `Animal.mobInteract` below.
+        let holding_dandelion = item == "minecraft:golden_dandelion"
+            || self
+                .inventory
+                .get(self.selected)
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| &*s.item == "minecraft:golden_dandelion")
+            || self
+                .offhand
+                .as_ref()
+                .is_some_and(|s| &*s.item == "minecraft:golden_dandelion");
+        if !vehicle && !open_inventory && !(baby && holding_dandelion) && !item.is_empty() {
             if self.mobs[index].kind.food.iter().any(|f| f == item) {
                 return self.feed_llama(index, item);
             }
@@ -110,8 +164,24 @@ impl Game<'_> {
                 return true;
             }
         }
-        // AbstractHorse.mobInteract.
+        // AbstractHorse.mobInteract: a vehicle or a baby goes to
+        // `Animal.mobInteract`. A baby that can still age up, clicked with
+        // its food in the acting hand, is fed there: the item is used up
+        // and `ageUp` adds a tenth of the time left (`forced`), with no
+        // temper, heal, particles or sound -- those are `fedFood`'s alone,
+        // and a llama's eating sound is `Animal`'s empty one. The guarded
+        // baby and a ridden baby both reach `Animal` this way; anything
+        // else passes.
         if vehicle || baby {
+            if baby
+                && horizon_client::mobs::ai::can_age_up(m)
+                && m.kind.food.iter().any(|f| f == item)
+            {
+                let secs = (-m.extra.age / 20) as f32 * 0.1;
+                horizon_client::mobs::ai::age_up(&mut self.mobs[index], secs as i32, true);
+                self.consume_held();
+                return true;
+            }
             return false;
         }
         if tamed && sneaking {
@@ -121,33 +191,18 @@ impl Game<'_> {
         }
         let m = &self.mobs[index];
         let carpet = |i: &str| i.ends_with("_carpet") && i.starts_with("minecraft:");
-        if !item.is_empty() {
-            if item == "minecraft:shears" && m.extra.body_id().is_some_and(carpet) {
-                // Equippable.canBeSheared: the carpet comes off.
-                let at = m.center();
-                let carpet = self.mobs[index].take_body_equipment().unwrap();
-                self.audio
-                    .play("minecraft:item.llama_carpet.unequip", Some(at), 1.0, 1.0);
-                self.spawn_item(carpet, at, [0.0, 0.2, 0.0], 10);
-                self.damage_held_tool();
-                let id = self.mobs[index].id;
-                let pos = self.mobs[index].position;
-                self.mob_equip_event(id, [pos.x, pos.y, pos.z], false);
-                return true;
-            }
-            if carpet(item) && m.extra.body_id().is_none() {
-                let held = self.inventory[self.selected].clone().map(|mut stack| {
-                    stack.count = 1;
-                    stack
-                });
-                self.mobs[index].extra.set_body_stack(held);
-                self.llama_sound(index, "entity.llama.swag", 1.0);
-                self.consume_held();
-                let id = self.mobs[index].id;
-                let pos = self.mobs[index].position;
-                self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
-                return true;
-            }
+        if !item.is_empty() && carpet(item) && m.extra.body_id().is_none() {
+            let held = self.held().cloned().map(|mut stack| {
+                stack.count = 1;
+                stack
+            });
+            self.mobs[index].extra.set_body_stack(held);
+            self.llama_sound(index, "entity.llama.swag", 1.0);
+            self.consume_held_for_transfer();
+            let id = self.mobs[index].id;
+            let pos = self.mobs[index].position;
+            self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
+            return true;
         }
         // TraderLlama.doPlayerRide: not while a wandering trader leads it.
         if self.is_led_by_trader(index) {
@@ -180,5 +235,38 @@ impl Game<'_> {
                     if self.mobs.iter().any(|o| o.id == id
                         && o.species() == horizon_client::mobs::Species::WanderingTrader)
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_core::random::LegacyRandom;
+
+    /// `Llama.handleEating`: feeding a baby draws the happy particle's
+    /// position from the llama's own random (`getRandomX`, `getRandomY`,
+    /// `getRandomZ` — three doubles), as `feed_mount` discards for a horse,
+    /// even though no particle is shown from the shared copy.
+    #[test]
+    #[ignore = "daily"]
+    fn feeding_a_baby_llama_draws_three_doubles_from_its_own_random() {
+        let mut resources = None;
+        let mut game = crate::game::game_tests::tests::server_game(&mut resources);
+        let id = game
+            .spawn_mob_raw("minecraft:llama", [8.5, 64.0, 8.5], false)
+            .unwrap();
+        let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+        let mut expected = LegacyRandom::new(777);
+        {
+            let m = &mut game.mobs[index];
+            m.extra.age = -1000;
+            assert!(m.is_baby());
+            m.random = horizon_core::random::EntityRandom::own(expected.clone());
+        }
+        assert!(game.feed_llama(index, "minecraft:wheat"));
+        for _ in 0..3 {
+            expected.next_double();
+        }
+        assert_eq!(game.mobs[index].random.next_long(), expected.next_long());
     }
 }

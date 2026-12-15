@@ -34,10 +34,11 @@ impl Game<'_> {
         let item = stack.map_or("", |s| &*s.item);
         let baby = m.is_baby();
         // Mob.checkAndHandleImportantInteractions: a lead, a named name tag,
-        // a spawn egg of the mob's own kind.
+        // any spawn egg (a client level answers SUCCESS_SERVER before
+        // `spawnOffspringFromSpawnEgg` reads the egg's type on the server).
         if item == "minecraft:lead"
             || item == "minecraft:name_tag" && stack.is_some_and(|s| s.custom_name().is_some())
-            || item.strip_suffix("_spawn_egg") == Some(m.kind.id.as_str())
+            || item.ends_with("_spawn_egg")
         {
             return true;
         }
@@ -69,9 +70,11 @@ impl Game<'_> {
         }
         // Animal.mobInteract: its food is CONSUME on a client. A nautilus
         // overrides mobInteract, and an untamed one only takes its taming
-        // items, so it answers in its own arm below.
+        // items, so it answers in its own arm below. A tame parrot never eats
+        // (`Parrot.isFood` is false), so its seeds reach the sit test.
         if m.kind.flags.animal
             && !matches!(m.species(), Species::Nautilus | Species::ZombieNautilus)
+            && !tame_parrot(m)
             && m.kind.food.iter().any(|f| f.as_str() == item)
         {
             return true;
@@ -91,17 +94,43 @@ impl Game<'_> {
                 !baby
             }
             // Pig / Strider.mobInteract: a saddled one nobody rides is ridden
-            // (`!isVehicle()`).
-            Species::Pig | Species::Strider => {
-                m.extra.saddled()
-                    && !sneaking
-                    && self.riding != Some(m.id)
-                    && !self.mobs.iter().any(|o| o.extra.mount == Some(m.id))
-            }
+            // (`!isVehicle()`). An unsaddled adult takes a saddle even while
+            // occupied (`Equippable.equipOnTarget`).
+            Species::Pig | Species::Strider => steerable_takes(
+                baby,
+                m.extra.saddled(),
+                self.remote_mob_is_vehicle(m),
+                sneaking,
+                item,
+            ),
             // HappyGhast.mobInteract: a harnessed adult is ridden.
             Species::HappyGhast => !baby && m.extra.body_id().is_some(),
-            // TamableAnimal (wolf, cat, parrot) on a client: CONSUME once tame.
-            Species::Wolf | Species::Cat | Species::Parrot => m.extra.tame,
+            // Wolf, Cat and Parrot.mobInteract: a tame pet answers its owner
+            // only, and a parrot only on the ground.
+            Species::Wolf | Species::Cat | Species::Parrot => {
+                // The server's tags when it sent them (`Game::items`), as the
+                // server's own `mobInteract` reads them.
+                let tag = |t: &str| {
+                    self.items()
+                        .item_tags
+                        .get(t)
+                        .is_some_and(|t| t.contains(item))
+                };
+                let tag = match m.species() {
+                    Species::Wolf => tag("minecraft:wolf_collar_dyes"),
+                    Species::Parrot => tag("minecraft:parrot_poisonous_food"),
+                    _ => false,
+                };
+                // The dye colour is the held stack's effective `minecraft:dye`
+                // component, as the server reads it, not the item id's suffix.
+                let dye_color = stack.and_then(|s| {
+                    horizon_client::mobs::sheep_dye::dye_color(
+                        s,
+                        self.items().get(&s.item).and_then(|i| i.dye.as_deref()),
+                    )
+                });
+                tamable_takes(m, self.remote_owns(m), tag, dye_color)
+            }
             // Allay.mobInteract: gives an item or takes it back.
             Species::Allay if !act => self.allay_would_take(i, hand, stack.cloned()),
             Species::Allay => self.predict_allay_interaction(i, hand, stack.cloned()),
@@ -190,6 +219,29 @@ impl Game<'_> {
             _ => false,
         }
     }
+    /// `Entity.isVehicle` on a remote client: the local player, a recorded
+    /// rider or passenger from `SetPassengers`, or any live mob mounted on `m`.
+    fn remote_mob_is_vehicle(&self, m: &Mob) -> bool {
+        let passenger_vehicles = self
+            .remote
+            .as_ref()
+            .into_iter()
+            .flat_map(|r| r.passenger_vehicles.values().copied());
+        mob_has_remote_passenger(
+            m.id,
+            self.riding,
+            m.extra.rider,
+            passenger_vehicles,
+            &self.mobs,
+        )
+    }
+    /// `TamableAnimal.isOwnedBy` for this client's player: the synched
+    /// `DATA_OWNERUUID_ID` against the profile it logged in with.
+    fn remote_owns(&self, m: &Mob) -> bool {
+        self.remote.as_ref().is_some_and(|r| {
+            m.extra.owner == Some(horizon_client::lan::playerdata::uuid_ints(r.profile()))
+        })
+    }
     /// Whether that answer is `InteractionResult.SUCCESS`, the only result that
     /// swings the hand: `CONSUME` ends the click without one. An adult animal's
     /// food (`Animal.mobInteract`), a zombie villager's golden apple and a
@@ -210,7 +262,11 @@ impl Game<'_> {
         if m.species() == Species::WanderingTrader && item == "minecraft:name_tag" {
             return stack.is_some_and(|s| s.custom_name().is_some());
         }
-        mob_swings(m, item)
+        let dist_sq = self
+            .player
+            .as_ref()
+            .map_or(f64::INFINITY, |p| p.position.distance_squared(m.position));
+        mob_swings(m, item, dist_sq)
     }
     /// `AbstractHorse.handleEating` (`Llama`'s and `Camel`'s too) on this
     /// client's copy: a baby fed something that ages it draws one happy
@@ -235,6 +291,30 @@ impl Game<'_> {
             horizon_client::particles::Burst::HORSE_EATING,
         );
     }
+}
+
+/// `Pig` / `Strider.mobInteract` on a client: an unsaddled adult takes a
+/// saddle even while occupied (`Equippable.equipOnTarget`); a saddled one
+/// nobody rides is mounted when not sneaking (`!isVehicle()`).
+fn steerable_takes(baby: bool, saddled: bool, occupied: bool, sneaking: bool, item: &str) -> bool {
+    (!baby && !saddled && item == "minecraft:saddle") || (saddled && !sneaking && !occupied)
+}
+
+/// `Entity.isVehicle` on a remote client: the local player, a recorded rider
+/// or `SetPassengers` entry, or any live mob mounted on `mount_id`.
+fn mob_has_remote_passenger(
+    mount_id: u32,
+    riding: Option<u32>,
+    recorded_rider: Option<u32>,
+    passenger_vehicles: impl IntoIterator<Item = u32>,
+    mobs: &[Mob],
+) -> bool {
+    riding == Some(mount_id)
+        || recorded_rider.is_some()
+        || passenger_vehicles.into_iter().any(|v| v == mount_id)
+        || mobs
+            .iter()
+            .any(|o| o.alive() && !o.removed && o.extra.mount == Some(mount_id))
 }
 
 /// `AbstractNautilus.mobInteract` on a client: its food is answered while the
@@ -296,8 +376,45 @@ pub(super) fn ages_on_food(m: &Mob, item: &str) -> bool {
     }
 }
 
-/// [`Game::remote_mob_swings`] for mob `m` and the held `item`.
-fn mob_swings(m: &Mob, item: &str) -> bool {
+/// A tame parrot: `Parrot.isFood` is false, so `Animal.mobInteract` never
+/// takes its #parrot_food (only an untamed one's is taken, by its taming).
+fn tame_parrot(m: &Mob) -> bool {
+    m.species() == Species::Parrot && m.extra.tame
+}
+
+/// What a wolf's, cat's or parrot's `mobInteract` answers on a client for an
+/// item no earlier check took (leads, name tags, spawn eggs, age locks and an
+/// `Animal`'s food answer first). `owner` is `isOwnedBy(player)`; `tag` is
+/// whether the item is in `#wolf_collar_dyes` (a wolf)
+/// or `#parrot_poisonous_food` (a parrot); `dye_color` is the held
+/// stack's effective `minecraft:dye` component colour. A PASS lets the client
+/// go on to the held item (`Minecraft.startUseItem`).
+fn tamable_takes(m: &Mob, owner: bool, tag: bool, dye_color: Option<u8>) -> bool {
+    // A wolf collar-dye item of the collar's own colour (or with no dye
+    // component) falls through without sitting, as the server's dye branch passes.
+    let collar_blocked = tag && dye_color.is_none_or(|c| c == m.extra.color);
+    match m.species() {
+        // Wolf.mobInteract: an untamed wolf's bone is tamed on the server only
+        // (`!isClientSide`). A tame one: the owner's collar dye of another
+        // colour, armor, repair and sitting are all SUCCESS; one of the
+        // collar's own colour falls to `super.mobInteract`'s PASS without
+        // sitting. Anybody else's click reaches `super.mobInteract`: PASS.
+        Species::Wolf => m.extra.tame && owner && !collar_blocked,
+        // Cat.mobInteract: the whole tame branch is `if (isOwnedBy(player))`,
+        // ending in sitting down (SUCCESS) — a same-colour or colourless
+        // collar-dye item falls through to that sit, unlike the wolf's.
+        Species::Cat => m.extra.tame && owner,
+        // Parrot.mobInteract: #parrot_poisonous_food is SUCCESS on any parrot;
+        // otherwise only its owner's click on a tame one that isn't flying
+        // (`isFlying` is `!onGround`) sits it.
+        Species::Parrot => tag || m.extra.tame && owner && m.on_ground,
+        _ => false,
+    }
+}
+
+/// [`Game::remote_mob_swings`] for mob `m` and the held `item`, the player's
+/// feet `dist_sq` (squared) from the mob's.
+fn mob_swings(m: &Mob, item: &str, dist_sq: f64) -> bool {
     let food = m.kind.food.iter().any(|f| f.as_str() == item);
     let hurt = m.health < m.attrs.max_health;
     match m.species() {
@@ -327,18 +444,32 @@ fn mob_swings(m: &Mob, item: &str) -> bool {
         // Parrot.mobInteract: a wild parrot fed #parrot_food returns SUCCESS
         // on the client too, so the arm swings before the server answers.
         Species::Parrot if food && !m.extra.tame => return true,
+        // Ocelot.mobInteract: `temptGoal` is made in registerGoals, which a
+        // client's Mob never runs, so its null passes the tempt check. Food
+        // for an ocelot that doesn't trust yet, from closer than 3 blocks, is
+        // SUCCESS; farther, or once trusting, Animal.mobInteract.
+        Species::Ocelot if food && !m.extra.trusting && dist_sq < 9.0 => return true,
+        // Bee.mobInteract: a flower with a getBeeInteractionEffect (a wither
+        // rose, an open eyeblossom) is SUCCESS on both sides.
+        Species::Bee
+            if food && matches!(item, "minecraft:wither_rose" | "minecraft:open_eyeblossom") =>
+        {
+            return true;
+        }
         _ => {}
     }
     // Animal.mobInteract: a baby's food is SUCCESS, since it ages up; an
     // adult's is CONSUME, as only the server knows whether it can breed.
     if m.kind.flags.animal
         && !matches!(m.species(), Species::Nautilus | Species::ZombieNautilus)
+        && !tame_parrot(m)
         && food
     {
         return m.is_baby() && !m.extra.age_locked;
     }
-    // A tame wolf, cat or parrot sits or stands up: SUCCESS
-    // (TamableAnimal's subclasses), so it swings.
+    // A tame wolf, cat or parrot sits or stands up for its owner, and a
+    // parrot's poisonous food is fed: SUCCESS, so it swings (a pet that isn't
+    // the player's passes in `tamable_takes` and never gets here).
     let consumes = match m.species() {
         // ZombieVillager.mobInteract: a golden apple cures it on the server.
         Species::ZombieVillager => item == "minecraft:golden_apple",
@@ -380,38 +511,133 @@ mod tests {
         };
         wolf.extra.tame = true;
         assert!(
-            mob_swings(&wolf, ""),
+            mob_swings(&wolf, "", 0.0),
             "a tame wolf sits: SUCCESS.withoutItem"
         );
         assert!(
-            !mob_swings(&wolf, "minecraft:beef"),
+            !mob_swings(&wolf, "minecraft:beef", 0.0),
             "full health: Animal's CONSUME"
         );
         wolf.health = wolf.attrs.max_health - 1.0;
         assert!(
-            mob_swings(&wolf, "minecraft:beef"),
+            mob_swings(&wolf, "minecraft:beef", 0.0),
             "hurt: Wolf.feed is SUCCESS"
         );
         let mut cat = mob("minecraft:cat").unwrap();
-        assert!(mob_swings(&cat, "minecraft:cod"), "taming: SUCCESS");
+        assert!(mob_swings(&cat, "minecraft:cod", 0.0), "taming: SUCCESS");
         cat.extra.tame = true;
         assert!(
-            !mob_swings(&cat, "minecraft:cod"),
+            !mob_swings(&cat, "minecraft:cod", 0.0),
             "tame, full health: CONSUME"
         );
-        assert!(mob_swings(&cat, ""), "a tame cat sits: SUCCESS");
+        assert!(mob_swings(&cat, "", 0.0), "a tame cat sits: SUCCESS");
         let mut parrot = mob("minecraft:parrot").unwrap();
         parrot.extra.tame = true;
-        assert!(mob_swings(&parrot, ""), "a tame parrot sits: SUCCESS");
+        assert!(mob_swings(&parrot, "", 0.0), "a tame parrot sits: SUCCESS");
         let horse = mob("minecraft:horse").unwrap();
         assert!(
-            !mob_swings(&horse, "minecraft:apple"),
+            !mob_swings(&horse, "minecraft:apple", 0.0),
             "AbstractHorse.fedFood: SUCCESS_SERVER"
         );
         let cow = mob("minecraft:cow").unwrap();
-        assert!(!mob_swings(&cow, "minecraft:wheat"), "adult: CONSUME");
+        assert!(!mob_swings(&cow, "minecraft:wheat", 0.0), "adult: CONSUME");
         let sheep = mob("minecraft:sheep").unwrap();
-        assert!(!mob_swings(&sheep, "minecraft:shears"), "Sheep: CONSUME");
+        assert!(
+            !mob_swings(&sheep, "minecraft:shears", 0.0),
+            "Sheep: CONSUME"
+        );
+    }
+
+    /// `Ocelot.mobInteract` and `Bee.mobInteract` answer SUCCESS on a client
+    /// before `Animal.mobInteract`'s CONSUME (#20741): an ocelot's fish while it
+    /// doesn't trust and the player is within 3 blocks, a bee's wither rose or
+    /// open eyeblossom.
+    #[test]
+    fn feeding_an_ocelot_or_a_bee_its_effect_flower_swings() {
+        let Some(mut ocelot) = mob("minecraft:ocelot") else {
+            return;
+        };
+        assert!(mob_swings(&ocelot, "minecraft:cod", 4.0), "near: SUCCESS");
+        assert!(
+            !mob_swings(&ocelot, "minecraft:cod", 9.0),
+            "3 blocks away: Animal's CONSUME"
+        );
+        ocelot.extra.trusting = true;
+        assert!(
+            !mob_swings(&ocelot, "minecraft:salmon", 4.0),
+            "trusting: CONSUME"
+        );
+        let bee = mob("minecraft:bee").unwrap();
+        assert!(mob_swings(&bee, "minecraft:wither_rose", 0.0));
+        assert!(mob_swings(&bee, "minecraft:open_eyeblossom", 0.0));
+        assert!(
+            !mob_swings(&bee, "minecraft:dandelion", 0.0),
+            "no effect: Animal's CONSUME"
+        );
+    }
+
+    /// `Wolf`, `Cat` and `Parrot.mobInteract` (#20732): a tame pet passes a
+    /// click that isn't its owner's, so the held snowball is thrown, and a
+    /// flying parrot passes its owner's too.
+    #[test]
+    fn a_pet_takes_only_its_owners_click() {
+        let Some(mut wolf) = mob("minecraft:wolf") else {
+            return;
+        };
+        assert!(!tamable_takes(&wolf, true, false, None), "untamed");
+        wolf.extra.tame = true;
+        assert!(tamable_takes(&wolf, true, false, None), "the owner sits it");
+        assert!(!tamable_takes(&wolf, false, false, None), "someone else");
+        // Red collar (14): a tagged item whose dye component is red passes,
+        // one carrying blue takes the click to dye, and a tagged item with
+        // no dye component at all never sits the wolf.
+        wolf.extra.color = 14;
+        assert!(
+            !tamable_takes(&wolf, true, true, Some(14)),
+            "the collar's own colour passes"
+        );
+        assert!(
+            tamable_takes(&wolf, true, true, Some(11)),
+            "a new colour, from the component of a custom tagged item"
+        );
+        assert!(
+            !tamable_takes(&wolf, true, true, None),
+            "a tagged item with no dye component does not sit it"
+        );
+        let mut cat = mob("minecraft:cat").unwrap();
+        cat.extra.tame = true;
+        cat.extra.color = 14;
+        assert!(tamable_takes(&cat, true, false, None));
+        assert!(!tamable_takes(&cat, false, false, None));
+        // Unlike the wolf, a cat's same-colour or colourless collar-dye item
+        // falls through to sitting (SUCCESS), as vanilla's branch does.
+        assert!(
+            tamable_takes(&cat, true, true, Some(14)),
+            "the cat collar's own colour still sits it"
+        );
+        assert!(
+            tamable_takes(&cat, true, true, Some(11)),
+            "a cat's new colour, from the component"
+        );
+        assert!(
+            tamable_takes(&cat, true, true, None),
+            "a tagged item with no dye component still sits the cat"
+        );
+        let mut parrot = mob("minecraft:parrot").unwrap();
+        parrot.extra.tame = true;
+        parrot.on_ground = true;
+        assert!(tamable_takes(&parrot, true, false, None));
+        assert!(!tamable_takes(&parrot, false, false, None));
+        parrot.on_ground = false;
+        assert!(!tamable_takes(&parrot, true, false, None), "flying");
+        assert!(
+            tamable_takes(&parrot, false, true, None),
+            "poisonous food, anybody's"
+        );
+        assert!(
+            mob_swings(&parrot, "minecraft:wheat_seeds", 0.0),
+            "a tame parrot's seeds sit it: SUCCESS, not Animal's CONSUME"
+        );
     }
 
     /// `AbstractNautilus.mobInteract` (#8595): an untamed adult takes its taming
@@ -528,5 +754,128 @@ mod tests {
         assert!(!ages_on_food(&tadpole, "minecraft:wheat"), "not frog food");
         tadpole.extra.age_locked = true;
         assert!(!ages_on_food(&tadpole, "minecraft:slime_ball"), "locked");
+    }
+
+    /// `Pig` / `Strider.mobInteract` (#23111): an occupied mount (by local
+    /// player, another player from `SetPassengers` / `extra.rider`, or a live
+    /// mob passenger) refuses another rider while still allowing saddling on
+    /// an unsaddled adult.
+    #[test]
+    fn occupied_pig_and_strider_refuse_second_rider_but_allow_saddling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("entity-types.json"),
+            r#"{"minecraft:pig":{},"minecraft:strider":{}}"#,
+        )
+        .unwrap();
+        let catalog = horizon_world::attributes::entity::Catalog::from_json(&serde_json::json!({
+            "data_version": horizon_world::DATA_VERSION, "attributes": [], "entities": {}
+        }))
+        .unwrap();
+        let mut types =
+            horizon_client::mobs::MobTypes::load_for_server(dir.path(), &catalog).unwrap();
+        let pig_kind = Arc::new(types.types.remove("minecraft:pig").unwrap());
+        let strider_kind = Arc::new(types.types.remove("minecraft:strider").unwrap());
+
+        for (mount_id, kind) in [(10, pig_kind.clone()), (11, strider_kind)] {
+            let mount = Mob::new(mount_id, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
+            let no_vehicles = std::iter::empty::<u32>();
+
+            // Unoccupied saddled mount accepts boarding when not sneaking.
+            assert!(!mob_has_remote_passenger(
+                mount.id,
+                None,
+                None,
+                no_vehicles.clone(),
+                std::slice::from_ref(&mount)
+            ));
+            assert!(steerable_takes(false, true, false, false, ""));
+            assert!(
+                !steerable_takes(false, true, false, true, ""),
+                "sneaking passes"
+            );
+
+            // Occupied by another player via recorded rider (`m.extra.rider`).
+            assert!(mob_has_remote_passenger(
+                mount.id,
+                None,
+                Some(99),
+                no_vehicles.clone(),
+                std::slice::from_ref(&mount)
+            ));
+            // Occupied by another player via `SetPassengers` (`passenger_vehicles`).
+            assert!(mob_has_remote_passenger(
+                mount.id,
+                None,
+                None,
+                [mount.id],
+                std::slice::from_ref(&mount)
+            ));
+            // Occupied by local player (`self.riding`).
+            assert!(mob_has_remote_passenger(
+                mount.id,
+                Some(mount.id),
+                None,
+                no_vehicles.clone(),
+                std::slice::from_ref(&mount)
+            ));
+
+            // Occupied by a live mob passenger; a dead or removed mob does not occupy it.
+            let mut rider_mob = Mob::new(
+                mount_id + 100,
+                pig_kind.clone(),
+                horizon_core::geometry::Vec3::ZERO,
+                0.0,
+            );
+            rider_mob.extra.mount = Some(mount.id);
+            assert!(mob_has_remote_passenger(
+                mount.id,
+                None,
+                None,
+                no_vehicles.clone(),
+                &[mount.clone(), rider_mob.clone()]
+            ));
+            rider_mob.removed = true;
+            assert!(!mob_has_remote_passenger(
+                mount.id,
+                None,
+                None,
+                no_vehicles.clone(),
+                &[mount.clone(), rider_mob]
+            ));
+
+            // Occupied saddled mount refuses another rider and refuses another saddle.
+            assert!(!steerable_takes(false, true, true, false, ""));
+            assert!(!steerable_takes(
+                false,
+                true,
+                true,
+                false,
+                "minecraft:saddle"
+            ));
+
+            // Occupied unsaddled adult still takes a saddle (even while sneaking); baby does not.
+            assert!(steerable_takes(
+                false,
+                false,
+                true,
+                false,
+                "minecraft:saddle"
+            ));
+            assert!(steerable_takes(
+                false,
+                false,
+                true,
+                true,
+                "minecraft:saddle"
+            ));
+            assert!(!steerable_takes(
+                true,
+                false,
+                true,
+                false,
+                "minecraft:saddle"
+            ));
+        }
     }
 }

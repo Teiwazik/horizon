@@ -41,7 +41,9 @@ class RunTestBinariesTests(unittest.TestCase):
         ])
         binaries = runner.test_binaries(messages)
         self.assertEqual([b["executable"] for b in binaries], ["/t/a"])
-        self.assertEqual(binaries[0]["cwd"], "/repo/crates/horizon-world")
+        expected_cwd = str(Path("/repo/crates/horizon-world"))
+        self.assertEqual(binaries[0]["cwd"], expected_cwd)
+        self.assertEqual(binaries[0]["env"]["CARGO_MANIFEST_DIR"], expected_cwd)
         self.assertEqual(binaries[0]["env"]["CARGO_PKG_NAME"], "horizon-world")
         self.assertEqual(binaries[0]["env"]["CARGO_CRATE_NAME"], "horizon_world")
 
@@ -64,7 +66,7 @@ class RunTestBinariesTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "requires a POSIX shell")
     def test_every_binary_runs_and_each_failure_is_listed_at_the_end(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()  # the binary's $PWD is resolved (macOS: /var is /private/var)
             package = root / "crates/horizon-world"
             package.mkdir(parents=True)
             passing, failing, unstartable = root / "passing", root / "failing", root / "unstartable"

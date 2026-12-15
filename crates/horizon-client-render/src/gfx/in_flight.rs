@@ -1,7 +1,16 @@
 //! Frames in flight: the readbacks a submission starts, landing frames the submit thread
-//! submitted, keeping offscreen frames at most two ahead of the GPU, and a screenshot's copy.
+//! submitted, keeping frames no swapchain paces at most two ahead of the GPU, and a
+//! screenshot's copy.
 
 use super::{Renderer, ScreenshotRequest, copy_frame, submit};
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // `surface` is declared before `queue` in `Renderer`: drain any in-flight
+        // submission/present on the submit thread before `surface` destroys the swapchain.
+        self.queue.wait();
+    }
+}
 
 impl Renderer {
     /// The frame's readbacks to start right after its submission (on the submit thread when
@@ -37,10 +46,11 @@ impl Renderer {
     pub fn stats_lag(&self) -> u64 {
         self.frame_serial - self.stats_frame
     }
-    /// Take in the frame the submit thread submitted: start its readbacks and, offscreen,
-    /// keep at most two frames ahead of the GPU, as a frame submitted in place does.
+    /// Take in the frame the submit thread submitted: start its readbacks and, when no
+    /// swapchain paces it, keep at most two frames ahead of the GPU, as a frame submitted
+    /// in place does.
     pub(super) fn land_frame(&mut self) {
-        let Some(offscreen) = self.deferred.take() else {
+        let Some(unpaced) = self.deferred.take() else {
             return;
         };
         let submission = self.queue.landed();
@@ -52,7 +62,7 @@ impl Renderer {
         if let Some(timer) = &mut self.own_timing {
             timer.submitted(&self.queue);
         }
-        if offscreen && let Some(submission) = submission {
+        if unpaced && let Some(submission) = submission {
             self.in_flight.push_back(submission);
             if !self.paced_elsewhere {
                 self.wait_frames();
@@ -70,6 +80,12 @@ impl Renderer {
     /// turn before; this is the turn's own.)
     pub fn wait_submissions(&mut self) {
         self.queue.wait();
+    }
+    /// Frames presented without VSync: no swapchain pacing holds them back (the swapchain
+    /// keeps more images only for direct scanout, `output_apply::frame_latency`), so
+    /// `wait_frames` keeps at most two on the GPU here.
+    pub(super) fn unpaced(&self) -> bool {
+        self.config.present_mode != wgpu::PresentMode::Fifo
     }
     pub(super) fn wait_frames(&mut self) {
         while self.in_flight.len() > 2 {

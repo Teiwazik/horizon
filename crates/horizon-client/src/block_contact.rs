@@ -42,6 +42,82 @@ pub enum InsideShape {
     Empty,
 }
 
+/// `BlockBehaviour.getEntityInsideCollisionShape` for the blocks that override
+/// it, the whole block (`Shapes.block()`) for every other: powder snow's own
+/// collision shape (empty, so the whole block, unless the entity falls faster
+/// than 2.5 blocks, when it is the 0.9-high falling shape), the cauldrons'
+/// filled shape (their wall `SHAPE` with the content column on top), and the
+/// tripwire and end portal shapes. `fall_distance` is the walking entity's,
+/// read as vanilla reads `entity.fallDistance`.
+pub fn entity_inside_shape(
+    name: &str,
+    properties: &horizon_world::block_state_properties::BlockProperties,
+    fall_distance: f64,
+    at: BlockPos,
+) -> InsideShape {
+    use horizon_core::geometry::{Aabb, Vec3};
+    let off = Vec3::new(f64::from(at.x), f64::from(at.y), f64::from(at.z));
+    // A block-local box in pixels, moved to `at`.
+    let px = |x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64| {
+        Aabb::new(
+            Vec3::new(x0 / 16.0, y0 / 16.0, z0 / 16.0).add_vector(off),
+            Vec3::new(x1 / 16.0, y1 / 16.0, z1 / 16.0).add_vector(off),
+        )
+    };
+    match name {
+        "minecraft:powder_snow" if fall_distance > 2.5 => InsideShape::Boxes(vec![Aabb::new(
+            Vec3::new(0.0, 0.0, 0.0).add_vector(off),
+            Vec3::new(1.0, f64::from(0.9_f32), 1.0).add_vector(off),
+        )]),
+        "minecraft:lava_cauldron" => InsideShape::Boxes(cauldron_filled_shape(15.0, &px)),
+        "minecraft:water_cauldron" | "minecraft:powder_snow_cauldron" => {
+            let level = properties
+                .get("level")
+                .and_then(|level| level.parse::<f64>().ok())
+                .unwrap_or(1.0);
+            InsideShape::Boxes(cauldron_filled_shape(6.0 + 3.0 * level, &px))
+        }
+        "minecraft:tripwire" => {
+            let attached = properties.get("attached").is_some_and(|v| v == "true");
+            if attached {
+                InsideShape::Boxes(vec![px(0.0, 1.0, 0.0, 16.0, 2.5, 16.0)])
+            } else {
+                InsideShape::Boxes(vec![px(0.0, 0.0, 0.0, 16.0, 8.0, 16.0)])
+            }
+        }
+        "minecraft:end_portal" => InsideShape::Boxes(vec![px(0.0, 6.0, 0.0, 16.0, 12.0, 16.0)]),
+        _ => InsideShape::Full,
+    }
+}
+
+/// `AbstractCauldronBlock.SHAPE` (the block minus its legs, bottom panel and
+/// inside column) with the content column `Block.column(12, 4, top)` on top,
+/// `top` in pixels.
+fn cauldron_filled_shape(
+    top: f64,
+    px: &dyn Fn(f64, f64, f64, f64, f64, f64) -> horizon_core::geometry::Aabb,
+) -> Vec<horizon_core::geometry::Aabb> {
+    vec![
+        // The slab the walls and legs stand on, and the four walls.
+        px(0.0, 3.0, 0.0, 16.0, 4.0, 16.0),
+        px(0.0, 4.0, 0.0, 2.0, 16.0, 16.0),
+        px(14.0, 4.0, 0.0, 16.0, 16.0, 16.0),
+        px(2.0, 4.0, 0.0, 14.0, 16.0, 2.0),
+        px(2.0, 4.0, 14.0, 14.0, 16.0, 16.0),
+        // The legs the bottom cut leaves at the corners.
+        px(0.0, 0.0, 0.0, 4.0, 3.0, 2.0),
+        px(12.0, 0.0, 0.0, 16.0, 3.0, 2.0),
+        px(0.0, 0.0, 14.0, 4.0, 3.0, 16.0),
+        px(12.0, 0.0, 14.0, 16.0, 3.0, 16.0),
+        px(0.0, 0.0, 2.0, 2.0, 3.0, 4.0),
+        px(0.0, 0.0, 12.0, 2.0, 3.0, 14.0),
+        px(14.0, 0.0, 2.0, 16.0, 3.0, 4.0),
+        px(14.0, 0.0, 12.0, 16.0, 3.0, 14.0),
+        // The content.
+        px(2.0, 4.0, 2.0, 14.0, top, 14.0),
+    ]
+}
+
 /// One entity kind's view of `Entity.checkInsideBlocks`: what the walk needs from the
 /// kind, and the kind's own `entityInside` moments, engine blocks and fluid, which run
 /// mid-walk where vanilla runs them and queue into the shared collector.
@@ -85,31 +161,191 @@ pub trait InsideWalk {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
+    /// What the blocks this walk reads (`block`, `is_air`) are made of right now: the
+    /// identity of the block table and the chunk map's `touch_cursor` (no column handed out mutably, inserted or
+    /// removed while it is the same). Two looks with the same stamp read the same blocks. None: the walk keeps and
+    /// shares nothing (the default).
+    fn world_stamp(&self) -> Option<(usize, (u64, u64))> {
+        None
+    }
 }
 
-/// `Entity.checkInsideBlocks(from, to, …)`: the blocks the box at `to` sweeps through
-/// from `from`, in the walk's order, each visited once, stopping when the entity dies
-/// or the iteration budget runs out. Returns the iterations used plus one. Air is
-/// passed over; a block is inside when its shape is the whole block, the move sweeps
-/// its boxes, or its fluid collides, and the step advances before the block's
-/// `entityInside` and again before the fluid's, as vanilla does.
-pub fn sweep_inside_blocks<W: InsideWalk>(
-    walk: &mut W,
+/// The cells one [`sweep_inside_blocks`] call found: the non-air blocks the box swept
+/// through, each with the iteration it was reached at, and the iterations used. Working them out reads the blocks
+/// and whether the entity is alive and nothing else, and changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Collected {
+    pub iterations: i32,
+    pub hits: Vec<(i32, BlockPos, BlockStateId)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The sweep calls of this thread that took cells an earlier sweep kept.
+    pub static REPLAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// One [`Collected`] kept with everything it was worked out from: the call's own
+/// arguments, the box swept, whether the entity was alive, and what the world was made of ([`InsideWalk::world_stamp`]).
+#[derive(Clone, Debug)]
+pub struct KeptWalk {
     from: horizon_core::geometry::Vec3,
     to: horizon_core::geometry::Vec3,
-    visited: &mut crate::fast_hash::FxHashSet<i64>,
-    effects: &mut mod_api::InsideEffects,
     max_iterations: i32,
-) -> Result<i32, W::Error> {
-    let deflated = walk
-        .bounds_at(to)
-        .deflate(horizon_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
-    // Mth.square(0.9999900000002526): a long move counts every block it crosses as
-    // precise.
-    let far = 0.999_990_000_000_252_6_f64;
-    let moved_far = from.distance_squared(to) > far * far;
+    deflated: horizon_core::geometry::Aabb,
+    stamp: (usize, (u64, u64)),
+    alive: bool,
+    found: Collected,
+}
+
+/// What a sweep does with the cells it finds: nothing special (`Off`, the walk as it
+/// was), keeps each call's cells (`Record`), or takes them from the calls an earlier sweep of the same moves kept
+/// (`Replay`) while what they were worked out from is the same. The server's player sweeps the same moves twice in
+/// a tick (`server_stuck_in_blocks`, `server_block_damage`).
+pub enum Share<'a> {
+    Off,
+    Record(&'a mut Vec<KeptWalk>),
+    Replay {
+        kept: &'a mut Vec<KeptWalk>,
+        next: usize,
+    },
+}
+
+impl KeptWalk {
+    /// The call found no block to be inside of, with its entity alive: every cell it
+    /// visited was air.
+    pub fn found_nothing(&self) -> bool {
+        self.alive && self.found.hits.is_empty()
+    }
+}
+
+/// Whether sweeping `movements` finds no block to be inside of (what
+/// [`sweep_movements`] would visit, without visiting): the check a debug build runs on every sweep left out.
+pub fn finds_nothing<W: InsideWalk>(
+    walk: &W,
+    movements: &[horizon_world::entity_move::MovementRecord],
+) -> bool {
+    movements.iter().all(|movement| {
+        let mut nothing = true;
+        let _ = sweep_movement_segments::<()>(*movement, |from, to, budget| {
+            let deflated = walk
+                .bounds_at(to)
+                .deflate(horizon_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
+            let found = collect_inside_blocks(walk, from, to, deflated, budget);
+            nothing &= found.hits.is_empty();
+            Ok(found.iterations + 1)
+        });
+        nothing
+    })
+}
+
+/// The bits of a box's corners, for [`QuietBox`].
+pub fn bounds_bits(b: horizon_core::geometry::Aabb) -> [u64; 6] {
+    let (lo, hi) = (b.min_position(), b.max_position());
+    [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z].map(f64::to_bits)
+}
+
+/// "Nothing to be inside of around this box": a body that stands where it stood, in
+/// a box whose blocks were not written, sweeps the same cells of air the tick before. Kept for the box `bounds` of
+/// a body that did not move, after a sweep of its standstill found no block at all (every cell it read was air),
+/// with the sections of the cells one block around the box (`BoxMemo`: as the chunk map and their write counts
+/// say). While the box is the same and no block of those cells may have changed, [`sweep_movements`] of its still
+/// move would read the same cells (the cells the deflated box reaches lie in them) and find air again, so it is left
+/// out.
+#[derive(Clone, Debug)]
+pub struct QuietBox {
+    bounds: [u64; 6],
+    memo: crate::lan::box_memo::BoxMemo,
+}
+
+impl QuietBox {
+    /// What a sweep of a body whose box is `bounds`, standing at `key` (its position's bits), found: nothing but
+    /// air in the cells around the box now. None when the box is not finite or reaches too many sections.
+    pub fn learn(
+        world: &crate::world::World,
+        bounds: horizon_core::geometry::Aabb,
+        key: [u64; 3],
+        facts: (usize, usize),
+    ) -> Option<Self> {
+        let (lo, hi) = (bounds.min_position(), bounds.max_position());
+        let near = |v: f64| v.is_finite() && v.abs() < 1.0e9;
+        if ![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z].into_iter().all(near) {
+            return None;
+        }
+        let cell = |v: f64, margin: i32| v.floor() as i32 + margin;
+        let memo = crate::lan::box_memo::BoxMemo::keep(
+            world,
+            key,
+            facts,
+            [cell(lo.x, -1), cell(lo.y, -1), cell(lo.z, -1)],
+            [cell(hi.x, 1), cell(hi.y, 1), cell(hi.z, 1)],
+        )?;
+        Some(Self {
+            bounds: bounds_bits(bounds),
+            memo,
+        })
+    }
+
+    /// Whether the answer holds for a body whose box is `bounds` at `key`: the same box, the same block table, and
+    /// no block of the cells written since.
+    pub fn holds(
+        &mut self,
+        world: &crate::world::World,
+        bounds: horizon_core::geometry::Aabb,
+        key: [u64; 3],
+        facts: (usize, usize),
+    ) -> bool {
+        self.bounds == bounds_bits(bounds) && self.memo.holds(world, key, facts)
+    }
+}
+
+thread_local! {
+    static INSIDE_HITS_POOL: std::cell::RefCell<Vec<Vec<(i32, BlockPos, BlockStateId)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct PooledHits(Vec<(i32, BlockPos, BlockStateId)>);
+
+impl PooledHits {
+    fn take() -> Self {
+        let mut hits = INSIDE_HITS_POOL.with(|pool| {
+            pool.try_borrow_mut()
+                .ok()
+                .and_then(|mut p| p.pop())
+                .unwrap_or_default()
+        });
+        hits.clear();
+        Self(hits)
+    }
+}
+
+impl Drop for PooledHits {
+    fn drop(&mut self) {
+        let mut hits = std::mem::take(&mut self.0);
+        hits.clear();
+        if hits.capacity() > 0 && hits.capacity() <= 1024 {
+            INSIDE_HITS_POOL.with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut()
+                    && p.len() < 4
+                {
+                    p.push(hits);
+                }
+            });
+        }
+    }
+}
+
+/// The cells of the box `deflated` swept from `from` to `to` (the collecting half of `Entity.checkInsideBlocks`).
+fn collect_inside_blocks_into<W: InsideWalk>(
+    walk: &W,
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    deflated: horizon_core::geometry::Aabb,
+    max_iterations: i32,
+    hits: &mut Vec<(i32, BlockPos, BlockStateId)>,
+) -> i32 {
+    hits.clear();
     let mut iterations = 0;
-    let mut hits: Vec<(i32, BlockPos, BlockStateId)> = Vec::new();
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         from,
         to,
@@ -127,7 +363,140 @@ pub fn sweep_inside_blocks<W: InsideWalk>(
             true
         },
     );
-    for (step, p, state) in hits {
+    iterations
+}
+
+fn collect_inside_blocks<W: InsideWalk>(
+    walk: &W,
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    deflated: horizon_core::geometry::Aabb,
+    max_iterations: i32,
+) -> Collected {
+    let mut hits = Vec::new();
+    let iterations =
+        collect_inside_blocks_into(walk, from, to, deflated, max_iterations, &mut hits);
+    Collected { iterations, hits }
+}
+
+/// `Entity.checkInsideBlocks(from, to, …)`: the blocks the box at `to` sweeps through
+/// from `from`, in the walk's order, each visited once, stopping when the entity dies
+/// or the iteration budget runs out. Returns the iterations used plus one. Air is
+/// passed over; a block is inside when its shape is the whole block, the move sweeps
+/// its boxes, or its fluid collides, and the step advances before the block's
+/// `entityInside` and again before the fluid's, as vanilla does.
+pub fn sweep_inside_blocks<W: InsideWalk>(
+    walk: &mut W,
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    effects: &mut mod_api::InsideEffects,
+    max_iterations: i32,
+) -> Result<i32, W::Error> {
+    sweep_inside_blocks_shared(
+        walk,
+        from,
+        to,
+        visited,
+        effects,
+        max_iterations,
+        &mut Share::Off,
+    )
+}
+
+/// [`sweep_inside_blocks`] with its cells kept or taken from an earlier sweep (`share`).
+pub fn sweep_inside_blocks_shared<W: InsideWalk>(
+    walk: &mut W,
+    from: horizon_core::geometry::Vec3,
+    to: horizon_core::geometry::Vec3,
+    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    effects: &mut mod_api::InsideEffects,
+    max_iterations: i32,
+    share: &mut Share<'_>,
+) -> Result<i32, W::Error> {
+    let deflated = walk
+        .bounds_at(to)
+        .deflate(horizon_core::geometry::Vec3::new(1.0e-5, 1.0e-5, 1.0e-5));
+    // Mth.square(0.9999900000002526): a long move counts every block it crosses as
+    // precise.
+    let far = 0.999_990_000_000_252_6_f64;
+    let moved_far = from.distance_squared(to) > far * far;
+    let mut pooled = PooledHits::take();
+    let iterations = match share {
+        Share::Off => {
+            collect_inside_blocks_into(&*walk, from, to, deflated, max_iterations, &mut pooled.0)
+        }
+        Share::Record(kept) => {
+            let found = collect_inside_blocks(&*walk, from, to, deflated, max_iterations);
+            if let Some(stamp) = walk.world_stamp() {
+                kept.push(KeptWalk {
+                    from,
+                    to,
+                    max_iterations,
+                    deflated,
+                    stamp,
+                    alive: walk.is_alive(),
+                    found: found.clone(),
+                });
+            }
+            pooled.0 = found.hits;
+            found.iterations
+        }
+        Share::Replay { kept, next } => {
+            let at = *next;
+            *next += 1;
+            let alive = walk.is_alive();
+            // Only a call kept with the same arguments, box and world is taken: a walk that was alive then and
+            // is dead now finds nothing (the first cell stops it), one that was dead then is worked out again.
+            let stamp = walk.world_stamp();
+            let same = match stamp {
+                Some(stamp) => kept.get_mut(at).filter(|k| {
+                    k.stamp == stamp
+                        && k.max_iterations == max_iterations
+                        && k.from == from
+                        && k.to == to
+                        && k.deflated == deflated
+                        && k.alive
+                }),
+                None => None,
+            };
+            match same {
+                Some(k) => {
+                    #[cfg(test)]
+                    REPLAYED.set(REPLAYED.get() + 1);
+                    let found = if alive {
+                        Collected {
+                            iterations: k.found.iterations,
+                            hits: std::mem::take(&mut k.found.hits),
+                        }
+                    } else {
+                        Collected {
+                            iterations: 0,
+                            hits: Vec::new(),
+                        }
+                    };
+                    // The old way works the same cells out again: a debug build checks both agree.
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(
+                        found,
+                        collect_inside_blocks(&*walk, from, to, deflated, max_iterations),
+                        "the shared inside walk disagrees with a new one"
+                    );
+                    pooled.0 = found.hits;
+                    found.iterations
+                }
+                None => collect_inside_blocks_into(
+                    &*walk,
+                    from,
+                    to,
+                    deflated,
+                    max_iterations,
+                    &mut pooled.0,
+                ),
+            }
+        }
+    };
+    for &(step, p, state) in &pooled.0 {
         let shape = walk.inside_shape(state, p);
         let inside_block = match shape {
             InsideShape::Full => true,
@@ -164,9 +533,21 @@ pub fn sweep_movements<W: InsideWalk>(
     visited: &mut crate::fast_hash::FxHashSet<i64>,
     effects: &mut mod_api::InsideEffects,
 ) -> Result<(), W::Error> {
+    sweep_movements_shared(walk, movements, visited, effects, &mut Share::Off)
+}
+
+/// [`sweep_movements`] with each call's cells kept or taken from an earlier sweep
+/// (`share`; `Share::Off` is the plain sweep).
+pub fn sweep_movements_shared<W: InsideWalk>(
+    walk: &mut W,
+    movements: &[horizon_world::entity_move::MovementRecord],
+    visited: &mut crate::fast_hash::FxHashSet<i64>,
+    effects: &mut mod_api::InsideEffects,
+    share: &mut Share<'_>,
+) -> Result<(), W::Error> {
     for movement in movements {
         sweep_movement_segments(*movement, |from, to, budget| {
-            sweep_inside_blocks(walk, from, to, visited, effects, budget)
+            sweep_inside_blocks_shared(walk, from, to, visited, effects, budget, share)
         })?;
     }
     Ok(())
@@ -188,7 +569,7 @@ pub fn sweep_movement_segments<E>(
     let mut budget = 16;
     match movement.original {
         Some(original) if delta.length_squared() > 0.0 => {
-            for axis in Axis::step_order(original) {
+            for axis in original.step_order() {
                 let step = delta.component(axis);
                 if step != 0.0 {
                     let to = from.relative(
@@ -244,11 +625,9 @@ pub struct Hooks {
     pub inside_fire: fn(
         &mut DamageLevel<'_>,
         &'static str,
-        i32,
-        &str,
-        BlockStateId,
-        BlockPos,
+        Contact<'_>,
         bool,
+        &mod_api::SweptEntity,
         &mut mod_api::InsideEffects,
         &mut Vec<InsideWrite>,
     ),
@@ -303,21 +682,36 @@ pub struct MinecartPass {
     pub position: BlockPos,
 }
 
+#[derive(Clone, Copy)]
+enum LevelScope {
+    Server(&'static str),
+    Client(&'static str),
+}
+
 thread_local! {
-    static LEVEL: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static LEVEL: Cell<Option<LevelScope>> = const { Cell::new(None) };
     static PENDING: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Scope authority to this thread and restore it even on an error or panic.
 /// Nested guest actions may temporarily enter a different dimension.
 pub fn in_level<R>(dimension: Option<&'static str>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<&'static str>);
+    in_scope(dimension.map(LevelScope::Server), f)
+}
+
+/// Scope the local player's inside walk without authorizing server contacts.
+pub fn in_client_level<R>(dimension: &'static str, f: impl FnOnce() -> R) -> R {
+    in_scope(Some(LevelScope::Client(dimension)), f)
+}
+
+fn in_scope<R>(level: Option<LevelScope>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<LevelScope>);
     impl Drop for Restore {
         fn drop(&mut self) {
             LEVEL.set(self.0);
         }
     }
-    let _restore = Restore(LEVEL.replace(dimension));
+    let _restore = Restore(LEVEL.replace(level));
     f()
 }
 
@@ -326,17 +720,27 @@ pub fn step_on(block: &str, contact: Contact<'_>) {
     if block.starts_with("minecraft:") {
         return;
     }
-    if let Some(dimension) = LEVEL.get()
+    if let Some(dimension) = current_level()
         && let Some(hooks) = HOOKS.get()
     {
         (hooks.step_on)(dimension, contact);
     }
 }
 
-/// The dimension the current thread's contacts answer in, as `inside` and the
-/// landing routes read it: the server's tick set it around the entity passes.
+/// The authoritative dimension of the current thread's server contacts.
 pub fn current_level() -> Option<&'static str> {
-    LEVEL.get()
+    match LEVEL.get() {
+        Some(LevelScope::Server(dimension)) => Some(dimension),
+        _ => None,
+    }
+}
+
+/// The player's inside walk runs on both sides, unlike other contact hooks.
+pub(crate) fn inside_level() -> Option<(&'static str, bool)> {
+    match LEVEL.get()? {
+        LevelScope::Server(dimension) => Some((dimension, false)),
+        LevelScope::Client(dimension) => Some((dimension, true)),
+    }
 }
 
 /// Whether a part of the block `state` answers `fall_on`.
@@ -349,7 +753,7 @@ pub fn fall_listens(state: BlockStateId) -> bool {
 /// ignored and a negative one is zero. The writes the part asked for are kept until the
 /// entity's batch ends. Nothing runs off the server or without a part.
 pub fn fall(level: &mut DamageLevel<'_>, contact: Contact<'_>, distance: f64, damage: f32) -> f32 {
-    let (Some(dimension), Some(hooks)) = (LEVEL.get(), HOOKS.get()) else {
+    let (Some(dimension), Some(hooks)) = (current_level(), HOOKS.get()) else {
         return damage;
     };
     if !(hooks.fall_listens)(contact.state) {
@@ -398,7 +802,7 @@ pub fn bounce(
     fall_distance: f64,
     movement: horizon_core::geometry::Vec3,
 ) -> horizon_core::geometry::Vec3 {
-    let (Some(dimension), Some(hooks)) = (LEVEL.get(), HOOKS.get()) else {
+    let (Some(dimension), Some(hooks)) = (current_level(), HOOKS.get()) else {
         return movement;
     };
     if !(hooks.bounce_listens)(contact.state) {
@@ -463,7 +867,7 @@ pub fn inside_written(state: BlockStateId, position: BlockPos, writes: Vec<Insid
 /// Note a minecart on the rail `state` at `position`, if a part there listens; a world
 /// without such a part pays one test per rail step.
 pub fn minecart_pass(entity: i32, state: BlockStateId, position: BlockPos) {
-    if LEVEL.get().is_some() && HOOKS.get().is_some_and(|hooks| (hooks.pass_listens)(state)) {
+    if current_level().is_some() && HOOKS.get().is_some_and(|hooks| (hooks.pass_listens)(state)) {
         PENDING.with_borrow_mut(|pending| {
             pending.push(Pending::MinecartPass(MinecartPass {
                 entity,
@@ -518,6 +922,70 @@ mod tests {
         ));
     }
 
+    /// `getEntityInsideCollisionShape`: powder snow is the whole block until
+    /// the entity falls faster than 2.5, then the 0.9-high falling shape; the
+    /// cauldrons' content top follows their level; tripwire and end portal
+    /// keep their thin shapes; everything else is the whole block.
+    #[test]
+    fn inside_shapes_follow_the_block_overrides() {
+        use horizon_world::block_state_properties::BlockProperties;
+        let at = BlockPos::new(3, 64, -2);
+        let empty = BlockProperties::default();
+        assert_eq!(
+            entity_inside_shape("minecraft:powder_snow", &empty, 2.5, at),
+            InsideShape::Full
+        );
+        let falling = entity_inside_shape("minecraft:powder_snow", &empty, 2.6, at);
+        let InsideShape::Boxes(boxes) = &falling else {
+            panic!("falling powder snow keeps its shape");
+        };
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].min_position().y, 64.0);
+        assert_eq!(boxes[0].max_position().y, 64.0 + f64::from(0.9_f32));
+        assert_eq!(boxes[0].min_position().x, 3.0);
+        assert_eq!(boxes[0].max_position().z, -1.0);
+
+        let mut level3 = BlockProperties::new();
+        level3.insert("level".into(), "3".into());
+        let InsideShape::Boxes(water) =
+            entity_inside_shape("minecraft:water_cauldron", &level3, 0.0, at)
+        else {
+            panic!("a layered cauldron keeps its shape");
+        };
+        // Content top at level 3: (6 + 3*3) / 16 above the block's base.
+        assert!(
+            water
+                .iter()
+                .any(|b| b.max_position().y == 64.0 + 15.0 / 16.0
+                    && b.min_position().x == 3.0 + 2.0 / 16.0)
+        );
+
+        let mut attached = BlockProperties::new();
+        attached.insert("attached".into(), "true".into());
+        let InsideShape::Boxes(wire) =
+            entity_inside_shape("minecraft:tripwire", &attached, 0.0, at)
+        else {
+            panic!("a tripwire keeps its shape");
+        };
+        assert_eq!(
+            wire[0].max_position().y - wire[0].min_position().y,
+            1.5 / 16.0
+        );
+        let InsideShape::Boxes(loose) = entity_inside_shape("minecraft:tripwire", &empty, 0.0, at)
+        else {
+            panic!("a loose tripwire keeps its shape");
+        };
+        assert_eq!(
+            loose[0].max_position().y - loose[0].min_position().y,
+            8.0 / 16.0
+        );
+
+        assert_eq!(
+            entity_inside_shape("minecraft:stone", &empty, 9.0, at),
+            InsideShape::Full
+        );
+    }
+
     /// A fall answer is clamped at zero and a non-finite one ignored; a bounce answer is
     /// used unless one component is non-finite.
     #[test]
@@ -545,10 +1013,13 @@ mod tests {
         fluid: std::collections::HashSet<[i32; 3]>,
         alive: bool,
         visits: Vec<(i32, [i32; 3], &'static str)>,
+        /// How many blocks were written: the grid's `world_stamp`.
+        writes: u64,
     }
     const STONE: BlockStateId = BlockStateId(1);
     impl Grid {
         fn cell(&mut self, at: [i32; 3], shape: InsideShape, fluid: bool) -> &mut Self {
+            self.writes += 1;
             self.blocks.insert(at, (STONE, shape, fluid));
             if fluid {
                 self.fluid.insert(at);
@@ -566,6 +1037,9 @@ mod tests {
         }
         fn is_alive(&self) -> bool {
             self.alive
+        }
+        fn world_stamp(&self) -> Option<(usize, (u64, u64))> {
+            Some((1, (7, self.writes)))
         }
         fn block(&self, at: BlockPos) -> BlockStateId {
             self.blocks
@@ -788,5 +1262,218 @@ mod tests {
                 .any(|&(_, p, _)| (16..20).contains(&p[0])),
             "nothing between the budget and the target is visited"
         );
+    }
+
+    fn walk_shared(
+        grid: &mut Grid,
+        movements: &[horizon_world::entity_move::MovementRecord],
+        share: &mut super::Share<'_>,
+    ) {
+        let mut visited = crate::fast_hash::FxHashSet::default();
+        super::sweep_movements_shared(
+            grid,
+            movements,
+            &mut visited,
+            &mut Default::default(),
+            share,
+        )
+        .unwrap();
+    }
+
+    /// A grid with stone, a slab-like shape, a fluid and a column of blocks the walk crosses on a straight move, and
+    /// the moves over it: an axis original and a plain one.
+    fn shared_fixture() -> (Grid, Vec<horizon_world::entity_move::MovementRecord>) {
+        let mut grid = Grid {
+            alive: true,
+            ..Grid::default()
+        };
+        for x in 1..=3 {
+            grid.cell([x, 64, 1], InsideShape::Full, false);
+        }
+        grid.cell([2, 65, 1], InsideShape::Full, true);
+        grid.cell([1, 66, 2], InsideShape::Empty, false);
+        let moves = vec![
+            horizon_world::entity_move::MovementRecord {
+                from: horizon_core::geometry::Vec3::new(1.5, 64.5, 1.5),
+                to: horizon_core::geometry::Vec3::new(1.5, 66.5, 2.5),
+                original: Some(horizon_core::geometry::Vec3::new(0.0, 2.0, 1.0)),
+            },
+            horizon_world::entity_move::MovementRecord {
+                from: horizon_core::geometry::Vec3::new(0.5, 64.0, 1.5),
+                to: horizon_core::geometry::Vec3::new(3.5, 64.0, 1.5),
+                original: None,
+            },
+        ];
+        (grid, moves)
+    }
+
+    /// A sweep that takes the cells an earlier sweep of the same moves kept visits
+    /// exactly what a new sweep visits, in the same order with the same steps.
+    #[test]
+    fn a_replayed_sweep_visits_what_a_new_one_visits() {
+        let (mut plain, moves) = shared_fixture();
+        walk(&mut plain, &moves);
+        assert!(!plain.visits.is_empty());
+        let (mut shared, moves) = shared_fixture();
+        let mut kept = Vec::new();
+        walk_shared(&mut shared, &moves, &mut super::Share::Record(&mut kept));
+        assert_eq!(shared.visits, plain.visits, "recording changes nothing");
+        assert_eq!(
+            kept.len(),
+            3,
+            "one kept call for each of the two axis steps and for the plain move"
+        );
+        shared.visits.clear();
+        walk_shared(
+            &mut shared,
+            &moves,
+            &mut super::Share::Replay {
+                kept: &mut kept,
+                next: 0,
+            },
+        );
+        assert_eq!(shared.visits, plain.visits, "replaying visits the same");
+    }
+
+    /// Whatever the replayed cells were worked out from changing means they are not
+    /// taken: a block written between the sweeps, moves that are not the kept ones, an entity that died.
+    #[test]
+    fn a_replay_works_the_cells_out_again_when_what_they_came_from_changed() {
+        // A block written (the grid's stamp moved): the new block is visited.
+        let (mut grid, moves) = shared_fixture();
+        let mut kept = Vec::new();
+        walk_shared(&mut grid, &moves, &mut super::Share::Record(&mut kept));
+        grid.cell([3, 65, 1], InsideShape::Full, false);
+        grid.visits.clear();
+        walk_shared(
+            &mut grid,
+            &moves,
+            &mut super::Share::Replay {
+                kept: &mut kept,
+                next: 0,
+            },
+        );
+        let (mut reference, _) = shared_fixture();
+        reference.cell([3, 65, 1], InsideShape::Full, false);
+        walk(&mut reference, &moves);
+        assert_eq!(grid.visits, reference.visits, "a write is seen");
+        // Other moves than the kept ones.
+        let (mut grid, moves) = shared_fixture();
+        let mut kept = Vec::new();
+        walk_shared(&mut grid, &moves, &mut super::Share::Record(&mut kept));
+        let other = &moves[1..];
+        grid.visits.clear();
+        walk_shared(
+            &mut grid,
+            other,
+            &mut super::Share::Replay {
+                kept: &mut kept,
+                next: 0,
+            },
+        );
+        let (mut reference, _) = shared_fixture();
+        walk(&mut reference, other);
+        assert_eq!(grid.visits, reference.visits, "other moves are swept anew");
+        // Alive when kept, dead at the replay: nothing is visited, as a new sweep finds.
+        let (mut grid, moves) = shared_fixture();
+        let mut kept = Vec::new();
+        walk_shared(&mut grid, &moves, &mut super::Share::Record(&mut kept));
+        grid.alive = false;
+        grid.visits.clear();
+        walk_shared(
+            &mut grid,
+            &moves,
+            &mut super::Share::Replay {
+                kept: &mut kept,
+                next: 0,
+            },
+        );
+        assert!(grid.visits.is_empty(), "a dead entity is not walked");
+        // Dead when kept, alive at the replay: the cells are worked out (nothing was kept as found).
+        let (mut grid, moves) = shared_fixture();
+        grid.alive = false;
+        let mut kept = Vec::new();
+        walk_shared(&mut grid, &moves, &mut super::Share::Record(&mut kept));
+        grid.alive = true;
+        walk_shared(
+            &mut grid,
+            &moves,
+            &mut super::Share::Replay {
+                kept: &mut kept,
+                next: 0,
+            },
+        );
+        let (mut reference, moves) = shared_fixture();
+        walk(&mut reference, &moves);
+        assert_eq!(grid.visits, reference.visits);
+    }
+
+    /// `finds_nothing` says "nothing" exactly where a sweep visits nothing: an empty
+    /// grid, a dead entity, and not where the fixture's blocks are.
+    #[test]
+    fn finds_nothing_agrees_with_a_sweep_that_visits() {
+        let (mut grid, moves) = shared_fixture();
+        assert!(!super::finds_nothing(&grid, &moves));
+        walk(&mut grid, &moves);
+        assert!(!grid.visits.is_empty());
+        let empty = Grid {
+            alive: true,
+            ..Grid::default()
+        };
+        assert!(super::finds_nothing(&empty, &moves));
+        let (mut dead, moves) = shared_fixture();
+        dead.alive = false;
+        assert!(super::finds_nothing(&dead, &moves));
+        dead.visits.clear();
+        walk(&mut dead, &moves);
+        assert!(dead.visits.is_empty());
+    }
+
+    /// A quiet box holds for its own box and key while no block of the cells around it
+    /// may have changed (a write elsewhere, in another section of its column, leaves it), and not after a write in
+    /// them, for another box, key or block table.
+    #[test]
+    fn a_quiet_box_holds_until_a_block_around_it_is_written() {
+        use crate::world::World;
+        use horizon_core::geometry::{Aabb, Vec3};
+        use std::sync::Arc;
+        let mut w = World::new(BlockStateId(0), 0);
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            w.chunks
+                .insert((x, z), Arc::new(crate::chunk::Chunk::empty(x, z)));
+        }
+        let bounds = Aabb::new(Vec3::new(5.7, 64.0, 5.7), Vec3::new(6.3, 65.8, 6.3));
+        let (key, facts) = ([1, 2, 3], (9, 0));
+        let mut quiet = super::QuietBox::learn(&w, bounds, key, facts).unwrap();
+        assert!(quiet.holds(&w, bounds, key, facts));
+        w.set(20, 64, 20, BlockStateId(1)).unwrap();
+        assert!(
+            quiet.holds(&w, bounds, key, facts),
+            "a write in another chunk"
+        );
+        w.set(15, 120, 15, BlockStateId(1)).unwrap();
+        assert!(
+            quiet.holds(&w, bounds, key, facts),
+            "a write in another section of its column"
+        );
+        let other = Aabb::new(Vec3::new(5.7, 64.0, 5.7), Vec3::new(6.3, 65.6, 6.3));
+        assert!(!quiet.holds(&w, other, key, facts), "another box");
+        assert!(
+            !quiet.holds(&w, bounds, [1, 2, 4], facts),
+            "another position"
+        );
+        assert!(
+            !quiet.holds(&w, bounds, key, (10, 0)),
+            "another block table"
+        );
+        // A block one cell beside the box, in the cells kept: the answer is gone.
+        w.set(7, 65, 6, BlockStateId(1)).unwrap();
+        assert!(
+            !quiet.holds(&w, bounds, key, facts),
+            "a write around the box"
+        );
+        // A box that is not a number is never kept.
+        let nan = Aabb::new(Vec3::new(f64::NAN, 64.0, 5.7), Vec3::new(6.3, 65.8, 6.3));
+        assert!(super::QuietBox::learn(&w, nan, key, facts).is_none());
     }
 }

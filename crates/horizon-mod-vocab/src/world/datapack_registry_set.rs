@@ -77,6 +77,25 @@ pub struct DatapackLoadError {
     pub reason: DatapackLoadReason,
 }
 
+impl DatapackLoadError {
+    /// A refused candidate from `registry`'s entry `entry`, read from `file` of `pack`.
+    pub fn new(
+        registry: impl Into<String>,
+        entry: impl Into<String>,
+        file: impl Into<String>,
+        pack: impl Into<String>,
+        reason: DatapackLoadReason,
+    ) -> Self {
+        Self {
+            registry: registry.into(),
+            entry: entry.into(),
+            file: file.into(),
+            pack: pack.into(),
+            reason,
+        }
+    }
+}
+
 /// Every entry of every declared registry, decoded and checked, not yet published.
 #[derive(Clone, Debug, PartialEq)]
 // no wire: the game's candidate; a mod reads the published set through handles
@@ -351,32 +370,58 @@ pub(super) fn resolve_references(
     for declaration in declarations {
         for (entry, decoded) in &registries[&declaration.key] {
             for field in &declaration.fields {
-                let DatapackFieldKind::Reference { registry } = &field.kind else {
+                let Some(value) = decoded.get(&field.name) else {
                     continue;
                 };
-                let Some(targets) = registries.get(registry) else {
+                let Some((path, registry, target)) =
+                    dangling_reference(&field.kind, value, &field.name, registries)
+                else {
                     continue;
                 };
-                let Some(DatapackValue::Text(target)) = decoded.get(&field.name) else {
-                    continue;
-                };
-                if !targets.contains_key(target) {
-                    return Err(Box::new(DatapackLoadError {
-                        registry: declaration.key.clone(),
-                        entry: entry.clone(),
-                        file: declaration.entry_file(entry).unwrap_or_default(),
-                        pack: String::new(),
-                        reason: DatapackLoadReason::UnresolvedReference {
-                            field: field.name.clone(),
-                            registry: registry.clone(),
-                            target: target.clone(),
-                        },
-                    }));
-                }
+                return Err(Box::new(DatapackLoadError {
+                    registry: declaration.key.clone(),
+                    entry: entry.clone(),
+                    file: declaration.entry_file(entry).unwrap_or_default(),
+                    pack: String::new(),
+                    reason: DatapackLoadReason::UnresolvedReference {
+                        field: path,
+                        registry: registry.to_owned(),
+                        target: target.to_owned(),
+                    },
+                }));
             }
         }
     }
     Ok(())
+}
+
+/// The first reference in `value`, nested lists and objects included, whose declared registry
+/// lacks its target: `(field path, registry, target)`, the path named as the decoder names it
+/// (`tags[0]`, `display.spell`).
+fn dangling_reference<'a>(
+    kind: &'a DatapackFieldKind,
+    value: &'a DatapackValue,
+    path: &str,
+    registries: &BTreeMap<String, BTreeMap<String, DatapackEntry>>,
+) -> Option<(String, &'a str, &'a str)> {
+    match (kind, value) {
+        (DatapackFieldKind::Reference { registry }, DatapackValue::Text(target)) => registries
+            .get(registry)
+            .is_some_and(|targets| !targets.contains_key(target))
+            .then(|| (path.to_owned(), registry.as_str(), target.as_str())),
+        (DatapackFieldKind::List { element, .. }, DatapackValue::List(values)) => {
+            values.iter().enumerate().find_map(|(index, value)| {
+                dangling_reference(element, value, &format!("{path}[{index}]"), registries)
+            })
+        }
+        (DatapackFieldKind::Object { fields, .. }, DatapackValue::Object(values)) => {
+            values.iter().find_map(|(name, value)| {
+                let field = fields.iter().find(|field| field.name == *name)?;
+                dangling_reference(&field.kind, value, &format!("{path}.{name}"), registries)
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Why a set could not move to a new generation.
@@ -493,6 +538,14 @@ impl DatapackRegistrySet {
                 .and_then(|tags| tags.get(tag))
                 .is_some_and(|members| members.iter().any(|member| member == entry)),
         )
+    }
+
+    /// Ordered members of a bound tag in `registry`.
+    ///
+    /// Returns `Some(members)` for any bound tag (including `Some(&[])` for a bound empty tag),
+    /// and `None` for an unknown registry or unbound tag.
+    pub fn tag_members(&self, registry: &str, tag: &str) -> Option<&[String]> {
+        self.tags.get(registry)?.get(tag).map(Vec::as_slice)
     }
 
     fn lookup(&self, registry: &str, entry: &str) -> Result<&DatapackEntry, DatapackReadError> {
@@ -722,6 +775,74 @@ mod tests {
         );
     }
 
+    /// A reference inside a list or an object is resolved too, and the refusal names its path.
+    #[test]
+    fn nested_references_resolve_and_name_their_path() {
+        let slot = DatapackRegistryDeclaration {
+            mod_id: "example".into(),
+            key: "example:slot".into(),
+            fields: vec![
+                DatapackField::with_default(
+                    "spells",
+                    DatapackFieldKind::List {
+                        element: Box::new(DatapackFieldKind::Reference {
+                            registry: "example:spell".into(),
+                        }),
+                        max_len: 4,
+                    },
+                    DatapackValue::List(Vec::new()),
+                ),
+                DatapackField::with_default(
+                    "display",
+                    DatapackFieldKind::Object {
+                        fields: vec![DatapackField::with_default(
+                            "spell",
+                            DatapackFieldKind::Reference {
+                                registry: "example:spell".into(),
+                            },
+                            DatapackValue::Text("example:fire".into()),
+                        )],
+                        max_len: 256,
+                    },
+                    DatapackValue::Object(vec![(
+                        "spell".into(),
+                        DatapackValue::Text("example:fire".into()),
+                    )]),
+                ),
+            ],
+            sync: DatapackRegistrySync::ServerOnly,
+        };
+        let fire = file("data/example/example/spell/fire.json", &[r#"{"power": 1}"#]);
+        let build = |slot_json: &str| {
+            let files = [
+                fire.clone(),
+                file("data/example/example/slot/ring.json", &[slot_json]),
+            ];
+            DatapackCandidate::build(&[spell(), slot.clone()], &files)
+                .map(|_| ())
+                .map_err(|error| error.reason)
+        };
+        assert_eq!(
+            build(r#"{"spells": ["example:fire"], "display": {"spell": "example:fire"}}"#),
+            Ok(())
+        );
+        let unresolved = |field: &str| {
+            Err(DatapackLoadReason::UnresolvedReference {
+                field: field.into(),
+                registry: "example:spell".into(),
+                target: "addon:ice".into(),
+            })
+        };
+        assert_eq!(
+            build(r#"{"spells": ["example:fire", "addon:ice"]}"#),
+            unresolved("spells[1]")
+        );
+        assert_eq!(
+            build(r#"{"display": {"spell": "addon:ice"}}"#),
+            unresolved("display.spell")
+        );
+    }
+
     /// A reference to a registry no declaration covers (a vanilla one) is not checked here.
     #[test]
     fn a_reference_to_an_undeclared_registry_is_left_to_its_owner() {
@@ -947,6 +1068,36 @@ mod tests {
         let error = DatapackCandidate::build(&declarations, &[]).unwrap_err();
         assert_eq!(error.registry, "example:over");
         assert_eq!(error.reason, DatapackLoadReason::TooManyRegistries);
+    }
+
+    #[test]
+    fn tag_members_preserve_order_and_distinguish_bound_empty_from_unbound() {
+        let mut cand = candidate(&[
+            file(&entry_path("fire"), &[r#"{"power": 1}"#]),
+            file(&entry_path("ice"), &[r#"{"power": 2}"#]),
+        ]);
+        cand.bind_tags(
+            "example:spell",
+            BTreeMap::from([
+                (
+                    "example:ordered".into(),
+                    vec!["example:ice".into(), "example:fire".into()],
+                ),
+                ("example:empty".into(), vec![]),
+            ]),
+        )
+        .unwrap();
+        let set = DatapackRegistrySet::first(cand, 1);
+        assert_eq!(
+            set.tag_members("example:spell", "example:ordered"),
+            Some(&["example:ice".to_owned(), "example:fire".to_owned()][..])
+        );
+        assert_eq!(
+            set.tag_members("example:spell", "example:empty"),
+            Some(&[][..])
+        );
+        assert_eq!(set.tag_members("example:spell", "example:unbound"), None);
+        assert_eq!(set.tag_members("example:unknown", "example:ordered"), None);
     }
 }
 
