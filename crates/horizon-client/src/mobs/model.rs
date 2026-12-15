@@ -111,15 +111,30 @@ impl ModelNormals {
         }
         self
     }
-    pub(super) fn part_rotated(mut self, pose: [f32; 9], rotation: glam::Mat3) -> Self {
-        self.matrix *= rotation;
-        let scale = glam::Vec3::new(pose[6], pose[7], pose[8]);
-        if scale.x.abs() == scale.y.abs() && scale.x.abs() == scale.z.abs() {
-            if scale.min_element() < 0.0 {
-                self.matrix *= glam::Mat3::from_diagonal(scale.signum());
+    #[inline]
+    pub(super) fn part_rotated(
+        mut self,
+        pose: [f32; 9],
+        rotation: glam::Mat3,
+        identity_rot: bool,
+    ) -> Self {
+        if !identity_rot {
+            self.matrix *= rotation;
+        }
+        let (sx, sy, sz) = (pose[6], pose[7], pose[8]);
+        if sx == 1.0 && sy == 1.0 && sz == 1.0 {
+            return self;
+        }
+        if sx.abs() == sy.abs() && sx.abs() == sz.abs() {
+            if sx.min(sy).min(sz) < 0.0 {
+                self.matrix.x_axis *= sx.signum();
+                self.matrix.y_axis *= sy.signum();
+                self.matrix.z_axis *= sz.signum();
             }
         } else {
-            self.matrix *= glam::Mat3::from_diagonal(scale.recip());
+            self.matrix.x_axis *= sx.recip();
+            self.matrix.y_axis *= sy.recip();
+            self.matrix.z_axis *= sz.recip();
             self.trusted = false;
         }
         self
@@ -301,7 +316,12 @@ impl Part {
     pub fn split_limbs(&mut self) {
         for limb in &LIMBS {
             if let Some(upper) = self.find_mut(limb.upper) {
-                let body = upper.children.iter().any(|c| c.name == limb.overlay);
+                // An armour layer keeps an empty sleeve/pants child, so presence is not
+                // enough: the limb is the body only where the overlay actually draws.
+                let body = upper
+                    .children
+                    .iter()
+                    .any(|c| c.name == limb.overlay && !c.polygons.is_empty());
                 upper.split_at_joint(limb.lower, body.then_some(limb.filler), true);
                 if let Some(overlay) = upper.find_mut(limb.overlay) {
                     overlay.split_at_joint(limb.lower_overlay, Some(limb.filler_overlay), false);
@@ -568,13 +588,20 @@ mod limb_tests {
             (sleeve.polygons.len(), sleeve.children[0].polygons.len()),
             (5, 5)
         );
-        // An armour's limb, without a sleeve, gets no band: it would show only the edge of the
-        // texture above the joint, an outline beside the bent limb.
+        // An armour's limb gets no band: it would show only the edge of the texture above the
+        // joint, an outline beside the bent limb. Real armour models keep an empty sleeve
+        // child, so an overlay with no polygons counts as no sleeve too.
         let mut armour = Part {
             name: "root".into(),
             pose: IDENTITY,
             polygons: Vec::new(),
-            children: vec![arm("right_arm", Vec::new())],
+            children: vec![arm(
+                "right_arm",
+                vec![Part {
+                    polygons: Vec::new(),
+                    ..arm("right_sleeve", Vec::new())
+                }],
+            )],
         };
         armour.split_limbs();
         let names: Vec<_> = armour.children[0]
@@ -582,7 +609,7 @@ mod limb_tests {
             .iter()
             .map(|c| c.name.as_str())
             .collect();
-        assert_eq!(names, ["right_forearm"]);
+        assert_eq!(names, ["right_forearm", "right_sleeve"]);
         // A limb without a box (a helmet layer's arm) is left as it is.
         let mut empty = Part {
             name: "root".into(),

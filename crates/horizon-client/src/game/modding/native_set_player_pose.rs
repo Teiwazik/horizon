@@ -58,8 +58,8 @@ impl Game<'_> {
                 (m.id, posed)
             })
             .collect();
-        if let (Some(m), Some(posed)) = (self.player_model.as_mut(), own) {
-            m.mod_pose = posed;
+        if let Some(m) = self.player_model.as_mut() {
+            m.mod_pose = own.flatten();
         }
         let mut others = others.into_iter().peekable();
         for m in self.mobs.iter_mut().filter(|m| is_player(m)) {
