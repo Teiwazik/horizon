@@ -1546,16 +1546,7 @@ mod body_pose_tests {
     #[test]
     fn a_mod_pose_is_laid_over_the_emote_on_the_parts_it_set() {
         let rest = |x: f32| [x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let mut p = Poses {
-            map: [("head", rest(0.0)), ("right_arm", rest(-5.0))]
-                .into_iter()
-                .map(|(n, pose)| (key(n), pose))
-                .collect(),
-            dummy: [0.0; 9],
-            skipped: Default::default(),
-            hidden: Default::default(),
-            version: 0,
-        };
+        let mut p = Poses::from_entries([("head", rest(0.0)), ("right_arm", rest(-5.0))]);
         let at_rest = BODY_PARTS.map(|b| p.has(b).then(|| *p.get(b)));
         body_pose(&Raise::default(), 10.0, at_rest, &mut p);
         let mut posed = ModPose::default();
@@ -1567,7 +1558,7 @@ mod body_pose_tests {
         mod_pose(&posed, at_rest, false, &mut p);
         assert_eq!(*p.get("right_arm"), posed.parts[2].unwrap());
         assert_eq!(*p.get("head"), rest(0.0));
-        assert_eq!(p.map.len(), 2);
+        assert_eq!(p.keys.len(), 2);
     }
 
     #[test]
