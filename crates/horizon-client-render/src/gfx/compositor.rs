@@ -425,6 +425,7 @@ mod tests {
             format: FRAME,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let texels: Vec<u8> = (0..8)
             .flat_map(|row| (0..8).flat_map(move |column| [column, row, mark, 255]))
@@ -452,7 +453,11 @@ mod tests {
         };
         let info = adapter.get_info();
         eprintln!("drawn on {} ({:?})", info.name, info.backend);
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         // A surface that offers Rgba8Unorm alone: the frames' channels swap on the way.
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let target = device.create_texture(&wgpu::TextureDescriptor {
@@ -468,6 +473,7 @@ mod tests {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let frames = [100, 200, 50].map(|mark| frame(&device, &queue, mark));
         let mut encoder = device.create_command_encoder(&Default::default());

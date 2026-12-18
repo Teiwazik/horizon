@@ -573,7 +573,7 @@ impl BehaviorCxBackend for GoalCx<'_, '_> {
         let epoch = host.epoch()?;
         let id = match who {
             Who::Mob(id) => id,
-            Who::Player => self.w.player_identity?.1,
+            Who::Player => self.w.selected_player_identity()?.1,
         };
         let entity = EntityRef::new(epoch, id);
         match self.resolve(entity)? {
@@ -610,6 +610,10 @@ impl BehaviorCxBackend for GoalCx<'_, '_> {
 impl mobs::part_goals::GoalHost for Game<'_> {
     fn epoch(&self) -> Option<mod_api::WorldEpoch> {
         self.native_lifecycle.epoch()
+    }
+
+    fn last_hurt_mob_record(&self, living: LivingRef) -> Option<(u32, i32)> {
+        self.native_last_hurt_mob(living)
     }
 
     fn merchant_is_live(&self, mob: &Mob) -> bool {
@@ -666,6 +670,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
         level: mod_api::LevelRef,
         from: [f64; 3],
         to: [f64; 3],
+        fluids: mod_api::ClipFluid,
     ) -> Option<mod_api::ClipHit> {
         let (context, subject) = mob.clip_context();
         let outcome = self.clip_with_context(
@@ -673,7 +678,7 @@ impl mobs::part_goals::GoalHost for Game<'_> {
             from,
             to,
             mod_api::ClipBlock::Outline,
-            mod_api::ClipFluid::None,
+            fluids,
             (context, Some(subject)),
         );
         Self::clip_outcome_to_legacy_hit(outcome, from, to)

@@ -98,6 +98,22 @@ impl WorldPrimitives {
     pub fn set_world_warp(&mut self, warp: super::world_warp::WarpUniform) {
         self.world_warp = warp;
     }
+    /// Sets the 1024-byte vanilla core uniform blocks (`Globals`, `Projection`,
+    /// `DynamicTransforms`, `Fog`) for GLSL mod render pipelines on the next `prepare`.
+    pub(super) fn set_core_blocks(
+        &mut self,
+        pack: &super::core_text::PackBlocks,
+        view: &super::View,
+        pose: Mat4,
+        jitter: Mat4,
+        fog_color: [f32; 4],
+    ) {
+        let data =
+            super::core_lines::uniforms(pack.globals, view, pose, jitter, 1.0, fog_color, pack.fog);
+        if let Ok(bytes) = <[u8; 1024]>::try_from(data.as_slice()) {
+            self.pipelines.set_core_uniforms(bytes);
+        }
+    }
     /// Pipelines drawing into `color_format` over a reversed Depth32Float depth, decoding their
     /// colours where the frame holds linear light (`linear`).
     pub fn new(device: &wgpu::Device, (color_format, linear): (wgpu::TextureFormat, bool)) -> Self {
@@ -515,9 +531,7 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     #[test]
@@ -574,6 +588,7 @@ mod tests {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let atlas_view = atlas.create_view(&Default::default());
         let mut primitives =
@@ -763,6 +778,7 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let color = texture(

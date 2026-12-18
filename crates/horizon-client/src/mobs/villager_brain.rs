@@ -490,7 +490,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
     }
     // forgetOutdatedMemories
     mem(m).tick();
-    tick_sensors(m, w, level.random());
+    tick_sensors(m, w, level.random(), events);
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
@@ -569,7 +569,7 @@ fn refresh(m: &mut Mob, list: &mut [Entry], current: usize, cx: &mut Bx) {
 /// Mirrors the remembered positions onto the mob (saved, seen by others),
 /// and the sleep and golem memories onto `villager::Ext`.
 fn sync(m: &mut Mob, now: i64) {
-    let (job, home, meeting, slept, golem) = {
+    let (job, home, meeting, slept, golem, potential_present) = {
         let b = brain_mut(m);
         (
             b.mem.job_site.value(),
@@ -580,6 +580,7 @@ fn sync(m: &mut Mob, now: i64) {
                 .golem_detected_recently
                 .get()
                 .map(|_| now + b.mem.golem_detected_recently.ttl + 1),
+            b.mem.potential_job_site.present(),
         )
     };
     m.extra.home = job;
@@ -588,11 +589,26 @@ fn sync(m: &mut Mob, now: i64) {
     let e = super::villager::ext_mut(m);
     e.last_slept = slept;
     e.golem_until = golem.unwrap_or(0);
+    // A memory cleared or expired this tick leaves no dimension behind for
+    // the next one made here (in the overworld) to inherit. The slots are
+    // in `memory_dimensions` order: home, job_site, meeting, potential.
+    if job.is_none() {
+        e.memory_dimensions[1] = None;
+    }
+    if home.is_none() {
+        e.memory_dimensions[0] = None;
+    }
+    if meeting.is_none() {
+        e.memory_dimensions[2] = None;
+    }
+    if !potential_present {
+        e.memory_dimensions[3] = None;
+    }
 }
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom, events: &mut Vec<MobEvent>) {
     for i in 0..9 {
         let fire = {
             let b = brain_mut(m);
@@ -609,7 +625,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld, lr: &mut LevelRandom) {
         }
         match i {
             0 => sense_living(m, w),
-            1 => sense_players(m, w),
+            1 => sense_players(m, w, events),
             2 => brain_mut(m).scan_items = true,
             3 => sense_bed(m, w, lr),
             4 => sense_hurt(m, w),
@@ -663,30 +679,26 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     };
     list && visible_test(m, w, who)
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|_| m.can_target_player(w, FOLLOW_RANGE, true))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        false,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| m.can_target_player(w, FOLLOW_RANGE, true),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `NearestBedSensor`: babies remember the nearest reachable bed, trying
 /// at most four beds a scan and skipping the ones tried lately.
@@ -830,8 +842,9 @@ use horizon_world::poi::{PoiIdentity as Poi, PoiType};
 #[path = "villager_jobs.rs"]
 mod profession_jobs;
 
-pub use profession_jobs::poi_at;
+pub(super) use profession_jobs::poi_of_state;
 use profession_jobs::*;
+pub use profession_jobs::{apply_yield_job_site, poi_at};
 
 /// Tickets taken on a POI: by this villager's memories and by others'
 /// (counted once per search by [`others_tickets`]).
@@ -1874,18 +1887,15 @@ impl B {
             B::PoiCompetitorScan(r) => one(|| scan_job_competitors(m, cx), r),
             B::GoToWantedItem(r) => one(
                 || {
+                    // `GoToWantedItem.create`: `body.canPickUpLoot()` and
+                    // `item.closerThan(body, 4)`.
+                    let Some(at) = wanted_item_target(m) else {
+                        return false;
+                    };
                     let mm = mem(m);
                     if mm.walk_target.present() {
                         return false;
                     }
-                    let Some(at) = mm.nearest_wanted_item.value() else {
-                        return false;
-                    };
-                    // item.closerThan(body, 4); a villager can pick up loot.
-                    if m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) >= 16.0 {
-                        return false;
-                    }
-                    let mm = mem(m);
                     // The item's eye height is 0.2125.
                     mm.look_target.set(Tracker::Point([
                         at[0],
@@ -1984,6 +1994,12 @@ impl B {
                 if let Some(path) = path.filter(|p| p.reached) {
                     let target = path.target;
                     if poi_at(w, target[0], target[1], target[2]).is_some() {
+                        let key = match poi {
+                            PoiFilter::Acquirable => "minecraft:potential_job_site",
+                            PoiFilter::Home => "minecraft:home",
+                            PoiFilter::Meeting => "minecraft:meeting_point",
+                            PoiFilter::Held => unreachable!(),
+                        };
                         let mm = mem(m);
                         match poi {
                             PoiFilter::Acquirable => mm.potential_job_site.set(target),
@@ -1991,6 +2007,7 @@ impl B {
                             PoiFilter::Meeting => mm.meeting_point.set(target),
                             PoiFilter::Held => unreachable!(),
                         }
+                        super::villager::clear_memory_dimension(m, key);
                         if *event {
                             happy_particles(m, cx);
                         }
@@ -2992,17 +3009,17 @@ impl B {
                         super::villager::eat_and_digest_in(m, cx.w);
                         let child = take_bed_for_child(m, cx.w).map(|bed| {
                             // Villager.getBreedOffspring: half the biome's type,
-                            // a quarter each parent's.
+                            // a quarter each parent's, custom type id included.
                             let roll = m.random.next_double();
-                            let variant = if roll < 0.5 {
+                            let inherited_from = if roll < 0.5 {
                                 None
                             } else if roll < 0.75 {
-                                Some(m.extra.variant)
+                                Some(m.id)
                             } else {
-                                Some(cx.w.seen(partner).map_or(m.extra.variant, |s| s.variant))
+                                Some(partner)
                             };
                             m.extra.age = 6000;
-                            (bed, variant)
+                            (bed, inherited_from)
                         });
                         cx.events.push(MobEvent::VillagerBirth {
                             parent: m.id,
@@ -3183,6 +3200,7 @@ impl B {
             B::GoToPotentialJobSite(t) => {
                 t.running = false;
                 mem(m).potential_job_site.clear();
+                super::villager::clear_memory_dimension(m, "minecraft:potential_job_site");
             }
             B::GiveGiftToHero { t, until_next, .. } => {
                 t.running = false;
@@ -4534,9 +4552,69 @@ pub fn take_item_scan(m: &mut Mob) -> bool {
 pub fn set_wanted_item(m: &mut Mob, at: Option<[f64; 3]>) {
     mem(m).nearest_wanted_item.set_opt(at);
 }
+/// `GoToWantedItem.create`: `body.canPickUpLoot()` and
+/// `item.closerThan(body, 4)`. In vanilla the sensor behind this
+/// (`NearestItemSensor` via `Villager.wantsToPickUp`) has no
+/// `canPickUpLoot` check, unlike `Piglin.wantsToPickUp`, so a stale
+/// `NEAREST_VISIBLE_WANTED_ITEM` memory is ignored here, not targeted.
+fn wanted_item_target(m: &Mob) -> Option<[f64; 3]> {
+    if !m.can_pick_up_loot() {
+        return None;
+    }
+    let at = mem_ref(m)?.nearest_wanted_item.value()?;
+    (m.position.distance_squared(Vec3::new(at[0], at[1], at[2])) < 16.0).then_some(at)
+}
+
+#[cfg(test)]
+mod wanted_item_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_villager_that_cannot_pick_up_loot_does_not_target_wanted_items() {
+        let mut kind = crate::mobs::sensor_scan_tests::kind();
+        std::sync::Arc::make_mut(&mut kind).species = Species::Villager;
+        let mut m = Mob::new(1, kind, Vec3::ZERO, 0.0);
+        mem(&mut m).nearest_wanted_item.set([1.0, 0.0, 0.0]);
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+        m.extra.pick_up_loot = false;
+        assert_eq!(wanted_item_target(&m), None);
+        // A stale memory is not targeted when loot pickup is off.
+        assert_eq!(
+            mem_ref(&m).and_then(|mm| mm.nearest_wanted_item.value()),
+            Some([1.0, 0.0, 0.0])
+        );
+        // ...and the same memory is targeted again once the flag is back on.
+        m.extra.pick_up_loot = true;
+        assert_eq!(wanted_item_target(&m), Some([1.0, 0.0, 0.0]));
+    }
+}
 /// What other villagers see of this one's brain.
 pub fn potential_job_site(m: &Mob) -> Option<[i32; 3]> {
     mem_ref(m).and_then(|mm| mm.potential_job_site.value())
+}
+/// Whether the villager holds `POTENTIAL_JOB_SITE` in its live or saved brain memories.
+pub(super) fn has_potential_job_site(m: &Mob) -> bool {
+    match mem_ref(m) {
+        Some(mm) => mm.potential_job_site.present(),
+        None => super::villager::ext(m)
+            .and_then(|e| e.saved_memories.as_deref())
+            .is_some_and(|saved| saved.potential_job_site.present()),
+    }
+}
+/// Whether the villager currently has a `BREED_TARGET` memory.
+pub(super) fn has_breed_target(m: &Mob) -> bool {
+    mem_ref(m).is_some_and(|mm| mm.breed_target.present())
+}
+/// Whether `VillagerMakeLove` is actively running in this villager's brain.
+pub(super) fn is_making_love(m: &Mob) -> bool {
+    fn running(b: &B) -> bool {
+        match b {
+            B::MakeLove { t, .. } => t.running,
+            B::Gate(g) => g.running && g.kids.iter().any(|(k, _, _)| running(k)),
+            _ => false,
+        }
+    }
+    brain(m).is_some_and(|b| b.list.iter().any(|e| running(&e.b)))
 }
 /// The memories other villagers read: the interaction target, the path's
 /// nodes (while it is not done), whether a golem was seen lately and the
@@ -4807,3 +4885,6 @@ mod trades_tests;
 
 #[cfg(test)]
 mod reputation_witness_tests;
+
+#[cfg(test)]
+pub(super) mod test_world;

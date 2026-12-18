@@ -28,7 +28,7 @@ impl Game<'_> {
             return false;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let hover = match self.slot_at(&batch, self.cursor.0, self.cursor.1) {
+        let hover = match self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) {
             None => Hover::Nothing,
             Some(slot) if slot >= Creative::DISPLAY => Hover::Display {
                 filled: self
@@ -54,7 +54,7 @@ impl Game<'_> {
             return false;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return false;
         };
         let hotbar = HOTBAR_DIGITS
@@ -94,7 +94,7 @@ impl Game<'_> {
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         let Some(slot) = self
-            .slot_at(&batch, self.cursor.0, self.cursor.1)
+            .slot_at(&batch, self.cursor.input().0, self.cursor.input().1)
             .filter(|_| menu)
         else {
             return;
@@ -112,10 +112,10 @@ impl Game<'_> {
         use horizon_client::container_screen::Target;
         use horizon_client::menu::Input;
         self.direct_craft_stop();
+        // A new press is a new physical click: the mods may be asked again (the guard only
+        // stops the fallbacks of one press from asking twice).
+        self.mod_quick_move_declined = None;
         if self.mod_browser_press(right) {
-            return;
-        }
-        if !right && self.sort_press() {
             return;
         }
         // AbstractRecipeBookScreen lets the book handle its buttons before
@@ -161,9 +161,6 @@ impl Game<'_> {
                 }
                 None => {}
             }
-            return;
-        }
-        if self.tweak_press(slot, right, shift) {
             return;
         }
         if let Some(slot) = slot
@@ -223,13 +220,12 @@ impl Game<'_> {
             }
             return;
         }
-        self.click_inventory(right);
+        // The book already saw this press above; a second dispatch could
+        // place the recipe under a just-refused overlay click.
+        self.click_inventory_after_book(right);
     }
     /// Mouse movement while a quick craft drag is running.
     pub(super) fn inventory_drag_move(&mut self) {
-        if self.tweaks_on() && self.tweak_drag_move(self.inventory_target().0) {
-            return;
-        }
         let Some((ty, slots)) = self.inv_drag.clone() else {
             return;
         };
@@ -240,7 +236,7 @@ impl Game<'_> {
             [r.config.width, r.config.height],
             self.settings.gui_scale_inputs(),
         );
-        if let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1)
+        if let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1)
             && slot != 200
             && slot < Creative::DISPLAY
             && !slots.contains(&slot)
@@ -273,7 +269,8 @@ impl Game<'_> {
             [r.config.width, r.config.height],
             self.settings.gui_scale_inputs(),
         );
-        let slot = self.slot_at(&batch, self.cursor.0, self.cursor.1);
+        let cursor = self.cursor.input();
+        let slot = self.slot_at(&batch, cursor.0, cursor.1);
         let moved = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
         (slot, !moved && self.clicked_outside(&batch))
     }
@@ -318,12 +315,7 @@ impl Game<'_> {
                 visible,
                 selected_tab_hovered: tab_hovered,
             });
-        clicked_outside(
-            f64::from(self.cursor.0),
-            f64::from(self.cursor.1),
-            image,
-            book,
-        )
+        clicked_outside(self.cursor.position.0, self.cursor.position.1, image, book)
     }
     /// The open container screen's window: its place and size.
     pub(super) fn container_image(
@@ -418,7 +410,6 @@ impl Game<'_> {
     pub(super) fn inventory_mouse_release(&mut self, right: bool) {
         use horizon_client::container_screen::{Release, Target};
         use horizon_client::menu::Input;
-        self.tweak_release();
         let (slot, outside) = self.inventory_target();
         // mouseReleased's double click: on the release ending the chain, a
         // Shift still held quick-moves every stack of `lastQuickMoved`'s

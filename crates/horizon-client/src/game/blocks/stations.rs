@@ -566,7 +566,9 @@ impl Game<'_> {
         self.station_changed();
         self.beacon_opened();
         // The block's interaction statistic.
-        if award_stat && let Some(stat) = station_open_stat(name) { self.award_custom_stat(stat, 1); }
+        if award_stat && let Some(stat) = station_open_stat(name) {
+            self.award_custom_stat(stat, 1);
+        }
         true
     }
     /// `AbstractContainerMenu.clearContainer`: inputs go back to the player.
@@ -696,6 +698,15 @@ impl Game<'_> {
             }
         }
     }
+    /// `prepare_smithing` for the player's own smithing table (singleplayer, the LAN host): the
+    /// mods change the result the recipes made, as they do for a LAN guest's
+    /// (`lan_stations`).
+    fn prepare_smithing_answer(&mut self, s: &mut Station) {
+        let (player, name) = (self.own_uuid(), self.own_profile_name());
+        let mut result = s.result.clone();
+        self.native_prepare_smithing(player, &name, s.pos, &mut result);
+        s.result = result;
+    }
     /// `slotsChanged` / `createResult` for the open station.
     pub(super) fn station_changed(&mut self) {
         let Some(mut s) = self.station.take() else {
@@ -778,6 +789,9 @@ impl Game<'_> {
             // The menu engine keeps the cartography table's, the loom's and
             // the stonecutter's state (Game::menu_session).
             Kind::Cartography | Kind::Loom | Kind::Stonecutter => {}
+        }
+        if s.kind == Kind::Smithing && self.remote.is_none() {
+            self.prepare_smithing_answer(&mut s);
         }
         self.station = Some(s);
     }
@@ -1157,6 +1171,7 @@ impl Game<'_> {
         }
     }
     pub(super) fn station_click(&mut self, right: bool) -> bool {
+        let cursor = self.cursor.input();
         // A server's brewing stand: its slots are the server's.
         if self.station.is_none() && (!self.brewing_open() || self.remote.is_some()) {
             return false;
@@ -1170,11 +1185,11 @@ impl Game<'_> {
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
         let (ox, oy) = self.inventory_origin(&batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (cursor.0 - ox, cursor.1 - oy);
         let shift = self.has_shift_down();
         // A slot a mod moved (`set_screen_slot`) is clicked where it is drawn, even
         // over a station button; with no moved slot hit, buttons keep their order.
-        let slot = self.slot_at(&batch, self.cursor.0, self.cursor.1);
+        let slot = self.slot_at(&batch, cursor.0, cursor.1);
         let moved_hit = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
         if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
             if kind == Kind::Merchant && !right && !moved_hit && self.merchant_click(local) {
@@ -1236,6 +1251,11 @@ impl Game<'_> {
                 s.anvil_last = input;
                 anvil::input_changed(s, name);
             }
+            if let Some(search) = self.recipe_ui.search.as_mut() {
+                // `setFocused(name)`: the Screen gives the focus to the rename
+                // box alone, taking it from the recipe book's search box.
+                search.focused = false;
+            }
         }
         self.station_changed();
     }
@@ -1292,7 +1312,7 @@ impl Game<'_> {
             return false;
         };
         let (ox, oy) = self.inventory_origin(&batch);
-        let local = (self.cursor.0 - ox, self.cursor.1 - oy);
+        let local = (self.cursor.input().0 - ox, self.cursor.input().1 - oy);
         if !off_visible_rows(&self.station_targets(), local, up) {
             return false;
         }
@@ -1332,7 +1352,7 @@ impl Game<'_> {
             return;
         };
         let (_, oy) = self.inventory_origin(&HudBatch::new(size, self.settings.gui_scale_inputs()));
-        let y = self.cursor.1 - oy;
+        let y = self.cursor.input().1 - oy;
         // `StonecutterScreen.mouseDragged`.
         if let Some(s) = self.station.as_mut()
             && s.kind == Kind::Stonecutter
@@ -1380,7 +1400,9 @@ impl Game<'_> {
     }
     /// `AnvilScreen.keyPressed`: the rename box handles the key.
     pub(super) fn station_key(&mut self, key: winit::keyboard::KeyCode) -> bool {
-        let (ctrl, shift) = (self.has_control_down(), self.has_shift_down());
+        // `EditBox.keyPressed` (the anvil's rename box): the word modifier
+        // is `hasControlDownWithQuirk`.
+        let (ctrl, shift) = (self.has_control_down_with_quirk(), self.has_shift_down());
         let Some(s) = self.station.as_mut() else {
             return false;
         };
@@ -1415,7 +1437,7 @@ impl Game<'_> {
             return false;
         }
         let (x, y, w, h) = (ox + 62.0, oy + 24.0, 103.0, 12.0);
-        let (mx, my) = self.cursor;
+        let (mx, my) = self.cursor.input();
         if mx < x || my < y || mx >= x + w || my >= y + h {
             return false;
         }
@@ -1443,7 +1465,7 @@ impl Game<'_> {
         edit.focused = true;
         edit.text_color = u32::MAX;
         edit.max_length = anvil::NAME_CHARS;
-        let hovered = edit.hovered_at(self.cursor);
+        let hovered = edit.hovered_at(self.cursor.pixel());
         edit.draw_hovered(batch, &self.gui.atlas, None, hovered);
     }
 
@@ -1697,7 +1719,7 @@ impl Game<'_> {
         // author and size, or in a creative tab "Random variant".
         if &*stack.item == "minecraft:painting" && display.shows("minecraft:painting/variant") {
             use horizon_client::text::Text;
-            if let Some(v) = self.painting_variants.of_stack(stack) {
+            if let Some(v) = self.painting_variants().of_stack(stack) {
                 for part in [&v.title, &v.author].into_iter().flatten() {
                     let text = horizon_client::component::to_text(part, &mut |_| Text::empty());
                     lines.push((text, u32::MAX));
@@ -2026,16 +2048,13 @@ impl Game<'_> {
             push(&mut lines, text, gray);
         }
         details.start("minecraft:entity_data", lines.len());
-        // TypedEntityData.addToTooltip: a spawn egg of a monster in Peaceful.
+        // TypedEntityData.addToTooltip: a spawn egg of a type disallowed in Peaceful.
         if let Some(text) = horizon_client::item_tooltip::spawn_egg_peaceful_line(
             stack,
+            world_items!(self).get(&stack.item),
             self.ui.difficulty == 0,
             &display,
-            &|id| {
-                self.res.mob_types().get(id).is_none_or(|t| {
-                    horizon_client::mobs::spawn_rules::allowed_in_peaceful(t.species)
-                })
-            },
+            &|id| self.entity_allowed_in_peaceful(id),
             &translate,
         ) {
             push(&mut lines, text, rgba(255, 85, 85, 255));
@@ -2224,7 +2243,10 @@ impl Game<'_> {
                 .get(&stack.item)
                 .is_some_and(|i| i.block.is_some())
                 && block_entity_item::op_warning(stack)
-                || block_entity_item::spawn_egg_op_warning(stack))
+                || block_entity_item::spawn_egg_op_warning_with(
+                    stack,
+                    self.items().get(&stack.item),
+                ))
         {
             for (i, (key, fallback)) in [
                 ("item.op_warning.line1", "Warning:"),
@@ -2522,12 +2544,13 @@ impl Game<'_> {
     }
     /// Hovered-slot tooltip on the plain inventory, crafting and container screens.
     pub(super) fn draw_slot_tooltip(&mut self, batch: &mut HudBatch) {
-        let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) else {
+        let cursor = self.cursor.pixel();
+        let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) else {
             return;
         };
         // The recipe book's tooltip is drawn after the slot's own, so a ghost wins.
         if let Some(ghost) = self.ghost_stack(slot) {
-            self.draw_stack_tooltip(batch, &ghost, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &ghost, cursor.0, cursor.1);
             return;
         }
         let stack = self.slot_view(slot);
@@ -2535,13 +2558,13 @@ impl Game<'_> {
             return;
         }
         if let Some(stack) = stack {
-            self.draw_stack_tooltip(batch, &stack, self.cursor.0, self.cursor.1);
+            self.draw_stack_tooltip(batch, &stack, cursor.0, cursor.1);
         } else if let Some(text) = self.crafter_tooltip(slot) {
             self.draw_tooltip_lines(
                 batch,
                 &[(horizon_client::text::Text::literal(text), u32::MAX)],
-                self.cursor.0,
-                self.cursor.1,
+                cursor.0,
+                cursor.1,
             );
         }
     }
@@ -2570,7 +2593,7 @@ impl Game<'_> {
         let (mut out, due) = b.tick_to_brew(
             &world_stations!(self).brewing,
             world_items!(self),
-            self.res.providers(),
+            world_providers!(self),
             &|s| fuel.resolve(world_items!(self), s),
         );
         let started = was_idle && b.brew_time > 0;
@@ -2712,6 +2735,27 @@ mod tests {
                 assert_eq!(calls.load(Ordering::Relaxed), 2);
                 assert!(mod_api::__private::listened(HookId::AnvilUpdate));
             });
+        });
+    }
+
+    /// `AnvilScreen.slotChanged` calls `setFocused(name)`: when the input
+    /// slot changes, the rename box takes the focus and the recipe book's
+    /// search box loses it, so typed keys go to the rename box.
+    #[test]
+    #[ignore = "daily"]
+    fn a_changed_anvil_input_takes_focus_from_the_recipe_search() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let mut station = super::Station::new(super::Kind::Anvil, [0; 3]);
+            station.rename.focused = false;
+            station.inputs[0] = Some(super::ItemStack::new("minecraft:diamond_sword", 1));
+            game.station = Some(station);
+            let mut search = horizon_client::ui::EditBox::new(0.0, 0.0, 81.0, 14.0);
+            search.focused = true;
+            game.recipe_ui.search = Some(search);
+            game.station_after_input();
+            let station = game.station.as_ref().unwrap();
+            assert!(station.rename.focused);
+            assert!(!game.recipe_ui.search.as_ref().unwrap().focused);
         });
     }
 
@@ -3721,3 +3765,40 @@ mod brewing_tick_tests;
 #[cfg(test)]
 #[path = "stations/stonecutter_scroll_tests.rs"]
 mod stonecutter_scroll_tests;
+
+#[cfg(test)]
+mod quirk_tests {
+    use super::{Game, Kind, Station};
+    use std::sync::Arc;
+    use winit::keyboard::KeyCode;
+
+    fn test_game(resources: &mut Option<Arc<crate::game::Resources>>) -> Option<Game<'_>> {
+        std::env::var_os("HORIZON_TEST_RESOURCES")?;
+        Some(crate::game::game_tests::tests::server_game(resources))
+    }
+
+    /// `EditBox.keyPressed` on the anvil's rename box word-steps on
+    /// `hasControlDownWithQuirk`, so a physically held edit modifier (no
+    /// modifiers word bit) deletes the word, where plain Ctrl would delete
+    /// one character.
+    #[test]
+    fn a_word_modifier_backspace_deletes_the_word_on_the_anvil_name() {
+        let mut resources = None;
+        let Some(mut game) = test_game(&mut resources) else {
+            return;
+        };
+        let mut station = Station::new(Kind::Anvil, [0; 3]);
+        station.inputs[0] = Some(super::ItemStack::new("minecraft:iron_sword", 1));
+        station.rename.editable = true;
+        station.rename.set_value("hello world");
+        game.station = Some(station);
+        game.modifiers = winit::keyboard::ModifiersState::empty();
+        if cfg!(target_os = "macos") {
+            game.physical_keys.insert(KeyCode::SuperLeft);
+        } else {
+            game.physical_keys.insert(KeyCode::ControlLeft);
+        }
+        assert!(game.station_key(KeyCode::Backspace));
+        assert_eq!(game.station.as_ref().unwrap().rename.value, "hello ");
+    }
+}
