@@ -102,8 +102,9 @@ impl ChatVisibility {
     }
 }
 
-/// `ChatAbilities`: what the Chat option allows, as `Minecraft.computeChatAbilities`
-/// derives it from the visibility alone (`ChatRestriction`).
+/// `ChatAbilities`: what the chat allows, as `Minecraft.computeChatAbilities`
+/// derives it: the Chat option's restriction (`ChatRestriction`), plus the
+/// launcher and profile restrictions on a multiplayer server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChatAbilities {
     pub send_messages: bool,
@@ -137,6 +138,26 @@ impl ChatAbilities {
             },
         }
     }
+    /// `Minecraft.computeChatAbilities`: the Chat option's restriction, and
+    /// on a multiplayer server `DISABLED_BY_LAUNCHER` when the launcher
+    /// turned chat off (`allows_chat` false) or `DISABLED_BY_PROFILE` when
+    /// the profile lacks `CHAT_ALLOWED` (`chat_allowed` false). Each of
+    /// those takes the messages and the player messages
+    /// (`ChatRestriction.disablePlayerMessages`), leaving the commands
+    /// and system messages to the option's restriction.
+    pub fn compute(
+        visibility: ChatVisibility,
+        multiplayer_server: bool,
+        allows_chat: bool,
+        chat_allowed: bool,
+    ) -> Self {
+        let mut abilities = Self::new(visibility);
+        if multiplayer_server && (!allows_chat || !chat_allowed) {
+            abilities.send_messages = false;
+            abilities.receive_player_messages = false;
+        }
+        abilities
+    }
     /// `visibleMessagesFilter`: the client's own lines always show.
     pub fn shows(&self, source: ChatSource) -> bool {
         match source {
@@ -145,7 +166,7 @@ impl ChatAbilities {
             ChatSource::Client => true,
         }
     }
-    /// `ChatAbilities.hasAnyRestrictions`: the Chat option takes something.
+    /// `ChatAbilities.hasAnyRestrictions`: a restriction takes something.
     pub fn any_restriction(&self) -> bool {
         *self != Self::new(ChatVisibility::Full)
     }
@@ -873,6 +894,13 @@ impl Chat {
     /// Whether a message from `source` would show (`visibleMessagesFilter`).
     pub fn shows(&self, source: ChatSource) -> bool {
         self.abilities.shows(source)
+    }
+    /// ChatComponent.clearMessages(true) reloads command history after
+    /// clearing the ordinary messages typed on this connection.
+    pub fn clear_with_history(&mut self) {
+        self.clear();
+        self.recent.clear();
+        self.recent.extend(self.commands.iter().cloned());
     }
     pub fn clear(&mut self) {
         self.messages.clear();
@@ -1709,9 +1737,11 @@ fn byte_at(s: &str, chars: usize) -> usize {
 fn chars_to(s: &str, byte: usize) -> usize {
     s[..byte.min(s.len())].chars().count()
 }
-/// `Mth.clamp(int)`: the minimum wins over a smaller maximum.
+/// `CommandSuggestions.getScreenX` (26.4): `Math.clamp(v, 0, Math.max(0, hi))`,
+/// so a usage box wider than the input clamps to the 0 minimum instead of
+/// taking the smaller maximum `Mth.clamp` (26.3) gave.
 fn clamp(v: i32, lo: i32, hi: i32) -> i32 {
-    if v < lo { lo } else { v.min(hi) }
+    v.clamp(lo, hi.max(lo))
 }
 /// `CommandSuggestions.getLastWordIndex`: after the last whitespace run.
 fn last_word_index(s: &str) -> usize {

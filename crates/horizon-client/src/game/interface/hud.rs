@@ -135,10 +135,10 @@ impl Game<'_> {
         }
         batch.reset(size, self.settings.gui_scale_inputs());
         batch.glint_colour = self.pvp_glint_texel();
-        // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
-        batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
-            + self.clock.fraction() as f32)
-            / 24000.0;
+        batch.game_time = horizon_client::gfx::shader_game_time(
+            self.world.game_time,
+            self.clock.fraction() as f32,
+        );
         let (w, h) = (batch.width, batch.height);
         // DialogScreen keeps its previous screen for closing, but only the
         // active screen is rendered by Gui.extractRenderState.
@@ -221,6 +221,13 @@ impl Game<'_> {
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             self.draw_screen_with_post_hook(batch);
+            if self.title_replacement_up() {
+                // The not-affiliated notice is force-drawn over a title
+                // replacement, after the mod screen's own drawing.
+                if let Some(title) = &self.title {
+                    title.draw_notice_text(&self.gui.atlas, batch);
+                }
+            }
             self.draw_toasts(batch, false);
             self.draw_tutorial_toasts(batch, false);
             self.draw_pack_toasts(batch, false);

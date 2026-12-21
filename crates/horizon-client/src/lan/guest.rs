@@ -16,7 +16,7 @@ use horizon_core::{
     position::BlockPos,
 };
 use horizon_protocol::{
-    attachment_sync,
+    attachment_sync, head_rotation_sync,
     item::Stack,
     packets::{
         configuration::{ClientInformation, CustomPayload},
@@ -177,6 +177,9 @@ const GLIDE_LANDING: u8 = 20;
 pub enum GuestKind {
     Network,
     Fake,
+    /// Dedicated-server console virtual operator: hidden from players/simulation/tab/list/sleep/mobs,
+    /// captures outbound chat/actionbar/title/menu packets into an in-memory ring buffer.
+    VirtualOperator,
 }
 
 struct GuestInit {
@@ -235,6 +238,8 @@ pub struct GuestMove {
     /// The packet's `horizontalCollision` claim (flags bit 1), for the server
     /// body's `setOnGroundWithMovement`.
     pub horizontal_collision: bool,
+    pub vertical_collision: bool,
+    pub vertical_collision_below: bool,
     pub rests_on_ground: bool,
     pub boundary: Option<MoveBoundary>,
 }
@@ -249,6 +254,9 @@ impl GuestMove {
 pub(super) struct MoveOrigin {
     pub(super) boundary: Option<MoveBoundary>,
     pub(super) teleport: i32,
+    pub(super) horizontal_collision: bool,
+    pub(super) vertical_collision: bool,
+    pub(super) vertical_collision_below: bool,
     pub(super) rests_on_ground: bool,
 }
 
@@ -332,6 +340,9 @@ pub struct Guest {
     pub entity_id: i32,
     pub sender: PlayerSender,
     pub latency: Arc<AtomicI32>,
+    /// EWMA latency jitter in milliseconds (updated from `latency` deltas).
+    pub jitter_ms: u16,
+    pub(super) last_latency_ms: i32,
     pub info: ClientInformation,
     pub brand: String,
     pub recipe_sync: super::recipes::PlayerRecipeSync,
@@ -354,6 +365,12 @@ pub struct Guest {
     /// `LivingEntity.yBodyRot`: the server player's stored body yaw.
     pub body_yaw: f32,
     pub on_ground: bool,
+    /// `Entity.horizontalCollision` from the last accepted move packet or server move.
+    pub horizontal_collision: bool,
+    /// `Entity.verticalCollision` from the last accepted move that checked vertical motion.
+    pub vertical_collision: bool,
+    /// `Entity.verticalCollisionBelow` from the last accepted move that checked vertical motion.
+    pub vertical_collision_below: bool,
     pub game_mode: i32,
     /// `previousPlayerGameType`: the mode left last, which the game mode
     /// switcher goes back to; none until the mode first changes.
@@ -498,6 +515,8 @@ pub struct Guest {
     pub changes: std::sync::Mutex<Vec<(Change, Option<Worn>)>>,
     /// The pings sent to it that its client has not answered (`player_pong` hears only those).
     pub pings: std::sync::Mutex<super::ping_ledger::PingLedger>,
+    /// A Login or Respawn went out since the anticheat's `packets` last looked: the client's player is new.
+    pub new_player: std::sync::atomic::AtomicBool,
     /// It accepted a move since the last entity range checks
     /// (ServerChunkCache.move), which then check all of its pairs again.
     pub moved: bool,
@@ -514,6 +533,7 @@ pub struct Guest {
     /// (ServerGamePacketListenerImpl.clientLoadedTimeoutTimer): 60 at join and
     /// after a respawn, 0 once it comes.
     pub load_timeout: u8,
+    pub(super) restart_grace: Option<std::sync::Arc<super::restart::Grace>>,
     /// The hub tick until which `loading` excuses a hovering move from floating: set at a join and
     /// a respawn, and moved by nothing else.
     pub loading_exempt_until: u64,
@@ -635,6 +655,10 @@ pub struct Guest {
     pub vehicle_effects: Option<(u32, Vec<SentEffect>)>,
     /// What the client believes the inventory menu holds (for change detection).
     pub menu_sent: Vec<Option<ItemStack>>,
+    /// `AbstractContainerMenu.lastSentCarried`: the carried stack the
+    /// client was last told, `None` until the first tell. Seeded with the
+    /// empty stack a fresh client starts with.
+    pub sent_carried: Option<Option<ItemStack>>,
     pub menu_state: i32,
     /// `lastSentHealth`, `lastSentFood` and `lastFoodSaturationZero`.
     pub sent_health: Option<(f32, i32, bool)>,
@@ -678,6 +702,10 @@ pub struct Guest {
     pub last_death: Option<(String, [i32; 3])>,
     /// The last action sequence to acknowledge at the next tick (-1: none).
     pub ack_up_to: std::cell::Cell<i32>,
+    /// The blocks this client was told it got wrong since the last tick (`send_block_correction`).
+    /// Their block entities are sent after the acknowledgement. Each is of the level named: one
+    /// left over when the player changes level is not the new level's block.
+    pub corrected_blocks: std::cell::RefCell<Vec<(horizon_core::LevelName, [i32; 3])>>,
     /// The locator bar's `waypoint_transmit_range` and `waypoint_receive_range` of the body (None each
     /// without the attribute), as read when its attributes had the revision given
     /// (`lan_waypoints::guest_waypoint_attributes`).
@@ -890,6 +918,43 @@ impl Guest {
         guest
     }
 
+    /// Creates an opt-in server-side virtual operator actor with permission level 4,
+    /// creative abilities, no TCP socket, and a bounded in-memory packet capture sink.
+    pub fn virtual_operator(
+        conn: u32,
+        uuid: u128,
+        name: String,
+        entity_id: i32,
+        (dimension, position): (String, [f64; 3]),
+        motion: Option<PlayerMotion>,
+        sink: Arc<super::virtual_op::CaptureSink>,
+    ) -> Self {
+        let init = GuestInit {
+            conn,
+            uuid,
+            name,
+            properties: Vec::new(),
+            info: ClientInformation::new(2),
+            brand: "horizon-vop".into(),
+            sender: PlayerSender::virtual_capture(sink),
+            latency: Arc::default(),
+            address: ([127, 0, 0, 1], 0).into(),
+            expected: false,
+        };
+        let mut guest =
+            Self::with_defaults(GuestKind::VirtualOperator, init, entity_id, position, 2);
+        guest.placed = true;
+        guest.loaded = true;
+        guest.loading = false;
+        guest.load_timeout = 0;
+        guest.permission = 4;
+        guest.game_mode = CREATIVE;
+        guest.abilities.update_for_mode(CREATIVE);
+        guest.dimension = dimension.into();
+        guest.motion = motion.map(Box::new);
+        guest
+    }
+
     /// Sends the play disconnect with `reason` and keeps `text` (the reason as the log's
     /// "lost connection" line gives it, as vanilla's), once: while the disconnect is pending a
     /// second one is refused and the first reason stands. Whether this call started it.
@@ -919,6 +984,15 @@ impl Guest {
     /// answers, and what may `perform_action`.
     pub fn is_fake(&self) -> bool {
         self.kind == GuestKind::Fake
+    }
+    /// Whether this guest is a dedicated-server virtual operator actor (`[virtual_operator]`).
+    pub fn is_virtual_operator(&self) -> bool {
+        self.kind == GuestKind::VirtualOperator
+    }
+    /// Whether packets sent directly to this guest (`Guest::send`) should be delivered:
+    /// network players over their connection, and virtual operators into their capture sink.
+    pub fn receives_packets(&self) -> bool {
+        matches!(self.kind, GuestKind::Network | GuestKind::VirtualOperator)
     }
     /// Whether the guest is online and placed in level `dimension`: one of the
     /// level's players (`ServerLevel.players`).
@@ -1002,6 +1076,8 @@ impl Guest {
             entity_id,
             sender: j.sender,
             latency: j.latency,
+            jitter_ms: 0,
+            last_latency_ms: 0,
             view_distance: i32::from(j.info.view_distance).max(2).min(view_distance),
             info: j.info,
             brand: j.brand,
@@ -1015,6 +1091,9 @@ impl Guest {
             head_yaw: 0.0,
             body_yaw: 0.0,
             on_ground: false,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
             game_mode: SURVIVAL,
             previous_game_mode: None,
             permission: 0,
@@ -1072,11 +1151,13 @@ impl Guest {
             heard_use: None,
             changes: Default::default(),
             pings: Default::default(),
+            new_player: Default::default(),
             moved: false,
             tab_hidden: Default::default(),
             loaded: false,
             loading: true,
             load_timeout: CLIENT_LOADED_TIMEOUT,
+            restart_grace: None,
             loading_exempt_until: 0,
             unsent_exempt_until: 0,
             center: None,
@@ -1134,6 +1215,7 @@ impl Guest {
             sent_boss_bars: std::collections::HashMap::new(),
             vehicle_effects: None,
             menu_sent: vec![None; 46],
+            sent_carried: Some(None),
             menu_state: 0,
             sent_health: None,
             sent_xp: None,
@@ -1151,6 +1233,7 @@ impl Guest {
             sent_stuck: (0, 0),
             last_death: None,
             ack_up_to: std::cell::Cell::new(-1),
+            corrected_blocks: Default::default(),
             waypoint_ranges: std::cell::Cell::new(None),
             waypoint_icon: Default::default(),
             sent_selected: 0,
@@ -1232,7 +1315,7 @@ impl Guest {
             .send_many(run.iter().filter_map(|(_, s)| s.body()));
     }
     pub fn send(&self, packet: &play::Clientbound) {
-        if !self.participates_online() {
+        if !self.receives_packets() {
             return;
         }
         if self.record.is_some() {
@@ -1245,6 +1328,8 @@ impl Guest {
             play::Clientbound::Respawn(_) | play::Clientbound::Login(_)
         ) {
             self.sender.level_changing();
+            self.new_player
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let play::Clientbound::Ping(p) = packet {
             self.pings
@@ -1261,6 +1346,23 @@ impl Guest {
     /// offers it).
     pub fn negotiated_attachment_sync(&self) -> bool {
         crate::raw_payloads::negotiated(self.sender.payload_transport(), attachment_sync::CHANNEL)
+    }
+    /// Whether the guest's play epoch has head rotation sync negotiated (a vanilla client
+    /// never offers it).
+    pub fn negotiated_head_rotation_sync(&self) -> bool {
+        crate::raw_payloads::negotiated(
+            self.sender.payload_transport(),
+            head_rotation_sync::CHANNEL,
+        )
+    }
+    /// Whether the guest's play epoch has `horizon:mod_particle_data` negotiated: it reads a
+    /// mod particle's four numbers (`ParticleData::ModData`). An older Horizon build never
+    /// offers it and is sent the name-only entry instead.
+    pub fn negotiated_mod_particle_data(&self) -> bool {
+        crate::raw_payloads::negotiated(
+            self.sender.payload_transport(),
+            horizon_protocol::mod_particle_data::CHANNEL,
+        )
     }
     /// Whether the guest's play epoch has both `horizon:general_entity` and
     /// `horizon:attachment_sync` negotiated: only such clients are paired with
@@ -1394,10 +1496,9 @@ impl Guest {
             C::SetEntityMotion(p) if own(p.id) => {
                 Change::Velocity(horizon_protocol::buf::LpVec3::quantize(p.velocity))
             }
-            C::Explode(p) => match p.knockback {
-                Some(k) => Change::Knockback(k),
-                None => return,
-            },
+            // An explosion's push (26.4 sends it as its own packet, ahead of the
+            // explode packet): the impulse added to the player's velocity.
+            C::AddEntityMotion(p) if own(p.id) => Change::Knockback(p.impulse),
             C::UpdateAttributes(p) if own(p.id) => {
                 let speed = self.motion.as_ref().and_then(|m| {
                     m.attributes
@@ -2094,8 +2195,8 @@ fn write_consume_effect(
 }
 
 /// `Consumable.STREAM_CODEC` from `Consumable.CODEC`'s saved form. A field the
-/// stack leaves out is written at its codec default: 1.6 seconds, eat, the
-/// generic eat sound, particles, no effects.
+/// stack leaves out is written at its codec default: 1.6 seconds, eat, no
+/// sound, particles, no effects.
 fn write_consumable(
     value: &horizon_core::nbt::Tag,
     ids: &dyn Fn(&str, &str) -> Option<i32>,
@@ -2114,9 +2215,14 @@ fn write_consumable(
             .get("animation")
             .map_or(Some("eat".to_owned()), tag_text)?,
     )?);
+    // 26.4's `Optional<Holder<SoundEvent>>` has no default: absent means silent
+    // (old 26.3 saves are upgraded by the 26.4 datafix).
     match value.get("sound") {
-        Some(sound) => write_sound(sound, ids, w)?,
-        None => write_sound(&Tag::String("minecraft:entity.generic.eat".into()), ids, w)?,
+        Some(sound) => {
+            w.bool(true);
+            write_sound(sound, ids, w)?;
+        }
+        None => w.bool(false),
     }
     w.bool(
         value
@@ -2565,11 +2671,13 @@ fn write_effect_details(effect: &horizon_core::nbt::Tag, w: &mut horizon_protoco
     let flag =
         |key: &str, default: bool| crate::save::number(effect.get(key)).map_or(default, |v| v != 0);
     let visible = flag("show_particles", true);
-    w.varint(
-        crate::save::number(effect.get("amplifier"))
-            .unwrap_or(0)
-            .clamp(0, 255) as i32,
-    );
+    // The saved amplifier is the codec's unsigned byte: a byte of -56 is
+    // 200, as the local potion accessor reads it, not a signed -56.
+    let amplifier = match effect.get("amplifier") {
+        Some(horizon_core::nbt::Tag::Byte(amp)) => i32::from(*amp as u8),
+        other => crate::save::number(other).unwrap_or(0).clamp(0, 255) as i32,
+    };
+    w.varint(amplifier);
     w.varint(crate::save::number(effect.get("duration")).unwrap_or(0) as i32);
     w.bool(flag("ambient", false));
     w.bool(visible);
@@ -2807,6 +2915,10 @@ pub(super) fn network_stack(
             let hide = display
                 .and_then(|t| crate::save::number(t.get("hide_tooltip")))
                 .is_some_and(|v| v != 0);
+            let split = display
+                .and_then(|t| t.get("split_lines"))
+                .and_then(crate::item_data::component_bool)
+                .unwrap_or(true);
             let mut hidden: Vec<i32> = match display.and_then(|t| t.get("hidden_components")) {
                 Some(horizon_core::nbt::Tag::List(names)) => names
                     .iter()
@@ -2825,7 +2937,11 @@ pub(super) fn network_stack(
             }
             stack.added.push((
                 horizon_protocol::item::component::TOOLTIP_DISPLAY,
-                horizon_protocol::item::Component::TooltipDisplay { hide, hidden },
+                horizon_protocol::item::Component::TooltipDisplay {
+                    split,
+                    hide,
+                    hidden,
+                },
             ));
         }
         // `painting/variant`: a reference into the synced registry.
@@ -3452,10 +3568,8 @@ mod tests {
             spawn: play::SpawnInfo {
                 dimension_type: 1,
                 dimension: "minecraft:the_nether".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -3502,6 +3616,7 @@ mod tests {
         let mut w = horizon_protocol::buf::Writer::new();
         w.f32(3.2);
         w.varint(8);
+        w.bool(true);
         w.varint(301);
         w.bool(false);
         w.varint(1);
@@ -3517,7 +3632,18 @@ mod tests {
         w.f32(1.0);
         assert_eq!(bytes, w.data);
         let (defaults, _) = parse_snbt("{}").unwrap();
-        assert!(builtin_component("minecraft:consumable", &defaults, &ids).is_some());
+        let Some(horizon_protocol::item::Component::Raw(default_bytes)) =
+            builtin_component("minecraft:consumable", &defaults, &ids)
+        else {
+            panic!("default consumable not written");
+        };
+        let mut dw = horizon_protocol::buf::Writer::new();
+        dw.f32(1.6);
+        dw.varint(1);
+        dw.bool(false);
+        dw.bool(true);
+        dw.varint(0);
+        assert_eq!(default_bytes, dw.data);
         let (unknown, _) = parse_snbt(r#"{animation:"juggle"}"#).unwrap();
         assert!(builtin_component("minecraft:consumable", &unknown, &ids).is_none());
     }
@@ -3853,6 +3979,7 @@ mod tests {
         assert_eq!(
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
+                split: true,
                 hide: true,
                 hidden: vec![component::ENCHANTMENTS, component::LORE],
             })
@@ -3871,6 +3998,7 @@ mod tests {
         assert_eq!(
             sent.component(component::TOOLTIP_DISPLAY),
             Some(&Component::TooltipDisplay {
+                split: true,
                 hide: false,
                 hidden: vec![component::LORE, component::BANNER_PATTERNS],
             })
@@ -3920,12 +4048,13 @@ mod tests {
                 rest: Vec::new(),
             })
         );
-        // A colour, a speed II effect for 600 ticks (the default particles and
-        // icon), an effect the connection has no id for, and a name: with no type.
+        // A colour, an effect for 600 ticks whose saved unsigned amplifier
+        // byte is 200 (the default particles and icon), an effect the
+        // connection has no id for, and a name: with no type.
         let effect = |id: &str| {
             Tag::compound([
                 ("id", Tag::String(id.into())),
-                ("amplifier", Tag::Byte(1)),
+                ("amplifier", Tag::Byte(-56)),
                 ("duration", Tag::Int(600)),
             ])
         };
@@ -3941,7 +4070,7 @@ mod tests {
         // ambient, particles, icon, no hidden effect) then the optional name.
         let mut tail = Writer::new();
         tail.varint(1);
-        for v in [1, 1, 600] {
+        for v in [1, 200, 600] {
             tail.varint(v);
         }
         for b in [false, true, true, false] {
@@ -4126,6 +4255,94 @@ mod tests {
         assert!(g.within_interaction_range(&context, [10, 64, 0], 4.0));
         assert!(!g.within_interaction_range(&context, [10, 64, 1], 4.0));
         assert!(!g.within_interaction_range(&context, [2, 64, 0], 4.0));
+    }
+
+    /// `within_block_range` reads the guest's `BLOCK_INTERACTION_RANGE`
+    /// attribute, not the survival/creative defaults `may_reach_block`
+    /// falls back to without a body: a modified range reaches further at
+    /// the same buffer.
+    #[test]
+    fn within_block_range_reads_the_guests_block_interaction_range() {
+        let Some((_assets, resources)) = resources() else {
+            return;
+        };
+        let mut g = guest_at([0.5, 64.0, 0.5]);
+        // Survival (4.5 + 1 from the eyes): five blocks off horizontally,
+        // not one further.
+        assert!(g.within_block_range([5, 64, 0], 1.0));
+        assert!(!g.within_block_range([6, 64, 0], 1.0));
+        // `/attribute ... block_interaction_range base set 9`.
+        let mut m = PlayerMotion::new(&resources, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        set_base(&mut m, "minecraft:block_interaction_range", 9.0);
+        g.motion = Some(Box::new(m));
+        assert!(g.within_block_range([10, 64, 0], 1.0));
+        assert!(!g.within_block_range([11, 64, 0], 1.0));
+    }
+
+    /// The `reach` cases of tools/test_special_attack_parity.py: the guest
+    /// check against vanilla `Player.isWithinBlockInteractionRange`, one
+    /// `reach <bool>` row per case. Only the harness's run of this binary
+    /// (its env var set) reaches this; without it, it does nothing.
+    #[test]
+    #[ignore = "needs prepared resources and HORIZON_REACH_CASES=INPUT,OUTPUT"]
+    fn reach_cases_without_world_startup() {
+        let Some(spec) = std::env::var_os("HORIZON_REACH_CASES") else {
+            return;
+        };
+        let spec = spec.to_string_lossy();
+        let (input, output) = spec
+            .split_once(',')
+            .expect("HORIZON_REACH_CASES=INPUT,OUTPUT");
+        let text = std::fs::read_to_string(input).expect("reach cases input");
+        let Some((_assets, resources)) = resources() else {
+            panic!("prepared resources required for reach cases");
+        };
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).expect("reach case json");
+            let Some(op) = case.get("reach") else {
+                continue;
+            };
+            let pos = &op["player"];
+            let at = [
+                pos[0].as_f64().unwrap(),
+                pos[1].as_f64().unwrap(),
+                pos[2].as_f64().unwrap(),
+            ];
+            let mut g = guest_at(at);
+            let creative = op["creative"].as_bool().unwrap_or(false);
+            if creative {
+                g.game_mode = CREATIVE;
+            }
+            if op["body"].as_bool().unwrap_or(true) {
+                let mut m = PlayerMotion::new(&resources, Vec3::new(at[0], at[1], at[2])).unwrap();
+                if let Some(base) = op["base"].as_f64() {
+                    set_base(&mut m, "minecraft:block_interaction_range", base);
+                }
+                if creative {
+                    m.set_modifier(
+                        "minecraft:block_interaction_range",
+                        "minecraft:creative_mode_block_range",
+                        0.5,
+                        "add_value",
+                        true,
+                    )
+                    .unwrap();
+                }
+                g.motion = Some(Box::new(m));
+            }
+            let target = &op["pos"];
+            let t = [
+                target[0].as_i64().unwrap() as i32,
+                target[1].as_i64().unwrap() as i32,
+                target[2].as_i64().unwrap() as i32,
+            ];
+            rows.push(format!(
+                "reach {}",
+                g.within_block_range(t, op["buffer"].as_f64().unwrap_or(0.0))
+            ));
+        }
+        std::fs::write(output, rows.join("\n") + "\n").unwrap();
     }
 
     /// A shulker box's `minecraft:container` crosses to a guest, so its

@@ -164,10 +164,25 @@ impl Game<'_> {
                 let closes = self.screen != Screen::Playing || self.title.is_some();
                 self.decide_screen(&current, &new, closes)
             };
+            // Closing a title replacement returns to the stock title mode:
+            // a `ModScreen` answer to that close must not cover it again and
+            // trap Escape. `Cancel` still keeps the replacement open.
+            let closing_title_replacement =
+                screen == Screen::Playing && self.title_replacement_up();
             match decision {
                 ScreenDecision::Keep => return,
-                ScreenDecision::ModScreen(mod_id) => {
-                    replaced = (screen != Screen::Playing && screen != Screen::Mod).then_some(screen);
+                ScreenDecision::ModScreen(mod_id) if !closing_title_replacement => {
+                    replaced = if screen != Screen::Playing && screen != Screen::Mod {
+                        Some(ReplacedScreen::Stock(screen))
+                    } else if screen == Screen::Playing {
+                        // Returning to the title: the covered mode is the
+                        // replacement identity.
+                        self.title
+                            .as_ref()
+                            .map(|title| ReplacedScreen::Title(title.mode.id()))
+                    } else {
+                        None
+                    };
                     screen = Screen::Mod;
                     owner = Some(mod_id);
                 }
@@ -176,6 +191,8 @@ impl Game<'_> {
                         return;
                     }
                 }
+                // Closing a title replacement: fall through to the stock mode.
+                ScreenDecision::ModScreen(_) => {}
                 ScreenDecision::Open => {}
             }
             // The title is observed as an overlay. Its Closing just fired;
@@ -198,7 +215,7 @@ impl Game<'_> {
             self.ui.options.discard_draw();
         }
         if self.screen == Screen::Mod
-            && self.native_replaced_screen == Some(Screen::Inventory)
+            && self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory))
             && requested != Screen::Inventory
         {
             // Leaving an inventory replacement (Escape, `mod_screen_close`, or
@@ -240,16 +257,23 @@ impl Game<'_> {
         new: &ScreenView<'_>,
         closes: bool,
     ) -> ScreenDecision {
+        // Protected title modes (onboarding, the account ban notice) are
+        // never covered, cancelled, or diverted: they preempt a replacement
+        // and show as asked, whatever a listener answers.
+        let protected = [current.id, new.id]
+            .iter()
+            .any(|id| matches!(*id, "onboarding" | "ban_notice"));
         match self.screen_change(current, new, true, closes) {
             Some(Answered {
                 answer: ScreenOpening::Cancel,
                 ..
-            }) => ScreenDecision::Keep,
+            }) if !protected => ScreenDecision::Keep,
             Some(Answered {
                 answer: ScreenOpening::ModScreen,
                 mod_id,
                 ..
-            }) if !self.mod_screen_blocked()
+            }) if !protected
+                && !self.mod_screen_blocked()
                 && self.settings.file.bool("horizonAllowModScreenReplacement") =>
             {
                 ScreenDecision::ModScreen(mod_id)
@@ -258,7 +282,7 @@ impl Game<'_> {
                 answer: ScreenOpening::Vanilla(target),
                 mod_id,
                 ..
-            }) => ScreenDecision::Vanilla(target, mod_id),
+            }) if !protected => ScreenDecision::Vanilla(target, mod_id),
             _ => ScreenDecision::Open,
         }
     }
@@ -381,6 +405,7 @@ impl Game<'_> {
     /// What `set_screen` does once the hooks have answered: `screen` opens,
     /// and the mod `owner`'s own screen when one answered `ModScreen`.
     fn apply_screen(&mut self, screen: Screen, owner: Option<&str>) {
+        self.screen_state.build.clear_drawn_widgets();
         let leaving_mod_screen = self.screen == Screen::Mod && screen != Screen::Mod;
         let abandoning_menu =
             leaving_mod_screen && screen != Screen::Inventory && self.mod_screen_menu().is_some();
@@ -509,6 +534,13 @@ impl Game<'_> {
         self.observe_view(self.screen_change_view(self.screen))
             .title
     }
+    /// A mod screen covers a title mode: while a mod screen is up for it
+    /// (`native_replaced_screen` is `Title`) and the title is still there.
+    pub(in crate::game) fn title_replacement_up(&self) -> bool {
+        self.screen == Screen::Mod
+            && matches!(self.native_replaced_screen, Some(ReplacedScreen::Title(_)))
+            && self.title.is_some()
+    }
     /// A mod's own screen cannot open now: over a book, a sign editor, a
     /// dialog or a prompt, with neither a player nor a title screen, while a
     /// world loads, or on a guest's behalf.
@@ -559,7 +591,7 @@ impl Game<'_> {
             ScreenDecision::Keep => return false,
             ScreenDecision::ModScreen(mod_id) => {
                 if self.screen == Screen::Mod
-                    && self.native_replaced_screen == Some(Screen::Inventory)
+                    && self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Inventory))
                 {
                     self.close_container();
                 }
@@ -633,21 +665,38 @@ impl Game<'_> {
     /// from the title screen shown to the new one, then `screen_closing` for
     /// the one it leaves, and the change applies unless a mod answered
     /// `Cancel`. `ModScreen` covers the current title mode rather than
-    /// changing it. Then `screen_init_post` follows and the
-    /// frame's observer is told, so it does not announce it again. Each call
-    /// also sets the title's gate: when no mod listens to the screen hooks
-    /// (`screen_hooks_heard`), `set_mode` applies at once. Run after each window
-    /// event and control command, and each frame.
+    /// changing it, governed by `horizonAllowModScreenReplacement`, with
+    /// `replaced_screen` reporting the covered mode; protected modes
+    /// (onboarding, the ban notice) are never covered and preempt a
+    /// replacement. Then `screen_init_post` follows and the frame's
+    /// observer is told, so it does not announce it again. Each call also
+    /// sets the title's gate: when no mod listens to the screen hooks
+    /// (`screen_hooks_heard`), `set_mode` applies at once. Run after each
+    /// window event and control command, and each frame.
     pub(super) fn settle_title_mode(&mut self) {
         let gated = self.screen_hooks_heard();
+        let replacement_up = self.title_replacement_up();
         let Some(title) = self.title.as_mut() else {
             return;
         };
         title.gated = gated;
         let Some((mode, pending)) = title.take_requested() else {
+            let changed_title = self.screen == Screen::Playing
+                && self
+                    .screen_state
+                    .build
+                    .drawn_widgets
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|drawn| drawn.id != title.mode.id());
+            if changed_title {
+                self.screen_state.build.clear_drawn_widgets();
+            }
             return;
         };
-        let (current, id) = (title.mode.id(), mode.id());
+        let covered = title.mode.id();
+        let current = if replacement_up { "mod" } else { covered };
+        let id = mode.id();
         // What changed before is told first.
         let now = self.observed_now();
         self.observe_change(now);
@@ -672,6 +721,7 @@ impl Game<'_> {
                     title.reject_requested(pending);
                 }
                 self.apply_screen_with_mod_book(Screen::Mod, Some(mod_id));
+                self.native_replaced_screen = Some(ReplacedScreen::Title(covered));
                 self.screen_state.observed = self.observed_now();
                 let observed = self
                     .observed_now()
@@ -695,6 +745,9 @@ impl Game<'_> {
             title.apply_requested(mode, pending);
             title.clear_removed_children();
         }
+        if self.title_replacement_up() {
+            self.apply_screen(Screen::Playing, None);
+        }
         self.build_screen();
         self.screen_state.observed = self.observed_now();
         self.run_screen_init_post_id(id);
@@ -706,7 +759,8 @@ impl Game<'_> {
     /// screen, then `screen_closing` for an overlay it replaces, before it
     /// shows; `screen_init_post` follows. `Cancel` cannot keep the title
     /// shut with no world open, but a mod can cover it with its own screen
-    /// or select another title mode.
+    /// or select another title mode, under the replacement option and never
+    /// over a protected mode.
     pub(super) fn show_title(&mut self, mut title: horizon_client::title::Title) {
         title.set_rule_registry(Arc::new(crate::game::api_values::game_rule_registry()));
         self.show_title_with_registry(title);
@@ -731,7 +785,11 @@ impl Game<'_> {
                 "Mod `{mod_id}` asked screen_opening for ScreenTarget::{target:?} while a world is opening"
             );
         }
+        if self.title_replacement_up() {
+            self.apply_screen(Screen::Playing, None);
+        }
         self.title = None;
+        self.screen_state.build.clear_drawn_widgets();
         self.screen_state.removed_children.clear();
         self.build_screen();
         self.screen_state.observed = self.observed_now();
@@ -756,7 +814,16 @@ impl Game<'_> {
         let from = match (from, self.title.as_ref()) {
             (Some(old), _) => Some(old.view()),
             // No renderer yet (startup, a test): the title is still known.
-            (None, Some(title)) => Some(screen_view_with_id(&none, title.mode.id())),
+            // A title replacement is the screen actually closing, so it
+            // reports as `mod`, as Escape and `settle_title_mode` report it.
+            (None, Some(title)) => Some(screen_view_with_id(
+                &none,
+                if self.title_replacement_up() {
+                    "mod"
+                } else {
+                    title.mode.id()
+                },
+            )),
             (None, None) => from_screen,
         };
         let to = to.map(|id| screen_view_with_id(&none, id));
@@ -794,6 +861,7 @@ impl Game<'_> {
             _ => true,
         };
         if changed {
+            self.screen_state.build.clear_drawn_widgets();
             let old = self
                 .screen_state
                 .observed
@@ -837,6 +905,7 @@ impl Game<'_> {
     /// built controls in registration order, applying any removals until
     /// the next re-init.
     pub(super) fn run_screen_init_post(&mut self, screen: &ScreenView<'_>) {
+        self.screen_state.build.clear_drawn_widgets();
         self.native_screen_init_pre(screen);
         self.native_screen_init_post(screen);
         if !mod_api::__private::listened(mod_api::HookId::ScreenInitPostV2) {
@@ -1168,6 +1237,7 @@ impl Game<'_> {
         // joined first): its social properties apply from here too, not only
         // while a title exists to poll them.
         crate::title::apply_fetched_account_properties();
+        self.refresh_chat_abilities();
         let blocked = self.toasts_held() || self.toast_slots_used() & 1 != 0;
         let pending = self.title.as_mut().and_then(|title| {
             title.poll_backup();
@@ -1236,6 +1306,7 @@ impl Game<'_> {
             HookId::ScreenRenderBackground,
             HookId::ScreenRenderForeground,
             HookId::ScreenRenderPost,
+            HookId::ScreenWidgets,
         ]
         .into_iter()
         .any(mod_api::__private::listened)
@@ -1244,10 +1315,21 @@ impl Game<'_> {
     pub(super) fn screen_render_begin(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) -> bool {
         let mut canceled = false;
         self.native_screen_render_pre(draw, screen, &mut canceled);
+        self.screen_state.build.widget_render_canceled.set(canceled);
         !canceled
     }
     /// `Render.Post`, including when Pre cancelled the screen's drawing.
     pub(super) fn screen_render_end(&self, draw: &mut HudBatch, screen: &ScreenView<'_>) {
+        if self
+            .screen_state
+            .build
+            .widget_render_canceled
+            .replace(false)
+        {
+            self.screen_state.build.clear_drawn_widgets();
+        } else {
+            self.draw_screen_widgets(draw, screen);
+        }
         self.native_screen_render_post(draw, screen);
     }
     /// The open screen as a native mod sees it (`ScreenView`): its id,
@@ -1421,11 +1503,7 @@ impl Game<'_> {
         let Some(screen) = self.screen_view_now() else {
             return;
         };
-        self.native_screen_pointer_motion(
-            &screen,
-            *delta,
-            super::glfw_modifiers(self.modifiers),
-        );
+        self.native_screen_pointer_motion(&screen, *delta, super::glfw_modifiers(self.modifiers));
     }
     /// The Post of a mouse input whose Pre let it through, once the screen's
     /// own handling has run. The screen is the one open then (none, and no
@@ -1810,10 +1888,7 @@ pub(super) fn use_totem(level: DamageLevel<'_>, hurting: Hurting<'_>, off_hand: 
 /// `native_living_death_protection` for the damage code: a non-hand protective item stack
 /// supplied after neither hand carried one, or `None` when no listener supplies a non-empty stack
 /// or any listener cancels.
-pub(super) fn death_protection(
-    level: DamageLevel<'_>,
-    hurting: Hurting<'_>,
-) -> Option<ItemStack> {
+pub(super) fn death_protection(level: DamageLevel<'_>, hurting: Hurting<'_>) -> Option<ItemStack> {
     if !mod_api::__private::listened(mod_api::HookId::LivingDeathProtection) {
         return None;
     }
@@ -2938,7 +3013,8 @@ impl Game<'_> {
                 self.mod_screen_detached_menu = None;
                 return;
             }
-            let creative = self.native_replaced_screen == Some(Screen::Creative);
+            let creative =
+                self.native_replaced_screen == Some(ReplacedScreen::Stock(Screen::Creative));
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
                 // `screen_opening` kept it open.

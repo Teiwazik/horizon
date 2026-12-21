@@ -11,14 +11,17 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from tests.environment import patched_environment
+
+if __package__:
+    from .environment import patched_environment, workflow_bash
+else:
+    from environment import patched_environment, workflow_bash
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -31,12 +34,11 @@ VERIFY_PARTS = ("verify-scope", "verify-tree", "verify-lint", "verify-server", "
 WINDOWS_WASM_JOB = "verify-windows-wasm-cache"
 # native-clippy runs on hosted Windows/macOS, so verify judges it alongside the pooled parts above.
 VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB, "native-clippy")
-# On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
-BASH = shutil.which("bash")
+BASH = workflow_bash()
 
 
 def bash_at_least(major: int, minor: int) -> bool:
-    """Whether the bash on PATH is this version or later. `set -u` treats an empty array as unbound before 4.4, and
+    """Whether the selected bash is this version or later. `set -u` treats an empty array as unbound before 4.4, and
     macOS ships 3.2; the plan step expands one."""
     if not BASH:
         return False
@@ -1176,7 +1178,11 @@ class InstallRustTests(unittest.TestCase):
                 path = Path(scratch) / name
                 path.write_text("#!/usr/bin/env bash\n" + body, newline="\n")
                 path.chmod(0o755)
-            env = {**os.environ, "HOSTED": "true", **env, "PATH": scratch + os.pathsep + os.environ["PATH"]}
+            # These tests cover apt beside rustup, not sccache: without the opt-out an inherited GITHUB_ENV on a
+            # hosted runner sends install_rust.sh into its real sccache download (120 s per attempt, 3 retries),
+            # past the 60 s cap below, instead of the warn-and-compile-uncached path.
+            env = {**os.environ, "HOSTED": "true", "HORIZON_NO_SCCACHE": "1", **env,
+                   "PATH": scratch + os.pathsep + os.environ["PATH"]}
             return subprocess.run([BASH, str(ROOT / "tools/ci/install_rust.sh"), *packages], env=env,
                                   capture_output=True, text=True, timeout=60)
 

@@ -2861,11 +2861,47 @@ def world_misc():
         cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
         cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
         cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        # /rotate on the remaining kinds turns the slot each save reads Rotation from.
+        cmd('/summon minecraft:tnt 18.5 230 12.5 {NoGravity:1b,Fuse:10000,Tags:["rottnt"]}'),
+        cmd('/rotate @e[type=minecraft:tnt,tag=rottnt,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
+        cmd('/summon minecraft:falling_block 20.5 230 12.5 {BlockState:{Name:"minecraft:sand"},Time:10000,NoGravity:1b,Tags:["rotfall"]}'),
+        cmd('/rotate @e[type=minecraft:falling_block,tag=rotfall,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:falling_block,tag=rotfall,limit=1] Rotation'),
+        cmd('/summon minecraft:trident 22.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:["rottrident"]}'),
+        cmd('/rotate @e[type=minecraft:trident,tag=rottrident,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:trident,tag=rottrident,limit=1] Rotation'),
+        cmd('/summon minecraft:end_crystal 24.5 230 12.5 {Tags:["rotcrystal"]}'),
+        cmd('/rotate @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] Rotation'),
+        cmd('/summon minecraft:area_effect_cloud 26.5 230 12.5 {Duration:100000,Tags:["rotcloud"]}'),
+        cmd('/rotate @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] Rotation'),
+        cmd('/summon minecraft:ominous_item_spawner 28.5 230 12.5 {item:{id:"minecraft:diamond",count:1},spawn_item_after_ticks:1000000,Tags:["rotspawn"]}'),
+        cmd('/rotate @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] Rotation'),
+        # The rotation readers see the turn (paintings, the dragon, rockets and cushions are
+        # covered by the Rust daily test: a painting's saved yaw is its facing's, a dragon
+        # summon loads a fight, and a rocket or cushion does not stay put to be read back).
+        cmd('/execute if entity @e[type=minecraft:tnt,tag=rottnt,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:falling_block,tag=rotfall,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:trident,tag=rottrident,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:end_crystal,tag=rotcrystal,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute as @e[type=minecraft:tnt,tag=rottnt,limit=1] at @s run rotate @s ~ ~'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
         cmd('/kill @e[tag=rotstand]'),
         cmd('/kill @e[tag=rotitem]'),
         cmd('/kill @e[tag=rotpig]'),
         cmd('/kill @e[tag=rotororb]'),
         cmd('/kill @e[tag=rotarrow]'),
+        cmd('/kill @e[tag=rottnt]'),
+        cmd('/kill @e[tag=rotfall]'),
+        cmd('/kill @e[tag=rottrident]'),
+        cmd('/kill @e[tag=rotcrystal]'),
+        cmd('/kill @e[tag=rotcloud]'),
+        cmd('/kill @e[tag=rotspawn]'),
         cmd('/tp @s 8.5 230 8.5 0 0'),
         cmd('/locate biome minecraft:plains'),
         cmd('/locate biome #minecraft:is_ocean'),
@@ -5535,9 +5571,11 @@ def stand_saved_fall():
                 ops.append(cmd(f'/execute if data entity {uuid} {{NoGravity:1b,Pos:[{x}d,205d,4.5d],Motion:[0d,0d,0d],fall_distance:0d}}', expect_result=1))
             else:
                 ops.append(cmd(f'/execute unless data entity {uuid} {{NoGravity:1b}}', expect_result=1))
-                # Independently measured on Java 26.3; the suffix also checks Double type.
-                distance = {0: '0.0', 1: '0.0', 2: '0.07840000092983246',
-                            3: '0.23363199830055237', 5: '0.7684761881828308'}[ticks]
+                # 26.4: gravity/drag and fallDistance accumulation are double
+                # (travelInAir doubles, fallDistance is a double field), so the
+                # one-tick-lagged descent sums differ from 26.3's float values.
+                distance = {0: '0.0', 1: '0.0', 2: '0.07840000152589255',
+                            3: '0.2336320060424839', 5: '0.7684762024129839'}[ticks]
                 ops.append(cmd(f'/execute if data entity {uuid} {{fall_distance:{distance}d}}', expect_result=1))
             full = cmd(f'/data get entity {uuid}', record=False)
             full['trace'] = True
@@ -8342,7 +8380,10 @@ def reinforcement_room(legacy=False):
     ops = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule spawn_monsters true',
                 '/gamerule mob_drops false', '/gamerule advance_time false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
-    ops += [{'op': 'settle'}]
+    # The loaded checks below cover the whole forceloaded 8x8 chunks, beyond
+    # the 5x5 the driver's settle waits for by itself: wait for those chunks
+    # to be entity-ticking (`/execute if loaded`'s bar) explicitly.
+    ops += [{'op': 'settle', 'required_chunks': [[cx, cz] for cx in range(-4, 4) for cz in range(-4, 4)]}]
     for x in range(-64, 64, 16):
         for z in range(-64, 64, 16):
             ops += [cmd(f'/execute if loaded {x} -63 {z}', expect_result=1)]

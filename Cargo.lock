@@ -1382,6 +1382,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2537,7 +2538,6 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "horizon-client-core",
- "horizon-engine-slots",
  "horizon-hooks",
  "horizon-mod-api-macros",
  "horizon-theme",
@@ -2561,7 +2561,6 @@ dependencies = [
  "flate2",
  "fs4",
  "getrandom 0.3.4",
- "gilrs",
  "glam",
  "horizon-anticheat",
  "horizon-antidupe",
@@ -2616,7 +2615,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "smallvec",
- "socket2 0.5.10",
+ "socket2 0.6.7",
  "tempfile",
  "unicode-bidi",
  "ureq",
@@ -2643,6 +2642,7 @@ dependencies = [
  "horizon-client-core",
  "horizon-client-input",
  "horizon-command",
+ "horizon-controllers",
  "horizon-core",
  "horizon-engine-slots",
  "horizon-guest-stack",
@@ -2663,6 +2663,8 @@ dependencies = [
  "horizon-pvp-hud",
  "horizon-shader-api",
  "horizon-shaders",
+ "horizon-simd",
+ "horizon-splitscreen",
  "horizon-system",
  "horizon-theme",
  "horizon-threads",
@@ -2703,11 +2705,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "horizon-controllers"
+version = "0.1.0"
+
+[[package]]
 name = "horizon-core"
 version = "0.1.0"
 dependencies = [
  "horizon-simd",
  "libm",
+ "lz4_flex",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -2966,7 +2973,6 @@ dependencies = [
 name = "horizon-mod-api-gen-tests"
 version = "0.1.0"
 dependencies = [
- "horizon-client-core",
  "horizon-core",
  "horizon-mod-api-gen",
  "horizon-mod-api-macros",
@@ -3384,8 +3390,11 @@ name = "horizon-protocol"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "curve25519-dalek",
  "flate2",
  "getrandom 0.3.4",
+ "hkdf",
+ "hmac 0.12.1",
  "horizon-core",
  "horizon-mod-runtime",
  "horizon-threads",
@@ -3516,12 +3525,20 @@ dependencies = [
  "horizon-core",
  "naga",
  "png",
+ "spirv",
  "zip",
 ]
 
 [[package]]
 name = "horizon-simd"
 version = "0.1.0"
+
+[[package]]
+name = "horizon-splitscreen"
+version = "0.1.0"
+dependencies = [
+ "winit",
+]
 
 [[package]]
 name = "horizon-stage"
@@ -3586,6 +3603,7 @@ dependencies = [
  "horizon-assets",
  "horizon-core",
  "horizon-mod-api-macros",
+ "horizon-simd",
  "horizon-threads",
  "indexmap",
  "libm",

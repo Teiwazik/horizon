@@ -57,6 +57,7 @@ struct Scenario {
     thunder: bool,
     origin: [i32; 2],
     blocks: Vec<Vec<String>>,
+    block_changes: Vec<(i32, [i32; 3], String)>,
     player: Option<[f64; 3]>,
     creative: bool,
     /// The tick from which the player faces another yaw.
@@ -112,6 +113,11 @@ fn parse(text: &str) -> Vec<Scenario> {
             "fill" | "block" | "chest" => {
                 s.blocks.push(f.iter().map(|x| (*x).to_owned()).collect())
             }
+            "at" if f[2] == "block" => s.block_changes.push((
+                f[1].parse().unwrap(),
+                [f[3], f[4], f[5]].map(|v| v.parse().unwrap()),
+                f[6].to_owned(),
+            )),
             "heart" => s.hearts.push(f.iter().map(|x| (*x).to_owned()).collect()),
             "hurt" => s.hurts.push((f[1].parse().unwrap(), f[2].parse().unwrap())),
             "feed" => s
@@ -716,12 +722,6 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     }
 }
 
-/// The armadillo scenarios run NoAI, so its brain never ticks: the default
-/// activity stays and no memory is ever set, which is what the oracle prints.
-fn armadillo_brain(m: &Mob) -> Option<(String, String)> {
-    (m.species() == Species::Armadillo && m.no_ai).then(|| ("core|idle".to_string(), String::new()))
-}
-
 /// `player_down`: the scenario's player is no valid target (creative, or
 /// killed this tick).
 fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i64) {
@@ -829,8 +829,8 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let brain = horizon_client::mobs::villager_brain::describe(m)
         .or_else(|| horizon_client::mobs::warden_brain::describe(m))
         .or_else(|| horizon_client::mobs::monster_brain::describe(m))
-        .or_else(|| horizon_client::mobs::animal_brain::describe(m))
-        .or_else(|| armadillo_brain(m));
+        .or_else(|| horizon_client::mobs::armadillo::describe(m))
+        .or_else(|| horizon_client::mobs::animal_brain::describe(m));
     if let Some((acts, mem)) = brain {
         let _ = write!(out, "\tact {acts}\tmem {mem}");
     }
@@ -1258,6 +1258,7 @@ pub fn main() -> horizon_client::Result<()> {
                 alive: true,
                 health: 20.0,
                 invulnerable: false,
+                entity_invulnerable: false,
                 creative: s.creative,
                 sneaking: false,
                 swimming: false,
@@ -1386,7 +1387,29 @@ pub fn main() -> horizon_client::Result<()> {
         }
         let mut dropped_leads = 0;
         for t in 1..=s.ticks {
+            let mut snapshot: Vec<Seen> = mobs
+                .iter()
+                .filter(|m| !m.removed)
+                .map(|m| seen(m, &items))
+                .collect();
+            let mut writes = Vec::new();
+            for &(tick, [x, y, z], ref block) in &s.block_changes {
+                if tick == t {
+                    let old = world.block(x, y, z);
+                    let new = state(registry, block);
+                    world.set(x, y, z, new)?;
+                    writes.push(((x, y, z), old.0, new.0, world.game_time));
+                }
+            }
+            // The oracle places blocks before ServerLevel.tickTime.
             world.game_time += 1;
+            if !writes.is_empty() {
+                let w = mob_world!(&snapshot);
+                let changes = horizon_client::mobs::collision_changes(&w, &writes);
+                for mob in &mut mobs {
+                    horizon_client::mobs::blocks_changed(mob, &w, &changes);
+                }
+            }
             if s.daycycle {
                 world.day_time = s.time + i64::from(t);
             }
@@ -1434,11 +1457,6 @@ pub fn main() -> horizon_client::Result<()> {
                 p.look = [f64::from(sin), -0.0, f64::from(cos)];
                 p.yaw = yaw;
             }
-            let mut snapshot: Vec<Seen> = mobs
-                .iter()
-                .filter(|m| !m.removed)
-                .map(|m| seen(m, &items))
-                .collect();
             // The snapshot by position, kept as the game keeps it.
             let mut grid = SeenGrid::new(snapshot.iter().map(|e| e.bounds));
             let w = mob_world!(&snapshot);

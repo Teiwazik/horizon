@@ -29,6 +29,7 @@ pub mod extras_hud;
 #[doc(hidden)]
 pub mod first_person;
 pub(crate) mod fluid_draw;
+pub(crate) mod focus_target;
 // hidden: a module of game-side types; mods use their re-exports
 #[doc(hidden)]
 pub mod fog;
@@ -42,6 +43,7 @@ pub mod hud_layout;
 #[doc(hidden)]
 pub mod hud_mode;
 pub(crate) mod input_glyph;
+pub(crate) mod item_extensions;
 pub(crate) mod kept_models;
 pub(crate) mod key_mapping;
 pub(crate) mod keyframe_animation;

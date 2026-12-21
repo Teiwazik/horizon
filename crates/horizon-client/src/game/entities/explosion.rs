@@ -202,6 +202,7 @@ impl BlockInteraction {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ExplosionSource {
     silent: bool,
+    tnt_owner: Option<u128>,
     pub(super) portal_proof: bool,
     /// The entity that exploded and its kind (`Explosion.getDirectSourceEntity`), when known.
     entity: Option<(u32, &'static str)>,
@@ -209,6 +210,11 @@ pub(super) struct ExplosionSource {
     event: crate::game::sculk::BlastEventSource,
 }
 impl ExplosionSource {
+    /// Keep attribution on this blast so nested explosions cannot inherit it.
+    pub(super) fn with_tnt_owner(mut self, owner: Option<u128>) -> Self {
+        self.tnt_owner = owner;
+        self
+    }
     pub(super) fn with_silence(mut self, silent: bool) -> Self {
         self.silent = silent;
         self
@@ -2156,7 +2162,7 @@ impl Game<'_> {
         // (its own detonate, a nested `level_explode`) keeps its own list.
         let outer = std::mem::take(&mut self.combat.blast_hit_list);
         let outer_ids = std::mem::take(&mut self.combat.blast_hit_ids);
-        self.explosion_detonate(center, radius, &mut targets);
+        self.explosion_detonate(center, radius, source.tnt_owner, &mut targets);
         let pushed = self.explosion_hurt_entities(
             center,
             radius,
@@ -2362,10 +2368,18 @@ impl Game<'_> {
             // tables' survives_explosion and explosion_decay draw from their
             // random sequence.
             let decay = (interaction == BlockInteraction::DestroyWithDecay).then_some(radius);
-            let place = self.loot_place_with_block(
+            let block_entity = self.loot_block_entity(pos, &name);
+            let implicit = block_entity
+                .as_ref()
+                .and_then(|_| self.mod_entity_components(pos));
+            let mut place = self.loot_place_with_block(
                 pos.map(|v| f64::from(v) + 0.5),
-                self.loot_block_entity(pos, &name),
+                block_entity,
                 Some(state),
+            );
+            crate::game::api_values::add_implicit_components(
+                &mut place.block_entity_components,
+                implicit,
             );
             // `Explosion.getDirectSourceEntity`.
             let entity = self
@@ -3106,6 +3120,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Default::default(),
             item_stack_limits: Default::default(),
             attribute_bounds: Default::default(),

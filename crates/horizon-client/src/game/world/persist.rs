@@ -404,13 +404,14 @@ pub(super) fn mark_fresh(tag: &mut Tag) {
 const SAME_LEVEL_MOVE: &str = "horizon:same_level_move";
 
 /// `PrimedTnt.readAdditionalSaveData`: `getShortOr("fuse", 80)` accepts any
-/// numeric tag; floating values floor to int before the short narrowing.
+/// numeric tag; floating values floor and saturate into the short range
+/// (26.4 `NumericTag.shortValue`), integral tags wrap.
 pub(super) fn tnt_fuse(tag: &Tag) -> i32 {
-    i32::from(match tag.get("fuse") {
-        Some(Tag::Float(v)) => f32::from_bits(*v).floor() as i32 as i16,
-        Some(Tag::Double(v)) => f64::from_bits(*v).floor() as i32 as i16,
-        other => horizon_client::save::number(other).unwrap_or(80) as i16,
-    })
+    i32::from(
+        tag.get("fuse")
+            .and_then(horizon_client::nbt_path::short_value)
+            .unwrap_or(80),
+    )
 }
 
 /// Whether `tag` was queued as a move within its level; the mark comes off.
@@ -817,16 +818,15 @@ impl Game<'_> {
             (s.block_ticks.clone(), s.fluid_ticks.clone())
         });
         let loaded = !blocks.is_empty() || !fluids.is_empty();
-        if self
+        let added = self
             .block_ticks
             .add_chunk(
                 pos,
                 ChunkTicks::from_saved(blocks),
                 ChunkTicks::from_saved(fluids),
             )
-            .is_ok()
-            && loaded
-        {
+            .is_ok();
+        if (added && loaded) || self.block_ticks.has_pending(pos) {
             self.tick_chunks.wait(key);
         }
         // The saved list is consumed: later saves take the scheduler's ticks.
@@ -872,11 +872,33 @@ impl Game<'_> {
         if self.block_ticks.blocks.chunk(pos).is_none()
             && self.block_ticks.fluids.chunk(pos).is_none()
         {
+            let (blocks, fluids) = self
+                .world
+                .chunks
+                .get(&key)
+                .and_then(|c| c.saved.as_deref())
+                .map_or((Vec::new(), Vec::new()), |s| {
+                    (s.block_ticks.clone(), s.fluid_ticks.clone())
+                });
+            let loaded = !blocks.is_empty() || !fluids.is_empty();
             let _ = self.block_ticks.add_chunk(
                 pos,
-                ChunkTicks::from_saved(Vec::new()),
-                ChunkTicks::from_saved(Vec::new()),
+                ChunkTicks::from_saved(blocks),
+                ChunkTicks::from_saved(fluids),
             );
+            if loaded {
+                self.world.chunks.mutate_chunk(key, |c| {
+                    let c = Arc::make_mut(c);
+                    if let Some(s) = c.saved.as_mut() {
+                        let s = Arc::make_mut(s);
+                        s.block_ticks.clear();
+                        s.fluid_ticks.clear();
+                    }
+                });
+            }
+        }
+        if self.block_ticks.has_pending(pos) {
+            self.tick_chunks.wait(key);
         }
     }
     /// `PistonMovingBlockEntity.loadAdditional`, for a `minecraft:piston`
@@ -2558,8 +2580,12 @@ impl Game<'_> {
             }
             self.prune_entity_memory();
             let fence = self.regions.abandoned.as_deref();
-            self.save
-                .save_entities_fenced(chunks, wait || census.is_some(), fence)?;
+            if !wait && census.is_some() {
+                self.save
+                    .save_entities_for_census(chunks, &held_keys, fence)?;
+            } else {
+                self.save.save_entities_fenced(chunks, wait, fence)?;
+            }
             if let Some(census) = census {
                 self.publish_provenance_census(horizon_core::provenance::Pass::Save, &census);
             }
@@ -2659,8 +2685,11 @@ impl Game<'_> {
         }
         self.prune_entity_memory();
         let fence = self.regions.abandoned.as_deref();
-        self.save
-            .save_entities_fenced(chunks, wait || census.is_some(), fence)?;
+        if !wait && census.is_some() {
+            self.save.save_entities_for_census(chunks, &keys, fence)?;
+        } else {
+            self.save.save_entities_fenced(chunks, wait, fence)?;
+        }
         if let Some(census) = census {
             self.publish_provenance_census(horizon_core::provenance::Pass::Save, &census);
         }
@@ -2842,7 +2871,7 @@ impl Game<'_> {
             .map(|(key, entities)| (*key, entities.len()))
             .collect();
         let saved = if census.is_some() {
-            self.save.save_entities(chunks)
+            self.save.save_entities_for_census(chunks, &keys, None)
         } else {
             self.save.save_entities_later(chunks)
         };

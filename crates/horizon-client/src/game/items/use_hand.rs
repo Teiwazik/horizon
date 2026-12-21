@@ -217,7 +217,7 @@ impl Game<'_> {
                     }),
                 };
                 let mut empty_template_ran = false;
-                let (result, branch) = if let Some(result) = item_result {
+                let (mut result, branch) = if let Some(result) = item_result {
                     (result, UseBranch::ItemOn)
                 } else if self.hand == Hand::Main {
                     let mut empty_answer = None;
@@ -269,6 +269,18 @@ impl Game<'_> {
                 } else {
                     (InteractionResult::Pass, UseBranch::ItemOn)
                 };
+                // A content block declaring a mod menu opens it on use,
+                // whatever its template: `BaseEntityBlock.useWithoutItem`
+                // opens the container's menu for any block that has one.
+                if result == InteractionResult::Pass
+                    && empty_template_ran
+                    && branch == UseBranch::WithoutItem
+                    && self.hand == Hand::Main
+                    && self.mod_menu_at((hit.pos[0], hit.pos[1], hit.pos[2])).is_some()
+                {
+                    self.open_block_effect_menu(hit.pos);
+                    result = InteractionResult::Success;
+                }
                 self.process_level_events()?;
                 // CakeBlock.useItemOn: the candle is used up and counted.
                 if block_answer.is_none()
@@ -773,19 +785,29 @@ impl Game<'_> {
                     op: self.ui.registries.permission,
                 },
             );
-        } else if solid_bucket {
-            self.consume_slot_for_transfer(source_slot);
         } else {
-            self.consume_slot(source_slot);
-        }
-        // SolidBucketItem.useOn: BucketItem.getEmptySuccessItem in hand.
-        if solid_bucket && !self.creative {
-            *self.stack_in_mut(source_slot) = Some(ItemStack::new("minecraft:bucket", 1));
+            self.consume_placed_slot(source_slot, solid_bucket);
         }
         // ItemStack.useOn applies the pre-use stack's component side effects
         // after the successful placement and its hand replacement.
         self.apply_use_cooldown(&stack);
         Ok(true)
+    }
+
+    /// Consume after placement. `SolidBucketItem.useOn` leaves
+    /// `BucketItem.getEmptySuccessItem` in the same hand.
+    pub(super) fn consume_placed_item(&mut self, solid_bucket: bool) {
+        self.consume_held();
+        if solid_bucket && !self.creative {
+            *self.held_mut() = Some(ItemStack::new("minecraft:bucket", 1));
+        }
+    }
+
+    fn consume_placed_slot(&mut self, slot: usize, solid_bucket: bool) {
+        self.consume_slot(slot);
+        if solid_bucket && !self.creative {
+            *self.stack_in_mut(slot) = Some(ItemStack::new("minecraft:bucket", 1));
+        }
     }
 }
 
@@ -1175,6 +1197,10 @@ mod bow_enchantment_tests;
 #[cfg(test)]
 #[path = "tests/jigsaw_place_tests.rs"]
 mod jigsaw_place_tests;
+
+#[cfg(test)]
+#[path = "tests/lily_pad_tests.rs"]
+mod lily_pad_tests;
 
 #[cfg(test)]
 #[path = "tests/flower_pot_stat_tests.rs"]

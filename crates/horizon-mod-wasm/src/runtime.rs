@@ -43,9 +43,55 @@ pub enum CallClass {
 
 /// A group's linear memory when none of its mods declares one (`wasm_memory_mib`): 1 GiB.
 pub(crate) const DEFAULT_GROUP_MEMORY_MIB: u32 = 1024;
-/// What the host copies of a guest's log line, length prefix included: the rest is dropped, so a
-/// guest cannot make the host copy and log its whole memory.
-const MAX_LOG_INPUT: usize = 4 + 4096;
+/// What the host copies of a guest's log line, its level byte and length prefix included: the
+/// rest is dropped, so a guest cannot make the host copy and log its whole memory.
+const MAX_LOG_INPUT: usize = 5 + 4096;
+
+/// Decodes a `HOST_LOG` payload into its level and text: a leading level byte (1..=5) marks
+/// this game's guests'; a bare string is what they sent before it, logged at error. A length
+/// field matching the payload confirms the level byte, so a legacy string whose length low
+/// byte happens to be 1..=5 is not mistaken for one. A truncated line keeps its head as
+/// best-effort text at error level.
+pub(crate) fn host_log_line(
+    input: &[u8],
+    truncated: bool,
+) -> Result<(log::Level, String), wasmtime::Error> {
+    let levelled = input.first().is_some_and(|b| (1..=5).contains(b))
+        && (truncated
+            || input.len() >= 5
+                && u32::from_le_bytes(input[1..5].try_into().expect("a fixed-size slice"))
+                    as usize
+                    == input.len() - 5);
+    let (level, head) = if levelled {
+        (input[0], &input[1..])
+    } else {
+        (1, input)
+    };
+    if truncated {
+        // Only the head was copied: keep what of it is text, as the line is best-effort.
+        let text = head.get(4..).unwrap_or_default();
+        let text = String::from_utf8_lossy(text);
+        return Ok((
+            log::Level::Error,
+            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}')),
+        ));
+    }
+    let mut reader = Reader::new(head);
+    let message: String = reader.take()?;
+    if !reader.rest().is_empty() {
+        return Err(WireError::Trailing.into());
+    }
+    Ok((
+        match level {
+            1 => log::Level::Error,
+            2 => log::Level::Warn,
+            3 => log::Level::Info,
+            4 => log::Level::Debug,
+            _ => log::Level::Trace,
+        },
+        message,
+    ))
+}
 /// The function table's ceiling: references, a pointer each.
 const TABLE_ELEMENTS: usize = 1 << 20;
 
@@ -983,23 +1029,11 @@ fn host(
             .map(|_| ())
             .map_err(|e| wasmtime::Error::msg(format!("{e:?}")))
     } else if id == mod_api::wire::HOST_LOG {
-        let message = if truncated {
-            // Only the head was copied: keep what of it is text, as the line is best-effort.
-            let text = input.get(4..).unwrap_or_default();
-            let text = String::from_utf8_lossy(text);
-            format!("{} ... (truncated)", text.trim_end_matches('\u{FFFD}'))
-        } else {
-            let mut reader = Reader::new(&input);
-            let message: String = reader.take()?;
-            if !reader.rest().is_empty() {
-                return Err(WireError::Trailing.into());
-            }
-            message
-        };
+        let (level, message) = host_log_line(&input, truncated)?;
         // Release the Cx borrow before entering a possibly reentrant logger.
         let module = unsafe { (&*cx).module.as_ref().map(|module| module.id.clone()) }
             .ok_or_else(|| wasmtime::Error::msg("no calling module"))?;
-        log::error!("wasm mod {module}: {message}");
+        log::log!(level, "wasm mod {module}: {message}");
         Ok(())
     } else {
         // SAFETY: Cx is boxed and stable; serve must release its frame borrows before
@@ -1135,13 +1169,11 @@ impl WasmMod {
                 "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
                 name => {
                     let key = crate::calls::key(name);
-                    if matches!(
-                        key,
-                        "ClientHost::clipboard_text" | "ClientHost::set_clipboard_text"
-                    ) {
-                        // Refuse Wasm binaries that import the clipboard calls (older SDK widgets'
-                        // Cut ignores `set_clipboard_text`'s result and deletes the selection).
-                        // The current SDK has neither call on wasm, so a rebuild drops them.
+                    if horizon_mod_package::manifest::WASM_DENIED_CALLS.contains(&key) {
+                        // Refuse Wasm binaries that import denied host calls (e.g. clipboard calls
+                        // whose older SDK widgets' Cut ignores `set_clipboard_text`'s result and
+                        // deletes the selection). The current SDK omits them on wasm, so a rebuild
+                        // drops them.
                         unlinked.get_or_insert(Refusal::Denied {
                             call: key.to_owned(),
                         });

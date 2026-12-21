@@ -73,6 +73,7 @@ mod interaction_input_fixture;
 mod lan_probe;
 mod late_entity_pair_fixture;
 mod lava_cauldron_item_fixture;
+mod legacy_owner_cache_fixture;
 mod level_raining_fixture;
 mod light_parity;
 mod lore_tooltip_fixture;
@@ -120,6 +121,7 @@ mod sprint_probe;
 mod squid_client_probe;
 mod stack_foil_fixture;
 mod stack_mining_probe;
+mod stand_effects_fixture;
 mod storage_menu_fixture;
 mod subtitle_fixture;
 mod tab_list_fixture;
@@ -158,6 +160,7 @@ probes! {
     squid_client_probe,
     creative_mining_probe,
     stack_mining_probe,
+    stand_effects_fixture,
     cushion_placement_probe,
     cauldron_fixture,
     lava_cauldron_item_fixture,
@@ -235,6 +238,7 @@ probes! {
     skin_debug_override_fixture,
     skin_image_fixture,
     late_entity_pair_fixture,
+    legacy_owner_cache_fixture,
     sheep_dye_fixture,
     shulker_bullet_probe,
     allay_interaction_fixture,

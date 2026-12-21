@@ -4,7 +4,7 @@
 //! change to generation or meshing shows as time per column and per section.
 //!
 //!     cargo run --release -p horizon-client-lib --example chunk_load_bench -- \
-//!         .local/horizon-client/26.3 [--seed 1234] [--center CX CZ] [--radius 8]
+//!         .local/horizon-client/26.4.1 [--seed 1234] [--center CX CZ] [--radius 8]
 //!         [--threads N] [--rounds 3] [--mesh-threads N]
 //!         [--leaf-culling off|hidden|solid|solid-aggressive|hollow] [--json out.json]
 //!
@@ -361,7 +361,7 @@ fn decode_phase(
                 let expected = expected_of(&values);
                 let (bits, palette, words) = section.blocks.to_wire();
                 let mut be = Vec::with_capacity(words.len() * 8);
-                for w in words {
+                for w in words.iter() {
                     be.extend_from_slice(&w.to_be_bytes());
                 }
                 shapes[0].1.push(WireSection {

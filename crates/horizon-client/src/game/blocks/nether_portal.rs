@@ -2102,7 +2102,15 @@ impl Game<'_> {
             let motion = horizon_client::entity_nbt::motion(&tag);
             let [yaw, pitch] = horizon_client::entity_nbt::rotation(&tag);
             let was_yaw = yaw;
+            // A golem can shoot indefinitely from a ticking chunk. Snowballs
+            // normally break on impact, but a frozen exit would bank every shot.
+            let snowball = self.exploits.disable_vanilla_chunk_loaders
+                && horizon_client::entity_nbt::kind(&tag).as_deref() == Some("minecraft:snowball");
             let (at, motion, [yaw, pitch], pitch_turn) = if plan.end {
+                // The End exit column is known before rebuilding the platform.
+                if snowball && !self.tickets.levels().entity_ticking(cx, cz) {
+                    continue;
+                }
                 // Relative.DELTA: the motion is kept.
                 let at = self.end_portal_exit(&plan);
                 // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
@@ -2156,6 +2164,13 @@ impl Game<'_> {
                     }
                 }
             };
+            if snowball && !plan.end {
+                // Portal search may have chosen a different chunk from the estimate.
+                let (x, z) = Self::chunk_of(at);
+                if !self.tickets.levels().entity_ticking(x, z) {
+                    continue;
+                }
+            }
             set_arrival_pose(
                 &mut tag,
                 at,
@@ -2408,18 +2423,20 @@ impl Game<'_> {
         if !self.portals.dirty || self.remote.is_some() || self.regions.link.is_some() {
             return;
         }
-        let list = self
-            .portals
-            .arrivals
-            .iter()
-            .filter(|a| !arrival_unsaved(a))
-            .map(arrival_tag)
-            .collect();
+        let list = arrival_tags(&self.portals.arrivals);
         let root = Tag::compound([("arrivals", Tag::List(list))]);
         if horizon_client::save::write_dat(&self.arrivals_path(), root).is_ok() {
             self.portals.dirty = false;
         }
     }
+}
+
+fn arrival_tags(arrivals: &[Arrival]) -> Vec<Tag> {
+    arrivals
+        .iter()
+        .filter(|a| !arrival_unsaved(a))
+        .map(arrival_tag)
+        .collect()
 }
 
 /// Portal arrivals on their way from one game of a server to another (a region's, the server thread's).

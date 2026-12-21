@@ -374,6 +374,7 @@ fn player_view() -> PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,
@@ -1062,7 +1063,7 @@ fn real_main() -> Result<std::process::ExitCode, String> {
                         // re-path on a staggered 20-tick cadence, so this phase
                         // carries the recompute cost, not just path following.
                         if (tick + m.id as usize).is_multiple_of(20) {
-                            m.queue_path_recompute();
+                            m.recompute_path(&w);
                         }
                         m.nav_tick(&w);
                     }

@@ -3,7 +3,10 @@
 //! tick and turns what the guests do into gameplay. A world that is not open
 //! costs one `Option` check per tick.
 mod control;
+#[cfg(test)]
+mod entity_event_tests;
 mod event_timings;
+mod game_mode;
 #[cfg(test)]
 mod game_rule_sync_tests;
 #[cfg(test)]
@@ -76,9 +79,9 @@ pub(super) struct LanHost {
     /// The mods heard that everyone still here leaves with the server.
     pub players_told_left: bool,
     pub settings: LanSettings,
-    pub play: HashMap<u32, super::lan_actions::GuestPlay>,
+    pub play: horizon_client::fast_hash::FxHashMap<u32, super::lan_actions::GuestPlay>,
     /// Each guest's menu owners, outside `play` (`as_guest` lifts that).
-    pub menus: HashMap<u32, super::lan_menus::GuestMenus>,
+    pub menus: horizon_client::fast_hash::FxHashMap<u32, super::lan_menus::GuestMenus>,
     /// Blocks broken this tick (their sound is a level event for the guests).
     pub broken: Vec<[f64; 3]>,
     /// Hurt time, death and swing time (while swinging) of the mobs guests
@@ -126,6 +129,9 @@ pub(super) struct LanHost {
     /// The entity id counter when this tick's states were taken for guests
     /// (`lan_note_joined`), None when no guest tracked them.
     pub(super) states_next_entity: Option<u32>,
+    /// The counter before that (`lan_note_joined`'s first-update states of
+    /// the entities that joined this tick).
+    pub(super) states_prev_next_entity: Option<u32>,
     /// Last tick's states of the idle mobs and items (game/network/lan_idle.rs).
     pub(super) idle_states: super::lan_idle::IdleStates,
     /// Pearls from the players' files waiting for their chunks
@@ -141,8 +147,8 @@ impl LanHost {
             hub: self.hub.region_shell(),
             players_told_left: false,
             settings: self.settings,
-            play: HashMap::new(),
-            menus: HashMap::new(),
+            play: Default::default(),
+            menus: Default::default(),
             broken: Vec::new(),
             mob_state: HashMap::new(),
             poses: HashMap::new(),
@@ -160,6 +166,7 @@ impl LanHost {
             sleep_ignored: Default::default(),
             states: Default::default(),
             states_next_entity: None,
+            states_prev_next_entity: None,
             idle_states: Default::default(),
             ender_pearls: Vec::new(),
         }
@@ -220,6 +227,10 @@ impl LanHost {
     /// teleport into another region): the other half of [`LanHost::give_player_kit`]. None when no such player
     /// is here.
     pub(super) fn take_player_kit(&mut self, conn: u32, dim: super::Dim) -> Option<PlayerKit> {
+        // Hidden virtual operators stay pinned to the server-thread hub and never hand off.
+        if self.hub.guest(conn).is_some_and(|g| g.is_virtual_operator()) {
+            return None;
+        }
         let guest = self.hub.hand_guests(&[conn]).pop()?;
         self.hub.keep_scoreboard_away(&guest);
         let id = guest.entity_id as u32;
@@ -298,6 +309,16 @@ impl LanHost {
         self.quiet.extend(r.quiet.drain(..));
         self.ender_pearls.append(&mut r.ender_pearls);
     }
+}
+
+pub(super) fn write_arrival_progress(
+    tree: &horizon_client::advancements::Tree,
+    guest: &horizon_client::lan::guest::Guest,
+    statistics: Option<&super::stats::Stats>,
+    write: impl Fn(&str, &serde_json::Value) -> std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    use horizon_gameplay::lan::arrival_writes::Progress;
+    Progress::capture(tree, guest, statistics).write(write)
 }
 
 impl Game<'_> {
@@ -389,6 +410,31 @@ pub(super) fn baby_index(species: Species) -> Option<u8> {
     }
 }
 
+/// The id of `name` in `registry`: a name already carrying a namespace is
+/// asked for as it stands (`pack_variants::qualified`'s rule, for a pack's
+/// or mod's `mypack:ghost`); a bare name gets its `minecraft:` prefix built
+/// on the stack: the names asked for here are short statics (variant names of
+/// the common farm animals, asked once per mob per tick), and a name too
+/// long for the buffer falls back to the allocation it replaces.
+fn sync_named_id(sync: &SyncData, registry: &str, name: &str) -> Option<i32> {
+    if name.contains(':') {
+        return sync.id(registry, name);
+    }
+    const PREFIX: &[u8] = b"minecraft:";
+    let mut buf = [0u8; 64];
+    match buf.get_mut(..PREFIX.len() + name.len()) {
+        Some(slot) => {
+            slot[..PREFIX.len()].copy_from_slice(PREFIX);
+            slot[PREFIX.len()..].copy_from_slice(name.as_bytes());
+            match std::str::from_utf8(slot) {
+                Ok(full) => sync.id(registry, full),
+                Err(_) => sync.id(registry, &format!("minecraft:{name}")),
+            }
+        }
+        None => sync.id(registry, &format!("minecraft:{name}")),
+    }
+}
+
 /// The variant and look entries of `mob_meta`'s mobs (registry holders, the
 /// fish's, the bee's, the copper golem's weathering...), in a match of their
 /// own: `mob_meta`'s arms hold these mobs' other entries.
@@ -399,12 +445,7 @@ fn mob_variant_meta(
     defaults: &mut Vec<(u8, i32, Value)>,
 ) {
     let (kind, e) = (m.kind.id.as_str(), &m.extra);
-    let id = |registry: &str, name: &str| {
-        sync.id(
-            registry,
-            &horizon_client::mobs::pack_variants::qualified(name),
-        )
-    };
+    let id = |registry: &str, name: &str| sync_named_id(sync, registry, name);
     match kind {
         // Axolotl.DATA_VARIANT (after AgeableMob's two).
         "minecraft:axolotl" => {
@@ -435,8 +476,11 @@ fn mob_variant_meta(
             // Each registry's default (`define(DATA_VARIANT_ID, ... TEMPERATE)`)
             // stays out of the pairing data, as other default values do.
             let name = horizon_client::mobs::finalize::variant_name(m.species(), e.variant);
-            if let Some(v) = id(registry, name)
-                && name != "temperate"
+            let name = horizon_client::mobs::pack_variants::short(name);
+            // The default variant's lookup is the defaults one below: asking
+            // twice (the common case) only to discard the first answer.
+            if name != "temperate"
+                && let Some(v) = id(registry, name)
             {
                 meta.push((index, serializer, Value::Id(v)));
             }
@@ -674,12 +718,7 @@ pub(super) fn mob_meta_sync(
         }
     }
     let e = &m.extra;
-    let id = |registry: &str, name: &str| {
-        sync.id(
-            registry,
-            &horizon_client::mobs::pack_variants::qualified(name),
-        )
-    };
+    let id = |registry: &str, name: &str| sync_named_id(sync, registry, name);
     // Pig.DATA_BOOST_TIME and Strider.DATA_BOOST_TIME (18, the first entry
     // after AgeableMob's two). The total `boost()` stored in `counter2`.
     // The default 0 is not registered: vanilla never writes it back, and the
@@ -1351,9 +1390,17 @@ fn mob_equipment(
     hub: &mut Hub,
     out: &mut Vec<(u8, Option<horizon_protocol::item::Stack>)>,
 ) {
-    for (slot, stack) in m.equipment_stacks().into_iter().enumerate() {
-        if stack.is_some() {
-            out.push((slot as u8, hub.stack(&stack)));
+    // `equipment_stacks` per slot, without cloning every slot (and cloning
+    // a plain stack only to discard `stored_stack`'s answer) for mobs that
+    // wear nothing: the stored overlay where it has one, else the kept stack.
+    for slot in 0..8u8 {
+        match horizon_client::mobs::finalize::stored_stack(m, usize::from(slot)) {
+            Some(stack) => out.push((slot, hub.stack(&Some(stack)))),
+            None => {
+                if let Some(stack) = m.extra.slot_stack(usize::from(slot)) {
+                    out.push((slot, hub.stack(&Some(stack.clone()))));
+                }
+            }
         }
     }
 }
@@ -1377,17 +1424,7 @@ fn enforce_guest_game_mode(
         return;
     }
     let mode = host.hub.config.default_game_mode;
-    let spares_operators = host.hub.config.integrated;
-    let stale: Vec<u32> = host
-        .hub
-        .guests
-        .iter()
-        .filter(|g| g.game_mode != mode && !(spares_operators && g.permission >= 2))
-        .map(|g| g.conn)
-        .collect();
-    for conn in stale {
-        host.hub.set_game_mode(conn, mode, world, Some(collision));
-    }
+    game_mode::enforce_guest_game_modes(host, mode, None, world, collision);
 }
 
 impl Game<'_> {
@@ -1605,8 +1642,8 @@ impl Game<'_> {
             braked: std::time::Instant::now(),
             hub,
             settings: LanSettings { port, ..settings },
-            play: HashMap::new(),
-            menus: HashMap::new(),
+            play: Default::default(),
+            menus: Default::default(),
             broken: Vec::new(),
             mob_state: HashMap::new(),
             poses: HashMap::new(),
@@ -1623,6 +1660,7 @@ impl Game<'_> {
             sleep_ignored: Default::default(),
             states: Default::default(),
             states_next_entity: None,
+            states_prev_next_entity: None,
             idle_states: Default::default(),
             ender_pearls: Vec::new(),
         });
@@ -2100,7 +2138,7 @@ impl Game<'_> {
     /// live record, independently of the dirty entries sent to their client.
     pub(super) fn save_connected_guest_statistics(&self, host: &LanHost) {
         for guest in &host.hub.guests {
-            if !guest.placed || guest.released {
+            if !guest.placed || guest.released || !guest.participates_in_player_simulation() {
                 continue;
             }
             let Some(uuid) = self.records_uuid(host, guest.uuid) else {
@@ -2131,16 +2169,12 @@ impl Game<'_> {
             let path = super::stats::player_json(&self.world_root, dir, uuid);
             super::stats::write_player_json(&path, json)
         };
-        write(
-            "advancements",
-            &guest
-                .advancements
-                .to_json(&self.adv.tree, horizon_world::DATA_VERSION),
-        )?;
-        if let Some(play) = host.play.get(&guest.conn) {
-            write("stats", &play.stats.to_json())?;
-        }
-        Ok(())
+        write_arrival_progress(
+            &self.adv.tree,
+            guest,
+            host.play.get(&guest.conn).map(|play| &play.stats),
+            write,
+        )
     }
     /// `PlayerAdvancements.load` and `ServerStatsCounter.parseLocal` of a
     /// network player who joined; every statistic goes out on the first
@@ -2225,14 +2259,7 @@ impl Game<'_> {
 
     /// The world's default game mode (`defaultgamemode`).
     pub(super) fn set_default_game_mode(&mut self, mode: i32) {
-        self.level.game_mode = mode;
-        self.level.creative = mode == 1;
-        if let Some(host) = self.lan.as_mut() {
-            host.hub.config.default_game_mode = mode;
-            // `setWorldGameType` and `DefaultGameModeCommands.setMode`: a
-            // world that forces its mode puts the guests online in it.
-            enforce_guest_game_mode(host, &self.world, self.collision);
-        }
+        self.set_default_game_mode_counting(mode);
     }
 
     /// Apply the default mode to connected players when forcing it is enabled.
@@ -2415,7 +2442,8 @@ impl Game<'_> {
             let idle = idle_at(d.position);
             let place = super::lan_idle::Place {
                 position: [d.position.x, d.position.y, d.position.z],
-                rotation: (d.rotation[0], d.rotation[1], d.rotation[0]),
+                // Entity.getYHeadRot is 0 for an item, which never sets it.
+                rotation: (d.rotation[0], d.rotation[1], 0.0),
                 on_ground: d.on_ground,
                 velocity: [d.velocity.x, d.velocity.y, d.velocity.z],
             };
@@ -2464,7 +2492,8 @@ impl Game<'_> {
             e.idle = idle_at(o.position);
             e.on_ground = o.on_ground;
             e.velocity = [o.velocity.x, o.velocity.y, o.velocity.z];
-            (e.yaw, e.pitch, e.head_yaw) = (o.rotation[0], o.rotation[1], o.rotation[0]);
+            // Entity.getYHeadRot is 0 for an orb, which never sets it.
+            (e.yaw, e.pitch, e.head_yaw) = (o.rotation[0], o.rotation[1], 0.0);
             // ExperienceOrb.DATA_VALUE.
             e.meta.push((8, serializer::INT, Value::Int(o.value)));
         }
@@ -2605,7 +2634,6 @@ impl Game<'_> {
                 event @ (HostEvent::Chat { .. } | HostEvent::Warn(_) | HostEvent::Error(_)) => {
                     self.lan_log_event(event);
                 }
-                HostEvent::Ban { uuid, name, reason } => self.anticheat_ban(uuid, &name, &reason),
                 HostEvent::PlayerChat { sender, text } => {
                     self.lan_player_chatted(sender, &text);
                 }
@@ -2738,16 +2766,6 @@ impl Game<'_> {
                         .and_then(|host| host.hub.guest(conn))
                         .map(|g| (g.uuid, g.name.clone()))
                     {
-                        if self
-                            .lan
-                            .as_mut()
-                            .is_some_and(|host| host.hub.anticheat_reject_cooldown(conn, uuid))
-                        {
-                            log::info!(
-                                "[Anticheat] Refused {name} during escalating reconnect cooldown"
-                            );
-                            continue;
-                        }
                         let mut cancel = false;
                         let mut reason = None;
                         self.native_player_login(uuid, &name, &mut cancel, &mut reason);
@@ -2807,6 +2825,15 @@ impl Game<'_> {
                 HostEvent::Left(mut guest) => {
                     if !guest.participates_online() {
                         self.with_lan_lifted(|game, host| game.cleanup_fake_player(host, &guest))?;
+                        if guest.is_virtual_operator() {
+                            self.forget_node_answers(Some(guest.uuid));
+                            if !guest.left_reason.is_empty() {
+                                crate::game::dedicated::log(
+                                    "WARN",
+                                    &format!("[vop] despawned: {}", guest.left_reason),
+                                );
+                            }
+                        }
                         self.native_guest_left(&guest);
                         continue;
                     }
@@ -3164,9 +3191,24 @@ impl Game<'_> {
         if self.lan.is_none() {
             return;
         }
+        // Falling blocks and primed TNT joined this tick tick after this
+        // tick's tracking pass (the late ordered pass, already run by
+        // now): stash their after-first-tick states for the next pass's
+        // first update, as vanilla's sendEntityChanges runs after them.
+        // Taken here, with the host still in the game, unlike
+        // `lan_pair_joined`'s lifted build.
+        if let Some(prev) = self.lan.as_ref().and_then(|h| h.states_prev_next_entity) {
+            let mut first = States::default();
+            self.lan_entities(&mut first, false, prev, None);
+            self.lan_hook_states(&mut first);
+            self.lan_entity_uuids(&mut first);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.note_first_states(first.as_slice());
+            }
+        }
         self.lan_flush_tracking();
         if let Some(host) = self.lan.as_mut() {
-            host.states_next_entity = None;
+            host.states_prev_next_entity = host.states_next_entity.take();
         }
         self.flush_attachment_sync();
     }
@@ -3197,6 +3239,7 @@ impl Game<'_> {
                 self.lan_entity_uuids(&mut states);
                 host.hub.note_joined(states.as_slice());
             }
+
             host.states_next_entity = Some(self.next_entity);
         }
     }
@@ -3326,12 +3369,14 @@ impl Game<'_> {
                     return;
                 };
                 host.idle_states = idle_states;
-                host.states_next_entity = Some(self.next_entity);
+                if let Some(old) = host.states_next_entity.replace(self.next_entity) {
+                    host.states_prev_next_entity = Some(old);
+                }
             } else {
                 let Some(host) = self.lan.as_mut() else {
                     return;
                 };
-                host.states_next_entity = None;
+                host.states_prev_next_entity = host.states_next_entity.take();
                 states.clear();
                 // Nobody can receive past movement. A returning viewer pairs
                 // from the cart's current position/rotation, as AddEntity does.
@@ -3364,18 +3409,20 @@ impl Game<'_> {
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
-            // Break events precede equipment updates; events of removed entities
-            // precede their discard, as in Level.broadcastEntityEvent.
-            let (gone, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.lan_entity_events)
-                .into_iter()
-                .partition(|(id, event)| {
-                    horizon_client::mobs::item_break::equipment_break_slot(*event).is_some()
-                        || !entities.iter().any(|e| e.id == *id)
-                });
-            self.lan_entity_events = later;
-            for (id, event) in gone {
-                host.hub.entity_event(id, event);
-            }
+            // ChunkMap.TrackedEntity sends to its current viewers. Drain before
+            // tick_level changes those pairs, including before equipment clears
+            // and removals. Only an entity still awaiting AddEntity has to wait.
+            self.lan_entity_events.retain(|queued| {
+                let (id, event) = queued.packet;
+                if !host.hub.tracks(id)
+                    && horizon_client::mobs::item_break::equipment_break_slot(event).is_none()
+                {
+                    return true;
+                }
+                host.hub
+                    .queued_entity_event(id, event, queued.viewers.as_ref());
+                false
+            });
             host.hub.far_level(&self.save);
             // What the guests' moves collide with (a paused tick drains here).
             let mut colliders = std::mem::take(&mut host.hub.entity_colliders);
@@ -3552,6 +3599,7 @@ impl Game<'_> {
         entities: &[EntityState],
         spawn: [f64; 3],
     ) {
+        let published = self.published_port().is_some();
         // The player's stacks are built against this world's item prototypes.
         let prototypes = self.items().component_defaults.clone();
         let recipe_index = world_stations!(self).recipe_index.clone();
@@ -3560,7 +3608,17 @@ impl Game<'_> {
             return;
         };
         let default_mode = host.hub.config.default_game_mode;
-        let force = host.hub.config.force_game_mode;
+        // `ServerPlayer.calculateGameModeForNewPlayer`: a player new to the
+        // world takes the default mode; a known one keeps its own unless the
+        // server forces its mode, which spares the players who may change
+        // their own (`getProfilePermissions` on an integrated server).
+        let forced = game_mode::forced_game_type(
+            &host.hub.config,
+            published,
+            self.level.hardcore,
+        )
+        .is_some();
+        let spares_operators = host.hub.config.integrated;
         let root = self.world_root.clone();
         let levels = host.hub.config.levels;
         let owner = host.owner.as_mut();
@@ -3607,7 +3665,7 @@ impl Game<'_> {
                 // PrepareSpawnTask: with no saved rotation the player faces the world
                 // spawn's angle (`/setworldspawn ... <angle>`).
                 playerdata::face_world_spawn(g, known, self.level.world_spawn_angle);
-                if !known || force {
+                if !known || (forced && !(spares_operators && g.permission >= 2)) {
                     g.game_mode = default_mode;
                     // ServerPlayerGameMode.setGameModeForPlayer: the abilities of the mode chosen.
                     g.abilities.update_for_mode(default_mode);
@@ -4032,10 +4090,24 @@ impl Game<'_> {
             self.lan_block_events.push((pos, b0, b1, state));
         }
     }
+    #[cfg(test)]
+    pub(super) fn queued_entity_packets(&self) -> Vec<(i32, i8)> {
+        self.lan_entity_events
+            .iter()
+            .map(|event| event.packet)
+            .collect()
+    }
+
     /// `Level.broadcastEntityEvent` for the guests.
     pub(super) fn lan_entity_event(&mut self, id: i32, event: i8, at: [f64; 3]) {
         if self.audio.capture.is_some() {
-            self.lan_entity_events.push((id, event));
+            let viewers = self.lan.as_ref().and_then(|host| {
+                host.hub.entity_event_viewers(id, || self.known_mob_uuid(id as u32))
+            });
+            self.lan_entity_events.push(super::QueuedEntityEvent {
+                packet: (id, event),
+                viewers,
+            });
         }
         // Event 16: zombie villagers play their cure sound on each client.
         if event == 16 && self.options.execution_role.is_client() {
@@ -4275,8 +4347,10 @@ impl Game<'_> {
         for (pos, b0, b1, state) in std::mem::take(&mut self.lan_block_events) {
             host.hub.block_event(&self.world, pos, b0, b1, state);
         }
-        for (id, event) in std::mem::take(&mut self.lan_entity_events) {
-            host.hub.entity_event(id, event);
+        for queued in self.lan_entity_events.drain(..) {
+            let (id, event) = queued.packet;
+            host.hub
+                .queued_entity_event(id, event, queued.viewers.as_ref());
         }
         for (level, kind, pos, data) in std::mem::take(&mut self.lan_global_events) {
             host.hub.global_level_event(level, kind, pos, data);
@@ -4779,6 +4853,7 @@ mod tests {
             sleep_ignored: Default::default(),
             states: Default::default(),
             states_next_entity: None,
+            states_prev_next_entity: None,
             idle_states: Default::default(),
             ender_pearls: Vec::new(),
         });
@@ -7643,7 +7718,10 @@ mod connected_statistics_save_exclusion_tests {
         let advancements_path =
             super::super::stats::player_json(&game.world_root, "advancements", [0, 0, 0, 1]);
         game.save_game_metadata(true).unwrap();
-        assert!(path.exists(), "integrated save writes the guest's statistics");
+        assert!(
+            path.exists(),
+            "integrated save writes the guest's statistics"
+        );
         let saved_advancements: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&advancements_path).unwrap()).unwrap();
         assert_eq!(
@@ -7887,6 +7965,7 @@ mod merchant_packet_tests {
                 sleep_ignored: Default::default(),
                 states: Default::default(),
                 states_next_entity: None,
+                states_prev_next_entity: None,
                 idle_states: Default::default(),
                 ender_pearls: Vec::new(),
             });

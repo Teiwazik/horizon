@@ -207,6 +207,9 @@ impl VariantRegistry {
                 selectors.push((i, condition, priority));
             }
         }
+        // Highest priority first, once at load: `select` reads them in this
+        // order for every spawn instead of sorting on every call.
+        selectors.sort_by_key(|s| std::cmp::Reverse(s.2));
         Self { names, selectors }
     }
     pub fn index(&self, name: &str) -> Option<usize> {
@@ -221,11 +224,16 @@ impl VariantRegistry {
         pos: [i32; 3],
         random: &mut impl RandomSource,
     ) -> Option<usize> {
-        let mut unpacked: Vec<&(usize, Option<Condition>, i32)> = self.selectors.iter().collect();
-        unpacked.sort_by_key(|s| std::cmp::Reverse(s.2));
+        // The selectors are stored highest priority first (see `load`), so
+        // the entries at the highest priority whose condition holds collect
+        // in the same order this always picked from. A registry's list is a
+        // handful long, so the picks stay in a stack buffer unless a data
+        // pack's list outgrows it.
         let mut highest = i32::MIN;
-        let mut selected = Vec::new();
-        for (entry, condition, priority) in unpacked {
+        let mut buf = [0usize; 16];
+        let mut spill: Vec<usize> = Vec::new();
+        let mut len = 0usize;
+        for (entry, condition, priority) in &self.selectors {
             if *priority < highest {
                 continue;
             }
@@ -246,13 +254,26 @@ impl VariantRegistry {
             };
             if ok {
                 highest = *priority;
-                selected.push(*entry);
+                if len < buf.len() && spill.is_empty() {
+                    buf[len] = *entry;
+                } else {
+                    if spill.is_empty() {
+                        spill.extend_from_slice(&buf[..len]);
+                    }
+                    spill.push(*entry);
+                }
+                len += 1;
             }
         }
-        if selected.is_empty() {
+        if len == 0 {
             return None;
         }
-        Some(selected[random.next_int_bound(selected.len() as i32).unwrap_or(0) as usize])
+        let pick = random.next_int_bound(len as i32).unwrap_or(0) as usize;
+        Some(if spill.is_empty() {
+            buf[pick]
+        } else {
+            spill[pick]
+        })
     }
     /// `Registry.getRandom`: any entry.
     pub fn random(&self, random: &mut impl RandomSource) -> usize {
@@ -693,6 +714,7 @@ pub fn transient(m: &Mob, a: Attr) -> Option<(f64, Op)> {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::ZombifiedPiglin => Some((0.5, Op::AddMultipliedBase)),
         Species::Piglin => Some((f64::from(0.2f32), Op::AddMultipliedBase)),
@@ -1203,6 +1225,7 @@ fn zombie(s: Species) -> bool {
         Species::Zombie
             | Species::Husk
             | Species::Drowned
+            | Species::Frostbite
             | Species::ZombieVillager
             | Species::ZombifiedPiglin
     )
@@ -1676,30 +1699,56 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
         }
         let partial = if self.difficulty.hard { 0.1 } else { 0.25 };
-        const MATERIAL: [&str; 6] = [
-            "leather",
-            "copper",
-            "golden",
-            "chainmail",
-            "iron",
-            "diamond",
+        // One material's set, head to feet (`EQUIPMENT_POPULATION_ORDER`):
+        // the ids the rolls name, spelled once instead of formatted per roll.
+        const ARMOR: [[&str; 4]; 6] = [
+            [
+                "minecraft:leather_helmet",
+                "minecraft:leather_chestplate",
+                "minecraft:leather_leggings",
+                "minecraft:leather_boots",
+            ],
+            [
+                "minecraft:copper_helmet",
+                "minecraft:copper_chestplate",
+                "minecraft:copper_leggings",
+                "minecraft:copper_boots",
+            ],
+            [
+                "minecraft:golden_helmet",
+                "minecraft:golden_chestplate",
+                "minecraft:golden_leggings",
+                "minecraft:golden_boots",
+            ],
+            [
+                "minecraft:chainmail_helmet",
+                "minecraft:chainmail_chestplate",
+                "minecraft:chainmail_leggings",
+                "minecraft:chainmail_boots",
+            ],
+            [
+                "minecraft:iron_helmet",
+                "minecraft:iron_chestplate",
+                "minecraft:iron_leggings",
+                "minecraft:iron_boots",
+            ],
+            [
+                "minecraft:diamond_helmet",
+                "minecraft:diamond_chestplate",
+                "minecraft:diamond_leggings",
+                "minecraft:diamond_boots",
+            ],
         ];
         let mut first = true;
-        // EQUIPMENT_POPULATION_ORDER: head, chest, legs, feet.
-        for (slot, piece) in [
-            (HEAD, "helmet"),
-            (CHEST, "chestplate"),
-            (LEGS, "leggings"),
-            (FEET, "boots"),
-        ] {
+        for (i, slot) in [HEAD, CHEST, LEGS, FEET].into_iter().enumerate() {
             if !first && self.float() < partial {
                 break;
             }
             first = false;
             if item(m, slot).is_none()
-                && let Some(material) = MATERIAL.get(kind as usize)
+                && let Some(piece) = ARMOR.get(kind as usize).map(|row| row[i])
             {
-                set_item(m, slot, &format!("minecraft:{material}_{piece}"));
+                set_item(m, slot, piece);
             }
         }
     }
@@ -1717,6 +1766,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
                         _ => "minecraft:iron_shovel",
                     };
                     set_item(m, MAINHAND, weapon);
+                }
+            }
+            S::Frostbite => {
+                // `Frostbite.populateDefaultEquipmentSlots`: no armour or melee
+                // weapon, one in four with the ice ball it throws.
+                if self.float() > 0.75 {
+                    set_item(m, MAINHAND, "minecraft:ice_ball");
                 }
             }
             S::Drowned => {
@@ -1751,13 +1807,13 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             S::Piglin => {
                 if !m.is_baby() {
                     for (slot, piece) in [
-                        (HEAD, "helmet"),
-                        (CHEST, "chestplate"),
-                        (LEGS, "leggings"),
-                        (FEET, "boots"),
+                        (HEAD, "minecraft:golden_helmet"),
+                        (CHEST, "minecraft:golden_chestplate"),
+                        (LEGS, "minecraft:golden_leggings"),
+                        (FEET, "minecraft:golden_boots"),
                     ] {
                         if self.float() < 0.1 {
-                            set_item(m, slot, &format!("minecraft:golden_{piece}"));
+                            set_item(m, slot, piece);
                         }
                     }
                 }
@@ -2235,8 +2291,7 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
         let r = registry(self.level.spawn_data().registries);
         let at = block(m);
         if let Some(i) = r.select(&*self.level, at, self.random) {
-            let name = r.names[i].clone();
-            m.extra.variant = variant_index(m.species(), &name);
+            m.extra.variant = variant_index(m.species(), &r.names[i]);
         }
     }
     fn sound(&mut self, m: &mut Mob, registry: fn(&SpawnRegistries) -> &VariantRegistry) {
@@ -2578,6 +2633,9 @@ impl<L: FinalizeLevel + ?Sized, R: RandomSource> Ctx<'_, L, R> {
             }
             S::Husk => self.husk(m, g, reason),
             S::Drowned => self.drowned(m, g, reason),
+            // RangedZombie inherits Zombie.finalizeSpawn; its own
+            // populateDefaultEquipmentSlots gives the ice ball.
+            S::Frostbite => self.zombie(m, g, reason),
             s if skeleton(s) => self.skeleton(m, g),
             S::Spider => self.spider(m, g, reason),
             // CaveSpider.finalizeSpawn returns at once.
@@ -3012,6 +3070,39 @@ pub fn variant_sound(m: &Mob, kind: &str) -> Option<&'static str> {
 /// registry names for it, None before a server sent the registry or for a
 /// species without one.
 pub fn variant_look(m: &Mob) -> Option<super::pack_variants::VariantLook> {
+    use super::pack_variants::VariantLook;
+    type Cache = (u64, Vec<(Species, u8, Option<VariantLook>)>);
+    // Drawing asks for every visible mob each frame, and the registries
+    // change only when a server sends them: the answers per species and
+    // index, kept until `pack_variants::generation` moves.
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+    }
+    const KEPT: usize = 64;
+    let species = m.species();
+    variant_registry(species)?;
+    let generation = super::pack_variants::generation();
+    let key = (species, m.extra.variant);
+    if let Some(found) = CACHE.with_borrow(|(at, kept)| {
+        (*at == generation)
+            .then(|| kept.iter().find(|e| (e.0, e.1) == key).map(|e| e.2))
+            .flatten()
+    }) {
+        return found;
+    }
+    let look = uncached_variant_look(m);
+    CACHE.with_borrow_mut(|(at, kept)| {
+        if *at != generation {
+            *at = generation;
+            kept.clear();
+        }
+        if kept.len() < KEPT {
+            kept.push((key.0, key.1, look));
+        }
+    });
+    look
+}
+fn uncached_variant_look(m: &Mob) -> Option<super::pack_variants::VariantLook> {
     let (registry, builtin) = variant_registry(m.species())?;
     let i = m.extra.variant as usize;
     // Only an index the registry actually has (a builtin or an added entry)

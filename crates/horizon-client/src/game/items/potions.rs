@@ -462,13 +462,13 @@ fn splash_instance(e: &EffectInstance, duration: i32) -> EffectInstance {
 pub(super) fn mob_effect_id(id: &str) -> Option<&'static str> {
     brewing::effect(id).map(|e| brewing::namespaced(e.id))
 }
-/// `LivingEntity.canBeAffected` with the mob overrides (`WitherBoss` and
-/// `WitherSkeleton` shrug off wither, `Spider` and `AbstractNautilus` poison,
-/// `Parched` weakness): the immune-to-infested and immune-to-oozing tags
-/// decide first, then the tag of mobs that ignore poison and regeneration.
-/// `WitherBoss.addEffect` refusing everything is `Mob::add_effect`'s: a cloud
-/// still takes the wither as a victim (`AreaEffectCloud` asks `canBeAffected`),
-/// so its instant effects land and it shrinks.
+/// `LivingEntity.canBeAffected`: each effect with an `immune_to_*` entity tag
+/// is refused to the kinds in that tag (infested, freezing, oozing,
+/// regeneration, poison, wither, weakness). The mobs' own overrides moved
+/// into these tags in 26.4. `WitherBoss.addEffect` refusing everything is
+/// `Mob::add_effect`'s: a cloud still takes the wither as a victim
+/// (`AreaEffectCloud` asks `canBeAffected`), so its instant effects land and
+/// it shrinks.
 pub(super) fn mob_can_be_affected(
     tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
     kind: &str,
@@ -476,27 +476,14 @@ pub(super) fn mob_can_be_affected(
 ) -> bool {
     let effect = effect.trim_start_matches("minecraft:");
     let kind = kind.trim_start_matches("minecraft:");
-    let overridden = match kind {
-        "wither" | "wither_skeleton" => effect == "wither",
-        "spider" | "cave_spider" | "nautilus" | "zombie_nautilus" => effect == "poison",
-        "parched" => effect == "weakness",
-        _ => false,
+    let tag = match effect {
+        "infested" | "freezing" | "oozing" | "regeneration" | "poison" | "wither"
+        | "weakness" => format!("minecraft:immune_to_{effect}"),
+        _ => return true,
     };
-    if overridden {
-        return false;
-    }
-    let in_tag = |tag: &str| {
-        tags.get(tag)
-            .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
-    };
-    if in_tag("minecraft:immune_to_infested") {
-        effect != "infested"
-    } else if in_tag("minecraft:immune_to_oozing") {
-        effect != "oozing"
-    } else {
-        !in_tag("minecraft:ignores_poison_and_regen")
-            || (effect != "regeneration" && effect != "poison")
-    }
+    !tags
+        .get(&tag)
+        .is_some_and(|t| t.contains(&format!("minecraft:{kind}")))
 }
 impl Game<'_> {
     /// The dragon's breath (`AreaEffectCloud` with instant damage at
@@ -1328,7 +1315,14 @@ impl Game<'_> {
                                     return;
                                 };
                                 let new = !m.has_effect(name);
+                                let at = [m.position.x, m.position.y, m.position.z];
                                 m.add_effect_from(name, instance);
+                                if new
+                                    && m.has_effect(name)
+                                    && let Some(sound) = sound_on_added(name)
+                                {
+                                    self.audio.play(sound, Some(at), 1.0, 1.0);
+                                }
                                 self.mod_effect_added(name, Some(id as i32), amp, new);
                                 self.effect_added_detail(
                                     name,
@@ -1415,6 +1409,14 @@ impl Game<'_> {
                     )
                 {
                     shoulders_to_remove = o.shoulders_to_remove;
+                }
+            }
+            EffectAction::Freeze => {
+                // FreezingMobEffect.applyEffectTick -> Entity.freezeForTicks(1),
+                // which asks canFreeze (not on fire, no freeze-immune wearables).
+                if p.can_freeze() {
+                    p.ticks_frozen = (p.ticks_frozen + 1)
+                        .min(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
                 }
             }
             EffectAction::Exhaust(amount) => {
@@ -1582,6 +1584,11 @@ impl Game<'_> {
                             EffectTickChange::Eat(nutrition, saturation) => {
                                 Some(EffectAction::Eat(nutrition, saturation))
                             }
+                            // A mob's: a player has no navigation or target, and
+                            // its client owns its movement.
+                            EffectTickChange::SetDeltaMovement(_)
+                            | EffectTickChange::StopNavigation
+                            | EffectTickChange::SetTarget(_) => None,
                             _ => unreachable!("EffectTickChange: unhandled variant"),
                         }
                     }));
@@ -1881,7 +1888,7 @@ impl Game<'_> {
         // on the held sword counts, and one held out of its slot does not.
         // Recomputed on an equipment change: a change of the enchantments,
         // not the wear every hit puts on the armor.
-        let equipment: Vec<Option<ItemStack>> = vec![
+        let equipment: [Option<ItemStack>; 6] = [
             self.inventory[self.selected].clone(),
             self.offhand.clone(),
             self.armor[3].clone(),
@@ -1950,7 +1957,7 @@ impl Game<'_> {
                     table.push((def.name.clone(), total));
                 }
             }
-            self.potions.protection_for = Some((self.damage_tag_generation, equipment));
+            self.potions.protection_for = Some((self.damage_tag_generation, equipment.to_vec()));
             if let Some(p) = self.player.as_mut() {
                 p.status.protection = table;
             }
@@ -2551,6 +2558,7 @@ impl Game<'_> {
                                     return;
                                 };
                                 let new = !m.has_effect(name);
+                                let at = [m.position.x, m.position.y, m.position.z];
                                 m.add_effect_with(
                                     name,
                                     scaled(*duration),
@@ -2558,6 +2566,13 @@ impl Game<'_> {
                                     ambient.contains(id),
                                     !hidden.contains(id),
                                 );
+                                // MobEffect.onEffectAdded, as for an arrow's effects.
+                                if new
+                                    && m.has_effect(name)
+                                    && let Some(sound) = sound_on_added(name)
+                                {
+                                    self.audio.play(sound, Some(at), 1.0, 1.0);
+                                }
                                 self.mod_effect_added(name, Some(mob as i32), *amp, new);
                                 self.effect_added_detail(
                                     name,
@@ -2957,6 +2972,14 @@ impl Game<'_> {
                             let mob = self.mobs[i].id;
                             let new = !self.mobs[i].has_effect(name);
                             self.mobs[i].add_effect_from(name, splash_instance(e, d));
+                            // MobEffect.onEffectAdded, as for an arrow's effects.
+                            if new
+                                && self.mobs[i].has_effect(name)
+                                && let Some(sound) = sound_on_added(name)
+                            {
+                                let p = self.mobs[i].position;
+                                self.audio.play(sound, Some([p.x, p.y, p.z]), 1.0, 1.0);
+                            }
                             self.mod_effect_added(name, Some(mob as i32), amp, new);
                             self.effect_added_detail(
                                 name,
@@ -3197,6 +3220,7 @@ impl Game<'_> {
 impl horizon_client::mobs::ModEffectTicks for Game<'_> {
     fn tick_mod_effect(
         &self,
+        world: Option<&horizon_client::mobs::MobWorld<'_>>,
         level: &mut DamageLevel<'_>,
         effect: usize,
         mob: &mut Mob,
@@ -3240,6 +3264,17 @@ impl horizon_client::mobs::ModEffectTicks for Game<'_> {
                     if registry.id(&source).is_some() {
                         let kind = Self::damage_kind(registry, &source);
                         mob.damage(level, amount, Damage::of(kind));
+                    }
+                }
+                EffectTickChange::SetDeltaMovement([x, y, z]) => {
+                    if [x, y, z].iter().all(|v| v.is_finite()) {
+                        mob.velocity = Vec3::new(x, y, z);
+                    }
+                }
+                EffectTickChange::StopNavigation => mob.nav_stop(),
+                EffectTickChange::SetTarget(target) => {
+                    if let Some(world) = world {
+                        self.set_mob_target(mob, world, target);
                     }
                 }
                 _ => {}
@@ -3457,6 +3492,16 @@ mod tests {
                     1 => event.hurt("minecraft:magic", 3.0),
                     3 if event.health > 1.0 => event.hurt("minecraft:magic", 1.0),
                     3 => {}
+                    4 => {
+                        event.set_delta_movement([0.0, -0.5, 0.0]);
+                        event.set_delta_movement([f64::NAN, 1.0, 1.0]);
+                        event.stop_navigation();
+                        event.set_target(None);
+                    }
+                    5 => {
+                        let epoch = event.holder.entity().epoch();
+                        event.set_target(Some(LivingRef::new(EntityRef::new(epoch, 13))));
+                    }
                     _ => event.hurt("minecraft:wither", 100.0),
                 }
             }
@@ -3569,6 +3614,64 @@ mod tests {
                 game.tick_creature_entities().unwrap();
             }
             assert!(game.mobs.is_empty());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mod_tick_moves_and_retargets_its_mob() {
+        // Mod effects are frozen process-wide: another fixture may have registered first.
+        if super::super::native_entity_refs::tests::run_fresh_cases(
+            "game::potions::tests::mod_tick_moves_and_retargets_its_mob",
+            "HORIZON_POTION_EFFECT_CHILD",
+            &["effect"],
+        ) {
+            return;
+        }
+        effect_test_mod();
+        super::super::native_entity_refs::tests::with_game(|game| {
+            use horizon_client::{chunk::Chunk, mobs::Who};
+            use std::sync::Arc;
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            let effect = brewing::effect("test:effect").unwrap().id;
+            // Without AI nothing but the effect writes the motion, path or target.
+            for (id, x, amplifier) in [(12, 1.0, Some(4)), (13, 8.0, None), (14, 12.0, Some(5))] {
+                let kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:zombie")
+                    .unwrap()
+                    .clone();
+                let mut mob = Mob::new(id, kind, Vec3::new(x, 64.0, 1.0), 0.0);
+                mob.no_ai = true;
+                if let Some(amplifier) = amplifier {
+                    mob.add_effect(effect, 10, amplifier);
+                }
+                game.mobs.push(mob);
+            }
+            let held = &mut game.mobs[0];
+            held.velocity = Vec3::new(0.3, 0.2, 0.1);
+            held.ai.target = Some(Who::Mob(13));
+            held.ai.nav.path = Some(horizon_client::mobs::path::Path {
+                nodes: Vec::new(),
+                next: 0,
+                target: [0, 64, 0],
+                dist_to_target: 0.0,
+                reached: false,
+            });
+            game.tick_creature_entities().unwrap();
+            let held = &game.mobs[0];
+            assert_eq!(held.velocity, Vec3::new(0.0, -0.5, 0.0));
+            assert!(held.ai.nav.path.is_none());
+            assert_eq!(held.ai.target, None);
+            assert_eq!(game.mobs[2].ai.target, Some(Who::Mob(13)));
+            // A player holder has none of the three: the effect only counts down.
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.potions.effects.add(EffectInstance::new(effect, 10, 4));
+            game.tick_mob_effects();
+            assert_eq!(game.potions.effects.list[0].duration, 9);
         });
     }
 
@@ -3723,12 +3826,15 @@ mod tests {
         );
     }
 
-    /// `WitherBoss.canBeAffected` refuses only the wither effect: its `addEffect`
+    /// `immune_to_wither` refuses the boss only the wither effect: its `addEffect`
     /// refuses the rest, but a cloud of strength or healing still counts the boss
     /// as a victim (`AreaEffectCloud.serverTick` asks `canBeAffected`).
     #[test]
     fn a_cloud_still_counts_the_wither_as_a_victim() {
-        let tags = std::collections::HashMap::new();
+        let tags = std::collections::HashMap::from([(
+            "minecraft:immune_to_wither".to_owned(),
+            std::collections::HashSet::from(["minecraft:wither".to_owned()]),
+        )]);
         for effect in ["strength", "instant_health"] {
             assert!(
                 mob_can_be_affected(&tags, "minecraft:wither", effect),
@@ -4354,6 +4460,7 @@ pub(super) fn sound_on_added(effect: &str) -> Option<&'static str> {
         "bad_omen" => Some("minecraft:event.mob_effect.bad_omen"),
         "trial_omen" => Some("minecraft:event.mob_effect.trial_omen"),
         "raid_omen" => Some("minecraft:event.mob_effect.raid_omen"),
+        "freezing" => Some("minecraft:event.mob_effect.freezing"),
         _ => None,
     }
 }
@@ -4363,8 +4470,8 @@ mod sound_on_added_tests {
     use horizon_client::effects::EffectInstance;
 
     /// `LivingEntity.addEffect` → `MobEffect.onEffectAdded`: Bad Omen, Trial
-    /// Omen and Raid Omen sound once when they are new on the player, at its
-    /// feet; a renewal and any other effect are silent (#11373).
+    /// Omen, Raid Omen and Freezing sound once when they are new on the
+    /// player, at its feet; a renewal and any other effect are silent (#11373).
     #[test]
     #[ignore = "daily"]
     fn a_new_omen_sounds_once_at_the_feet() {
@@ -4383,6 +4490,7 @@ mod sound_on_added_tests {
                 ("speed", 0),
                 ("trial_omen", 0),
                 ("raid_omen", 0),
+                ("freezing", 0),
             ] {
                 game.add_player_effect(EffectInstance::new(id, 2400, amplifier));
             }
@@ -4401,6 +4509,7 @@ mod sound_on_added_tests {
                     ("minecraft:event.mob_effect.bad_omen".to_owned(), feet),
                     ("minecraft:event.mob_effect.trial_omen".to_owned(), feet),
                     ("minecraft:event.mob_effect.raid_omen".to_owned(), feet),
+                    ("minecraft:event.mob_effect.freezing".to_owned(), feet),
                 ]
             );
         });

@@ -9,7 +9,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub mod prepare_job;
@@ -1394,7 +1393,7 @@ fn listed_asset<'a>(
 }
 
 mod developer_play;
-pub use developer_play::client_as;
+pub use developer_play::{client_as, client_as_with_recheck};
 
 /// Downloads `release`'s archive for this platform, checks it against `sha256` (its signed
 /// checksum), and unpacks it as the installed version `tag`.
@@ -2380,8 +2379,9 @@ fn download_for_owner(
     log: &dyn Fn(String),
 ) -> OwnerDownload {
     let mut accounts = account::Accounts::load();
-    // Any account that owns the game may download it (`launch`), not only the one that plays.
-    let pass = account::launch(
+    // Any account that owns the game may download it, not only the one that plays; a kept
+    // trusted answer lets Play start but does not authorize a download, so ask afresh.
+    let pass = account::launch_fresh(
         &account::Endpoints::live(),
         account::client_id().as_deref(),
         account::store(),
@@ -4038,6 +4038,11 @@ pub fn client(tag: &str) -> Result<Command, String> {
     client_as(tag, None)
 }
 
+/// [`client`] with the account to recheck once the game runs ([`client_as_with_recheck`]).
+pub fn client_with_recheck(tag: &str) -> Result<(Command, Option<String>), String> {
+    client_as_with_recheck(tag, None)
+}
+
 /// What the command line adds to a refusal to play for want of an account.
 pub const SIGN_IN_HINT: &str = "Sign in with `horizon-launcher account sign-in`.";
 
@@ -5292,45 +5297,11 @@ pub fn spawn_attached(cmd: &mut Command) -> std::io::Result<std::process::Child>
     crate::run_leases::spawn(cmd, false)
 }
 
-pub fn spawn(job: Job, cmd: Command, tx: Sender<Msg>) -> Result<Running, String> {
-    let (mut cmd, mut runtime) = prepare_command(cmd)?;
-    if let Some(warning) = runtime.warning.take() {
-        let _ = tx.send(Msg::Line(job, warning));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    crate::process::hide_console(&mut cmd);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let direct = job == Job::Client && crate::refusals::runs_horizon_directly(&cmd);
-    let mut child = play_log::spawn(&mut cmd)?;
-    let stdin = child.stdin.take();
-    let out = child
-        .stdout
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let err = child
-        .stderr
-        .take()
-        .map(|o| Box::new(o) as Box<dyn Read + Send>);
-    let streams: Vec<Box<dyn Read + Send>> = [out, err].into_iter().flatten().collect();
-    let child = Arc::new(Mutex::new(child));
-    let leases_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    process_output::monitor_process(
-        child.clone(),
-        streams,
-        process_output::MonitorConfig::new(job, direct, leases_refused.clone(), Some(runtime), tx),
-    );
-    Ok(Running {
-        child,
-        stdin,
-        leases_refused,
-    })
-}
+mod game_start;
+pub use game_start::{
+    hand_over, has_started, spawn, stage, start_game, stop_start, stop_unless_started,
+    take_late_stop, Launched, RunFolder, Started,
+};
 
 mod settings;
 pub use settings::{Appearance, Settings, WhilePlaying};
@@ -6212,7 +6183,7 @@ mod tests {
             &backend[start..start + backend[start + 1..].find("\n}\n").unwrap()]
         };
         assert!(body("download_for").contains("mojang::download_http("));
-        assert!(body("download_for_owner").contains("account::launch("));
+        assert!(body("download_for_owner").contains("account::launch_fresh("));
         assert!(!body("download_for_owner").contains("launch_for_game("));
         // `download_for` is defined once and called once, by `download_for_owner`.
         assert_eq!(backend.matches("download_for(").count(), 2);
@@ -10108,4 +10079,4 @@ pub fn {f}("
 }
 
 mod messages;
-pub use messages::Msg;
+pub use messages::{Msg, PlayFound};

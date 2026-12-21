@@ -121,9 +121,10 @@ impl Drop for NearbyIter<'_> {
 }
 
 /// What `push_entities` pushes: who, where, whether it rides a vehicle (`Entity.isPassenger`),
-/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), and whether it is
-/// itself a vehicle.
-pub(super) type PushTarget = (Who, Vec3, bool, bool, bool);
+/// whether it shares the pusher's root vehicle (`isPassengerOfSameVehicle`), whether it is
+/// itself a vehicle, and whether it is sleeping (the snapshot's flag; the player's is re-read
+/// in the loop).
+pub(super) type PushTarget = (Who, Vec3, bool, bool, bool, bool);
 thread_local! {
     static PUSH_TARGETS: std::cell::RefCell<Vec<PushTarget>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1357,6 +1358,7 @@ pub(crate) fn test_player(position: Vec3) -> super::PlayerView {
         alive: true,
         health: 20.0,
         invulnerable: false,
+        entity_invulnerable: false,
         creative: false,
         sneaking: false,
         swimming: false,

@@ -7,7 +7,7 @@
 //! another level: a Respawn packet keeping all data, then a teleport to the
 //! exit once the destination has loaded around them.
 
-use super::end::GatewayJob;
+use super::end::{GatewayJob, end_arrival_transition};
 use super::nether_portal::{Exit, ExitSearch, PLAYER_DELAY, Plan};
 use super::persist::OffLevel;
 use super::respawn_anchor::RespawnConfig;
@@ -302,6 +302,14 @@ impl Game<'_> {
     /// them before the player arrives, so the player is held as a trip holds them (their body is left alone, their
     /// client's moves ignored) until the chunks are lit, then placed there again (#15727).
     pub(super) fn hold_for_chunks(&mut self, conn: u32, target: Vec3) {
+        if self
+            .lan
+            .as_ref()
+            .and_then(|h| h.hub.guest(conn))
+            .is_some_and(|g| g.is_virtual_operator())
+        {
+            return;
+        }
         // The arrival the player was waiting for elsewhere is abandoned.
         self.server_trips.retain(|t| !t.is(conn));
         let (cx, cz) = (
@@ -1857,8 +1865,15 @@ impl Game<'_> {
                         (at, yaw)
                     }
                     _ => {
+                        // TeleportTransition.missingRespawnBlock: the respawn
+                        // data's angles, which ServerPlayer.teleport sets whole;
+                        // the world-spawn trip below keeps them.
+                        let [spawn_yaw, spawn_pitch] = self.level.world_spawn_angle;
                         if let Some(host) = self.lan.as_mut() {
                             host.hub.missing_respawn_block(trip.conn);
+                            host.hub
+                                .guests
+                                .update(i, |g| (g.yaw, g.pitch) = (spawn_yaw, spawn_pitch));
                         }
                         if self
                             .lan
@@ -1952,17 +1967,33 @@ impl Game<'_> {
             } else if trip.end {
                 let own_point = !self.rides_out_of_the_end(trip.conn, trip.vehicle);
                 let guest_arrival = self.as_guest(trip.conn, |g| {
-                    g.end_arrival(trip.target, &mut trip.finder, own_point)
+                    end_arrival_transition(g, trip.target, &mut trip.finder, own_point)
                 });
                 let arrival = match guest_arrival {
                     Some(arrival) => arrival,
-                    None => self.end_arrival(trip.target, &mut trip.finder, own_point),
+                    None => end_arrival_transition(self, trip.target, &mut trip.finder, own_point),
                 };
                 match arrival {
-                    Ok(Some((at, turned))) => {
+                    Ok(Some(arrival)) => {
+                        if arrival.missing_respawn_block
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            // TeleportTransition.missingRespawnBlock, sent by
+                            // ServerPlayer.teleport before the move: the
+                            // client says "You have no home bed or charged
+                            // anchor".
+                            host.hub.missing_respawn_block(trip.conn);
+                        }
+                        // ServerPlayer.teleport sets the transition's whole
+                        // rotation: a bed's or anchor's level pitch.
+                        if let Some(pitch) = arrival.pitch
+                            && let Some(host) = self.lan.as_mut()
+                        {
+                            host.hub.guests.update(i, |g| g.pitch = pitch);
+                        }
                         // EndPortalBlock.getPortalDestination: PLACE_PORTAL_TICKET.
-                        self.place_portal_ticket(Self::chunk_of(at));
-                        (at, turned.unwrap_or(yaw))
+                        self.place_portal_ticket(Self::chunk_of(arrival.at));
+                        (arrival.at, arrival.yaw.unwrap_or(yaw))
                     }
                     Ok(None) => {
                         self.server_trips.insert(k, trip);
@@ -2228,6 +2259,39 @@ impl Game<'_> {
                 );
                 continue;
             };
+            // Hidden virtual operators stay pinned to the server hub and never enter server_trips or
+            // region handoffs; update their position/dimension locally instead.
+            if host.hub.guests[i].is_virtual_operator() {
+                let old_dim = Dim::from_name(host.hub.guests[i].dimension);
+                let dim_changed = old_dim != t.dim;
+                host.hub.guests.update(i, |g| {
+                    g.position = t.at;
+                    g.last_reported.0 = t.at;
+                    if let Some([yaw, pitch]) = t.rotation {
+                        g.yaw = yaw;
+                        g.pitch = pitch;
+                    }
+                    if let Some(motion) = g.motion.as_deref_mut() {
+                        motion.position = Vec3::new(t.at[0], t.at[1], t.at[2]);
+                    }
+                    g.dimension = t.dim.id().into();
+                });
+                if dim_changed {
+                    host.hub.close_container(t.conn);
+                    let prev = self.dim;
+                    if prev != t.dim
+                        && let Err(e) = self.enter_level(t.dim)
+                    {
+                        log::error!("could not open {}: {e}", t.dim.id());
+                        continue;
+                    }
+                    self.tell_mods_changed_dimension(t.conn, Some(old_dim), t.dim);
+                    if prev != t.dim {
+                        let _ = self.enter_level(prev);
+                    }
+                }
+                continue;
+            }
             // A region's game holds one level: its player goes where the teleport puts them by the same hand-off
             // as a command's teleport (`teleport_player_task`), to the region that owns the place or the server
             // thread, with no region brought home.
@@ -3499,6 +3563,10 @@ pub(super) use spectators::{Along, CameraTravel};
 #[cfg(test)]
 #[path = "server_travel/spectator_tests.rs"]
 mod spectator_tests;
+
+#[cfg(test)]
+#[path = "server_travel/end_exit_tests.rs"]
+mod end_exit_tests;
 
 #[cfg(test)]
 #[path = "server_travel/hold_tests.rs"]

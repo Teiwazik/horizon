@@ -1,8 +1,8 @@
 //! The per-tick mob update in vanilla order (`Entity.baseTick`,
 //! `LivingEntity.baseTick/tick/aiStep`, `Mob.serverAiStep`) and the
 //! dispatch to each species family's goals and special behaviour.
-pub(crate) use freezing::in_powder_snow;
 pub use freezing::{can_freeze, wears_gaze_disguise};
+pub(crate) use freezing::{in_powder_snow, wears_freeze_immune};
 mod feeding;
 mod freezing;
 #[cfg(test)]
@@ -28,7 +28,7 @@ use crate::health::DamageLevel;
 use crate::powder_snow::particle_velocity as powder_snow_particle_velocity;
 use horizon_core::jmath::Floor;
 use horizon_core::{
-    geometry::{Aabb, ShapeOp, Vec3, VoxelShape},
+    geometry::{Aabb, Vec3},
     random::RandomSource,
 };
 use horizon_world::native_load_context::LoopContext;
@@ -505,6 +505,10 @@ pub struct Ai {
     pub no_action_time: i32,
     pub ai_paused: bool, // A mod paused serverAiStep (`MobRef::set_ai_paused`): mobs/ai_pause.rs.
     pub dab_turns: u32,
+    /// Ticks skipped by DAB since the previous AI turn (0 when DAB is off).
+    pub dab_skipped: u32,
+    /// Elapsed ticks represented by the current AI turn (0/1 when DAB is off).
+    pub dab_step: u32,
     pub aggressive: bool,
     pub panicking: bool,
     pub malus: [Option<f32>; PATH_TYPES],
@@ -665,6 +669,7 @@ pub fn family(s: Species) -> Family {
         S::Zombie
         | S::Husk
         | S::Drowned
+        | S::Frostbite
         | S::ZombieVillager
         | S::Skeleton
         | S::Stray
@@ -859,6 +864,10 @@ pub fn set_brain_target(mob: &mut Mob, target: Option<Who>) -> bool {
 }
 
 pub fn register(m: &mut Mob) {
+    // Room for a species' goals and targets in one allocation each, instead
+    // of the doubling growth of the pushes below.
+    m.ai.goals.reserve(16);
+    m.ai.targets.reserve(4);
     constructor_maluses(m);
     // Raider subclasses call super.registerGoals() first.
     super::raider::register(m);
@@ -1049,6 +1058,7 @@ pub fn is_monster(s: Species) -> bool {
         S::Zombie
             | S::Husk
             | S::Drowned
+            | S::Frostbite
             | S::ZombieVillager
             | S::ZombifiedPiglin
             | S::Giant
@@ -1579,36 +1589,16 @@ pub fn finish_tick(
 
 /// `Entity.isInWall`: whether a suffocating block collision shape intersects the mob's eye box.
 fn mob_in_wall(m: &Mob, w: &MobWorld) -> bool {
-    let mut scene = crate::collisions::SceneCollisions {
-        world: w.world,
-        binding: w.collision,
-        subject: None,
-    };
     in_wall(
         m.width(),
         [m.position.x, m.eye_y(), m.position.z],
         |x, y, z, eye_bounds| {
-            let p = [x, y, z];
-            let state = w.world.block(x, y, z);
-            if !w
-                .suffocation
-                .is_suffocating(&mut scene, state, p)
-                .unwrap_or(false)
-            {
-                return false;
-            }
-            w.collision
-                .collision_shape(&mut scene, state, p)
-                .ok()
-                .is_some_and(|shape| {
-                    let Ok(eye_shape) = VoxelShape::from_box(*eye_bounds) else {
-                        return false;
-                    };
-                    shape
-                        .moved(Vec3::new(f64::from(x), f64::from(y), f64::from(z)))
-                        .join_is_not_empty(&eye_shape, ShapeOp::AND)
-                        .unwrap_or(false)
-                })
+            crate::mobs::suffocation::suffocating_shape_intersects(
+                w.world,
+                w.suffocation,
+                [x, y, z],
+                eye_bounds,
+            )
         },
     )
 }
@@ -1741,6 +1731,13 @@ pub(crate) fn effects_from_blocks(
             events.push(MobEvent::CrackTurtleEgg { pos: [x, y, z] });
         }
     }
+    // The walk below changes the mob only at the blocks `MobInside::entity_inside`
+    // names and at a mod part's listening blocks: where no section the move
+    // reaches holds one, it would find nothing to do.
+    let start_box = m.bounds_at(tick_from).deflate(Vec3::new(1e-5, 1e-5, 1e-5));
+    if !inside_walk_may_act(w, start_box, m.bounds_at(tick_to)) {
+        return;
+    }
     // `Entity.checkInsideBlocks` itself, the shared walk: each axis of the
     // move in vanilla's order, a 16-iteration budget, one visited set, the
     // alive check. The mob's own per-block moments run mid-walk where vanilla
@@ -1787,11 +1784,11 @@ pub(crate) fn effects_from_blocks(
         to: tick_to,
         original: None,
     }];
-    // The box's own cells at the start, as the tick's first movement would
-    // visit them (a hurt that teleports leaves the old position as the
-    // path's start, #9607).
+    // The box's own cells at the start (`start_box` above), as the tick's
+    // first movement would visit them (a hurt that teleports leaves the old
+    // position as the path's start, #9607); `start_bounds` is the same box
+    // undeflated, for the shape test below.
     let start_bounds = m.bounds_at(start);
-    let start_box = start_bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut inside = MobInside {
         m,
         w,
@@ -1811,12 +1808,12 @@ pub(crate) fn effects_from_blocks(
                 }
                 let at = horizon_core::position::BlockPos::new(x, y, z);
                 let state = w.world.block(x, y, z);
-                let solid = w.registry.state(state).is_none_or(|d| {
-                    !matches!(
-                        d.name.as_str(),
-                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                    )
-                });
+                // A state the table doesn't have counts as a block here.
+                let solid = w
+                    .facts
+                    .contacts()
+                    .get(state.0 as usize)
+                    .is_none_or(|bits| bits & horizon_items::blocks::contact::AIR == 0);
                 // The start box at a standstill: inside only where the shape
                 // says so (a cauldron's filled shape, not its whole cell), as
                 // the sweep below decides for the move itself. A start in the
@@ -1846,7 +1843,13 @@ pub(crate) fn effects_from_blocks(
             }
         }
     }
-    let _ = crate::block_contact::sweep_movements(&mut inside, &movements, visited, &mut effects);
+    // A mob that stood still sweeps the start box's own cells again, every one
+    // of them decided above (`MobInside` has no fluid of its own to be inside,
+    // and the sweep's shape test at a zero move is the start scan's).
+    if tick_from != tick_to {
+        let _ =
+            crate::block_contact::sweep_movements(&mut inside, &movements, visited, &mut effects);
+    }
     let MobInside {
         m,
         w,
@@ -1875,6 +1878,42 @@ pub(crate) fn effects_from_blocks(
             }
         }
     }
+}
+
+/// Whether the inside walk of a mob whose deflated box moves from `start_box`
+/// to `end` may act on it: whether a section the move reaches may hold a block
+/// `MobInside::entity_inside` handles (`HANDLED`) or one a mod's `entity_inside`
+/// part listens to (asked now: a mod's hooks come and go).
+fn inside_walk_may_act(
+    w: &MobWorld,
+    start_box: horizon_core::geometry::Aabb,
+    end: horizon_core::geometry::Aabb,
+) -> bool {
+    use horizon_items::blocks::contact::{
+        CACTUS, CAMPFIRE, COBWEB, HONEY_BLOCK, LAVA_CAULDRON, POWDER_SNOW, POWDER_SNOW_CAULDRON,
+        SWEET_BERRY_BUSH, WATER_CAULDRON,
+    };
+    const HANDLED: u16 = CACTUS
+        | CAMPFIRE
+        | COBWEB
+        | SWEET_BERRY_BUSH
+        | POWDER_SNOW
+        | HONEY_BLOCK
+        | LAVA_CAULDRON
+        | WATER_CAULDRON
+        | POWDER_SNOW_CAULDRON;
+    let (lo, hi) = crate::block_contact::swept_cells(start_box, end);
+    if crate::block_contact::may_touch(w.world, w.facts, lo, hi, HANDLED) {
+        return true;
+    }
+    crate::block_contact::HOOKS
+        .get()
+        .filter(|hooks| (hooks.any_inside)())
+        .is_some_and(|hooks| {
+            crate::block_contact::may_hold_near(w.world, lo, hi, |state| {
+                (hooks.inside_listens)(state)
+            })
+        })
 }
 
 /// `LivingEntity.aiStep`'s block walk (`applyEffectsFromBlocks`) and freezing,
@@ -1965,12 +2004,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
         self.w.world.block(at.x, at.y, at.z)
     }
     fn is_air(&self, state: horizon_world::registry::BlockStateId) -> bool {
-        self.w.registry.state(state).is_none_or(|d| {
-            matches!(
-                d.name.as_str(),
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            )
-        })
+        // A state the registry doesn't have is passed over as air.
+        self.w
+            .facts
+            .contacts()
+            .get(state.0 as usize)
+            .is_none_or(|bits| bits & horizon_items::blocks::contact::AIR != 0)
     }
     fn inside_shape(
         &mut self,
@@ -2034,10 +2073,12 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             effects.absorb_step(staged);
             crate::block_contact::inside_written(state, at, writes);
         }
+        // The walk reads `state` from the level the mob's tick only reads.
+        let name: &str = &self.w.facts.get(state).name;
         // PowderSnowBlock.entityInside: sets `isInPowderSnow` (FREEZE), and a
         // burning mob destroys the block (`canEntityGrief` for the mob), then
         // EXTINGUISH puts it out.
-        if self.w.block_name(x, y, z) == "minecraft:powder_snow" {
+        if name == "minecraft:powder_snow" {
             self.m.in_powder_snow = true;
             if self.m.is_on_fire() && self.w.can_grief(self.m.id) {
                 self.events.push(MobEvent::BreakBlock {
@@ -2049,7 +2090,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
             }
             self.m.extinguish_fire();
         }
-        match self.w.block_name(x, y, z) {
+        match name {
             "minecraft:cactus" => {
                 self.m
                     .damage(self.level, 1.0, Damage::of(DamageKind::Cactus));
@@ -2135,7 +2176,7 @@ impl crate::block_contact::InsideWalk for MobInside<'_, '_, '_> {
                     self.m.position.z.floor_i32(),
                 ) == "minecraft:powder_snow" =>
             {
-                if self.m.species() != Species::Wither {
+                if !matches!(self.m.species(), Species::Wither | Species::Frostbite) {
                     self.m.fall_distance = 0.0;
                     self.m.stuck_multiplier =
                         Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
@@ -2472,27 +2513,7 @@ mod noai_refill_air_tests {
     }
 }
 
-/// `Entity.isInWall` (minus the noPhysics early-out, which the caller applies):
-/// visit every cell covered by the thin eye box and ask whether a suffocating
-/// collision shape actually intersects it. Width multiplication is a float.
-fn in_wall(
-    width: f32,
-    eye: [f64; 3],
-    mut intersects: impl FnMut(i32, i32, i32, &Aabb) -> bool,
-) -> bool {
-    let side = f64::from(width * 0.8_f32);
-    let half = [side / 2.0, 1.0e-6 / 2.0, side / 2.0];
-    let lo = [0, 1, 2].map(|i| eye[i] - half[i]);
-    let hi = [0, 1, 2].map(|i| eye[i] + half[i]);
-    let bounds = Aabb::new(
-        Vec3::new(lo[0], lo[1], lo[2]),
-        Vec3::new(hi[0], hi[1], hi[2]),
-    );
-    let c0 = lo.map(|v| v.floor_i32());
-    let c1 = hi.map(|v| v.floor_i32());
-    (c0[0]..=c1[0])
-        .any(|x| (c0[1]..=c1[1]).any(|y| (c0[2]..=c1[2]).any(|z| intersects(x, y, z, &bounds))))
-}
+use crate::mobs::suffocation::in_wall;
 fn extinguish_if_wet(m: &mut Mob, w: &MobWorld, was_on_fire: bool, events: &mut Vec<MobEvent>) {
     // Entity.applyEffectsFromBlocks snapshots burning before contact ignition.
     // Rain also clears newly ignited fire, but only a previously burning mob
@@ -2634,7 +2655,8 @@ fn base_tick_until_breathing(
         super::undead::drowned_update_swimming(m, w);
     }
     let contact_at = (m.bounds(), w.world.revision);
-    let fire = crate::motion::environment::fire_contact(w.world, w.registry, contact_at.0);
+    let near = crate::block_contact::contacts_around(w.world, w.facts, contact_at.0);
+    let fire = crate::motion::environment::fire_contact_gated(w.world, w.facts, contact_at.0, near);
     let lava = m.fluids.in_lava;
     if fire > 0.0 {
         m.ticks_frozen = 0;
@@ -2706,7 +2728,8 @@ fn finish_base_tick(
     // LivingEntity.baseTick runs tickEffects after the timers count down.
     // Enderman.hurtServer can teleport even when LivingEntity rejects the
     // damage. Settle each attempt before the next effect uses its position or RNG.
-    tick_effects(m, w.loop_context, level, w.mod_effects, |m| {
+    let mods = w.mod_effects.map(|mods| (mods, Some(w)));
+    tick_effects(m, w.loop_context, level, mods, |m| {
         hurt_teleports(m, w, events);
     });
     // Entity.applyEffectsFromBlocks runs in LivingEntity.aiStep, after
@@ -2718,11 +2741,14 @@ fn finish_base_tick(
     let (fire, lava) = if (m.bounds(), w.world.revision) == contact_at {
         (fire, lava)
     } else {
+        let near = crate::block_contact::contacts_around(w.world, w.facts, m.bounds());
         (
-            crate::motion::environment::fire_contact(w.world, w.registry, m.bounds()),
-            touches_lava(m, w),
+            crate::motion::environment::fire_contact_gated(w.world, w.facts, m.bounds(), near),
+            touches_lava(m, w, near),
         )
     };
+    // LavaCauldronBlock.entityInside (LAVA_IGNITE and lavaHurt, as in lava)
+    // is the inside walk's arm now, in step order; it is not re-read here.
     // A dead mob's fire is not lit again, and a death from this contact is
     // counted from the next tick: the parity fuzzer's rows show a pig killed
     // in fire with DeathTime 0 on that tick and its Fire running down after.
@@ -2756,38 +2782,37 @@ fn finish_base_tick(
 /// flag set by the block walk.
 fn freeze_tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut Vec<MobEvent>) {
     let in_snow = m.in_powder_snow;
-    if !in_snow && m.ticks_frozen == 0 {
+    let freezing = m.has_effect("minecraft:freezing");
+    if !in_snow && !freezing && m.ticks_frozen == 0 {
         return;
     }
     let can_freeze = can_freeze(m, w);
+    let cap = crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE;
+    // FreezingMobEffect.applyEffectTick: `freezeForTicks(1)` on every tick
+    // the effect has left, then PowderSnowBlock.entityInside's own tick.
+    if freezing && can_freeze {
+        m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
+    }
     if in_snow && can_freeze {
-        m.ticks_frozen =
-            (m.ticks_frozen + 1).min(crate::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
-    } else {
+        m.ticks_frozen = (m.ticks_frozen + 1).min(cap);
+    } else if !can_freeze || (!in_snow && !freezing) {
         m.ticks_frozen = (m.ticks_frozen - 2).max(0);
     }
     if m.age.is_multiple_of(40) && m.is_fully_frozen() && can_freeze {
-        m.damage(level, 1.0, Damage::of(DamageKind::Freeze));
+        m.damage(
+            level,
+            if freezing { 1.5 } else { 1.0 },
+            Damage::of(DamageKind::Freeze),
+        );
         hurt_teleports(m, w, events);
     }
 }
 /// Whether the mob's box (shrunk by `1.0E-5`) touches a lava block: the
 /// LAVA_IGNITE contact read where a teleport landed, whose own fluid check
 /// (`Enderman.canRandomlyTeleportTo`, a shulker's empty spot) keeps lava
-/// from the feet.
-fn touches_lava(m: &Mob, w: &MobWorld) -> bool {
-    let b = m.bounds().deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-    let (min, max) = (b.min_position(), b.max_position());
-    for x in min.x.floor_i32()..=max.x.floor_i32() {
-        for y in min.y.floor_i32()..=max.y.floor_i32() {
-            for z in min.z.floor_i32()..=max.z.floor_i32() {
-                if &*w.facts.get(w.world.block(x, y, z)).name == "minecraft:lava" {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+/// from the feet. `near` is the box's [`crate::block_contact::contacts_around`].
+fn touches_lava(m: &Mob, w: &MobWorld, near: u16) -> bool {
+    freezing::touches_in(m, w, horizon_items::blocks::contact::LAVA, near)
 }
 /// `Mob.playAmbientSound` on demand: a spawn egg or a mob bucket just placed `m`.
 pub fn ambient_sound(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -3256,7 +3281,14 @@ pub(super) fn push_entities(
         && !p.on_climbable
         && p.bounds.intersects(bounds)
     {
-        targets.push((Who::Player, p.position, p.passenger, false, false));
+        targets.push((
+            Who::Player,
+            p.position,
+            p.passenger,
+            false,
+            false,
+            p.sleeping,
+        ));
     }
     // The pusher's root vehicle, walked only for a candidate it could
     // share: most push queries meet nobody, and the walk reads the
@@ -3265,12 +3297,25 @@ pub(super) fn push_entities(
     for o in w.others_near(bounds) {
         if o.id != m.id && o.alive && o.pushable && o.bounds.intersects(bounds) {
             let root = *root.get_or_insert_with(|| root_vehicle(w, m.id, m.extra.mount));
-            let same = root_vehicle(w, o.id, o.vehicle) == root;
-            targets.push((Who::Mob(o.id), o.position, o.passenger, same, o.is_vehicle));
+            // `root_vehicle` of an unmounted mob is the mob itself.
+            let same = match o.vehicle {
+                None => o.id == root,
+                Some(_) => root_vehicle(w, o.id, o.vehicle) == root,
+            };
+            targets.push((
+                Who::Mob(o.id),
+                o.position,
+                o.passenger,
+                same,
+                o.is_vehicle,
+                o.sleeping,
+            ));
         }
     }
-    // EntitySelector.pushableBy(this): the teams' collision rules.
-    if !targets.is_empty() {
+    // EntitySelector.pushableBy(this): the teams' collision rules. With no
+    // team on either side every target passes (`pushable_by(None, None, ..)`),
+    // so the retain -- a hash lookup per target -- is skipped whole.
+    if !targets.is_empty() && (w.teams.player.is_some() || !w.teams.mobs.is_empty()) {
         let own = w.teams.of(Who::Mob(m.id));
         targets.retain(|(who, ..)| crate::scoreboard::pushable_by(own, w.teams.of(*who), true));
     }
@@ -3287,19 +3332,20 @@ pub(super) fn push_entities(
     }
     // The server's collision cap, after the cramming check above, which counts every entity.
     let mut cap = Cap::new(m, w);
-    for &(who, at, _, same, vehicle) in &targets {
+    let species = m.species();
+    for &(who, at, _, same, vehicle, sleeping) in &targets {
         match cap.check(who, w) {
             Verdict::Push => {}
             Verdict::Skip => continue,
             Verdict::Stop => break,
         }
         // Warden.doPush: touching it angers it, then the push itself.
-        if m.species() == Species::Warden {
+        if species == Species::Warden {
             super::warden::do_push(m, w, who, events);
         }
         // IronGolem.doPush: a monster that is not a creeper becomes its target
         // one time in 20, and the draw is made for those alone, then the push.
-        if m.species() == Species::IronGolem
+        if species == Species::IronGolem
             && let Who::Mob(id) = who
             && w.seen(id).is_some_and(super::golem::golem_prey)
             && m.random.next_int_bound(20).unwrap_or(1) == 0
@@ -3307,9 +3353,12 @@ pub(super) fn push_entities(
             m.set_ai_target(w, Some(who));
         }
         // doPush calls the other living entity's push; sleeping vetoes both impulses.
+        // A mob's flag is the snapshot's, read when the target was taken; the
+        // player's is read here, as before: a cramming hurt above may have
+        // switched the selected player since the targets were taken.
         let sleeping = match who {
             Who::Player => w.selected_player().is_some_and(|p| p.sleeping),
-            Who::Mob(id) => w.seen(id).is_some_and(|o| o.sleeping),
+            Who::Mob(_) => sleeping,
         };
         if sleeping {
             continue;
@@ -3728,7 +3777,7 @@ pub(super) fn next_scute_time(m: &mut Mob) -> i32 {
 }
 /// `Armadillo.customServerAiStep`: the scute timer keeps counting down and is
 /// only reset once `shouldDropLoot` (not a baby, `mob_drops` on) lets it shed.
-fn armadillo_server_ai_step(m: &mut Mob, mob_drops: bool, events: &mut Vec<MobEvent>) {
+pub(super) fn armadillo_server_ai_step(m: &mut Mob, mob_drops: bool, events: &mut Vec<MobEvent>) {
     if !m.alive() {
         return;
     }
@@ -3759,6 +3808,7 @@ fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::Skeleton
         | Species::Stray
@@ -4491,6 +4541,7 @@ pub fn after_hurt(m: &mut Mob, source: &Damage) {
         Species::Zombie
         | Species::Husk
         | Species::Drowned
+        | Species::Frostbite
         | Species::ZombieVillager
         | Species::ZombifiedPiglin => super::undead::after_hurt(m, source),
         // PiglinAi.wasHurtBy: drop what is being admired, no admiring for
@@ -4618,6 +4669,21 @@ pub(crate) fn flower_contact_effects(m: &mut Mob, w: &MobWorld) {
     let box_at_end = m
         .bounds_at(m.position)
         .deflate(Vec3::new(inset, inset, inset));
+    // Most sweeps cross sections without either flower: no cell to read.
+    let (lo, hi) = crate::block_contact::swept_cells(
+        box_at_end.move_by(m.previous.subtract(m.position)),
+        box_at_end,
+    );
+    if !crate::block_contact::may_touch(
+        w.world,
+        w.facts,
+        lo,
+        hi,
+        horizon_items::blocks::contact::WITHER_ROSE
+            | horizon_items::blocks::contact::OPEN_EYEBLOSSOM,
+    ) {
+        return;
+    }
     let _ = horizon_core::geometry::sweep_intersected_blocks(
         m.previous,
         m.position,
@@ -4656,7 +4722,7 @@ pub(crate) fn tick_effects(
     m: &mut Mob,
     context: &LoopContext,
     level: &mut DamageLevel<'_>,
-    mods: Option<&dyn super::ModEffectTicks>,
+    mods: Option<(&dyn super::ModEffectTicks, Option<&MobWorld<'_>>)>,
     mut after_hurt: impl FnMut(&mut Mob),
 ) {
     // LivingEntity.tickEffects ticks each active effect with the mob's list
@@ -4747,12 +4813,12 @@ pub(crate) fn tick_effects(
                 if !infinite && m.extra.effects[pos].duration <= 0 {
                     continue;
                 }
-                if let Some(mods) = mods
+                if let Some((mods, world)) = mods
                     && let Some(index) = m.extra.effects[pos].registry_index
                 {
                     m.mod_effect_ticks = m.mod_effect_ticks.wrapping_add(1);
                     // Removed before it counts down.
-                    expired = !mods.tick_mod_effect(level, index, m, count, amp);
+                    expired = !mods.tick_mod_effect(world, level, index, m, count, amp);
                     after_hurt(m);
                 }
             }
@@ -4825,7 +4891,7 @@ pub(crate) fn tick_effects(
         }
         // `MobEffectEvent.Expired`: canceling the expiry keeps the effect.
         let mut cancel = false;
-        if let Some(mods) = mods
+        if let Some((mods, _)) = mods
             && let Some(index) = e.registry_index
         {
             mods.effect_expired(mob_id, index, e.amplifier, &mut cancel);
@@ -5625,6 +5691,7 @@ mod hit_effect_tests {
         let cases = [
             ("minecraft:cave_spider", "minecraft:poison", 140),
             ("minecraft:husk", "minecraft:hunger", 140),
+            ("minecraft:frostbite", "minecraft:freezing", 60),
             ("minecraft:wither_skeleton", "minecraft:wither", 200),
         ];
         let mut carried: Vec<(&str, Option<(u32, &'static str, i32, i32)>)> = Vec::new();
@@ -7571,7 +7638,8 @@ mod age_up_tests {
 
 #[cfg(test)]
 mod in_wall_tests {
-    use super::{Aabb, ShapeOp, Vec3, VoxelShape, in_wall};
+    use super::{Aabb, Vec3, in_wall};
+    use horizon_core::geometry::{ShapeOp, VoxelShape};
 
     #[test]
     fn a_suffocating_partial_shape_must_reach_the_eye() {
@@ -7616,30 +7684,35 @@ mod in_wall_tests {
 }
 
 #[cfg(test)]
+fn build_with(
+    block: &'static str,
+) -> impl FnOnce(&mut crate::world::World, &horizon_world::registry::BlockRegistry) {
+    use std::sync::Arc;
+
+    move |world, registry| {
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        let state = registry.default_state(block).unwrap();
+        for cx in -1..1 {
+            for cz in -1..1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+            }
+        }
+        for x in -4..4 {
+            for z in -4..4 {
+                world.set(x, 63, z, stone).unwrap();
+            }
+        }
+        world.set(0, 64, 0, state).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod burn_and_rose_tests {
     use super::*;
     use horizon_world::registry::BlockRegistry;
     use std::sync::Arc;
-
-    fn build_with(block: &'static str) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
-        move |world, registry| {
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let state = registry.default_state(block).unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -4..4 {
-                for z in -4..4 {
-                    world.set(x, 63, z, stone).unwrap();
-                }
-            }
-            world.set(0, 64, 0, state).unwrap();
-        }
-    }
 
     fn golem(types: &crate::mobs::MobTypes) -> Mob {
         let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
@@ -7659,7 +7732,7 @@ mod burn_and_rose_tests {
     }
 
     /// `Mob.isSunBurnTick`: `isInWaterOrRain() || isInPowderSnow || wasInPowderSnow`
-    /// is not burnable, so a zombie standing in powder snow only freezes. The
+    /// is not burnable, so a zombie standing in powder snow does not burn. The
     /// draws are the mob's own, so the answer over a run of them is fixed.
     #[test]
     #[ignore = "daily"]
@@ -8138,28 +8211,7 @@ mod burn_and_rose_tests {
 mod wither_block_slowdown_tests {
     use super::*;
     use crate::mobs::world::with_built_test_world;
-    use horizon_world::registry::BlockRegistry;
     use std::sync::Arc;
-
-    fn build_with(block: &'static str) -> impl FnOnce(&mut crate::world::World, &BlockRegistry) {
-        move |world, registry| {
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            let state = registry.default_state(block).unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
-                }
-            }
-            for x in -4..4 {
-                for z in -4..4 {
-                    world.set(x, 63, z, stone).unwrap();
-                }
-            }
-            world.set(0, 64, 0, state).unwrap();
-        }
-    }
 
     fn mob(types: &crate::mobs::MobTypes, id: &str) -> Mob {
         let kind = Arc::new(types.types[id].clone());
@@ -8955,11 +9007,15 @@ mod flight_effect_fall_tests {
                                 &mut Vec::new()
                             ));
                             // The pinned Java aiStep resets before travel. A
-                            // downward move then adds 0.2F of NEW fall distance;
+                            // downward move then adds NEW fall distance from the
+                            // recorded position delta: 26.4 `fallDistance` is a
+                            // double and `applyEffectsFromBlocks` sums
+                            // `to.y - from.y`, so from y=64 a -0.2 move adds
+                            // 0.20000000000000284 (not 26.3's float 0.2F).
                             // NoAI skips movement but must still erase the old fall.
                             let expected = match (effect.is_some(), no_ai, velocity_y < 0.0) {
-                                (false, false, true) => 12.200000002980232,
-                                (true, false, true) => 0.20000000298023224,
+                                (false, false, true) => 12.200000000000003,
+                                (true, false, true) => 0.20000000000000284,
                                 (false, _, _) => 12.0,
                                 (true, _, _) => 0.0,
                             };
@@ -9459,11 +9515,12 @@ mod freeze_tests {
     /// `LivingEntity.aiStep`'s freezing, through `freeze_tick`: powder snow
     /// builds a mob's frozen ticks towards the 140 that freeze it, and at 140 a
     /// tick that falls on the 40-tick damage interval hurts it by 1. A skeleton
-    /// answers `canFreeze` false, so it takes neither, and so does the stray (by
-    /// tag), while the bogged, parched, wither skeleton and a zombie freeze.
+    /// answers `canFreeze` false, and in 26.4 the `#immune_to_freezing` tag
+    /// holds every `#undead` mob (so the bogged, parched, wither skeleton,
+    /// stray and zombie take neither), while a sulfur cube freezes.
     #[test]
     #[ignore = "daily"]
-    fn a_skeleton_never_freezes() {
+    fn undead_mobs_never_freeze() {
         crate::mobs::world::with_built_test_world(
             &[],
             |world, registry| {
@@ -9509,20 +9566,40 @@ mod freeze_tests {
                     assert_eq!(frozen(skeleton, 0), (0, 0.0), "{skeleton}");
                     assert_eq!(frozen(skeleton, 140), (138, 0.0), "{skeleton} frozen");
                 }
-                // The bogged, parched and wither skeleton extend AbstractSkeleton,
-                // not Skeleton, and freeze like a zombie.
-                for sibling in [
+                // `#minecraft:undead` is in `#minecraft:immune_to_freezing` in
+                // 26.4, so the other skeletons and the zombies thaw instead.
+                for undead in [
                     "minecraft:bogged",
                     "minecraft:parched",
                     "minecraft:wither_skeleton",
+                    "minecraft:zombie",
                 ] {
-                    assert_eq!(frozen(sibling, 0), (1, 0.0), "{sibling}");
-                    assert_eq!(frozen(sibling, 139), (140, 1.0), "{sibling} frozen");
+                    assert_eq!(frozen(undead, 0), (0, 0.0), "{undead}");
+                    assert_eq!(frozen(undead, 139), (137, 0.0), "{undead} frozen");
                 }
-                // A zombie in the same block freezes, and at 140 takes the 1.
-                assert_eq!(frozen("minecraft:zombie", 139), (140, 1.0));
+                // FreezingMobEffect: out of powder snow it adds one frozen tick
+                // a tick, holds the thaw, and a fully frozen hit is 1.5.
+                let pig = |effect: bool| {
+                    let kind = Arc::new(types.types["minecraft:pig"].clone());
+                    let mut m = Mob::new(1, kind, Vec3::new(10.5, 64.0, 10.5), 0.0);
+                    m.ticks_frozen = 139;
+                    if effect {
+                        m.add_effect("minecraft:freezing", 100, 0);
+                    }
+                    m.age = 40;
+                    let start = m.health;
+                    freeze_tick(
+                        &mut m,
+                        w,
+                        &mut crate::health::TestLevel::new(0).level(),
+                        &mut Vec::new(),
+                    );
+                    (m.ticks_frozen, start - m.health)
+                };
+                assert_eq!(pig(false), (137, 0.0));
+                assert_eq!(pig(true), (140, 1.5));
                 // SulfurCube.canFreeze: a cube carrying a block in its body does
-                // not freeze; without one it freezes and takes the 1 like a zombie.
+                // not freeze; without one it freezes and takes the 1.
                 assert_eq!(
                     frozen_with("minecraft:sulfur_cube", 0, Some("minecraft:stone")),
                     (0, 0.0)
@@ -9693,6 +9770,7 @@ mod hidden_speed_causal_tests {
             fn effect_expired(&self, _: u32, _: usize, _: i32, _: &mut bool) {}
             fn tick_mod_effect(
                 &self,
+                _: Option<&crate::mobs::MobWorld<'_>>,
                 _: &mut DamageLevel<'_>,
                 _: usize,
                 m: &mut Mob,
@@ -9736,7 +9814,7 @@ mod hidden_speed_causal_tests {
                 &mut m,
                 crate::test_resources::server_loop_context(),
                 &mut crate::health::TestLevel::new(0).level(),
-                Some(&cancel),
+                Some((&cancel, None)),
                 |_| {},
             );
             assert_eq!(cancel.0.get(), 1);
@@ -9890,6 +9968,10 @@ mod trader_llama_no_ai_tests {
 #[cfg(test)]
 #[path = "hurt_teleport_contact_tests.rs"]
 mod hurt_teleport_contact_tests;
+
+#[cfg(test)]
+#[path = "contact_scan_tests.rs"]
+mod contact_scan_tests;
 
 #[cfg(test)]
 mod hidden_absorption_promotion_tests {
