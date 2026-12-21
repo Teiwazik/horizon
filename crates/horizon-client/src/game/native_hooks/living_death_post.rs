@@ -143,7 +143,7 @@ mod tests {
                 game.mob_died(&mob);
                 assert_eq!(
                     *heard.lock().unwrap(),
-                    ["killed", "death", "loot", "xp", "post"]
+                    ["killed", "death", "xp", "loot", "post"]
                 );
                 {
                     let post = post.lock().unwrap();
@@ -263,8 +263,8 @@ mod tests {
 
                 assert_eq!(
                     *heard.lock().unwrap(),
-                    ["death", "loot", "xp", "post"],
-                    "the inventory drop, the message and the experience ran before it"
+                    ["death", "xp", "loot", "post"],
+                    "the experience, the inventory drop and the message ran before it"
                 );
                 let post = post.lock().unwrap();
                 assert_eq!(post.entity, Some(id));
@@ -348,7 +348,7 @@ mod tests {
                 game.kill_target(crate::game::commands::Target::Guest(1));
                 game.guest_die(0, 1);
 
-                assert_eq!(*heard.lock().unwrap(), ["death", "loot", "xp", "post"]);
+                assert_eq!(*heard.lock().unwrap(), ["death", "xp", "loot", "post"]);
                 let post = post.lock().unwrap();
                 assert_eq!(
                     post.drops_source.as_deref(),
@@ -357,6 +357,50 @@ mod tests {
                 );
                 assert_eq!(post.damage_type.as_deref(), Some("minecraft:generic_kill"));
             });
+        });
+    }
+
+    /// `LivingEntity.die` calls `stopUsingItem` and logs a named entity's
+    /// death: a sheep killed mid-use dies with its synced using flag cleared,
+    /// and its log line names it in `Entity.toString` form.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_killed_mid_use_stops_using_and_its_death_line_names_it() {
+        with_game(|game| {
+            game.load_server_loot();
+            let mut mob = sheep(
+                game,
+                Damage {
+                    kind: DamageKind::Generic,
+                    attacker: None,
+                    from: None,
+                    attacker_species: None,
+                    direct: false,
+                    direct_on_fire: false,
+                },
+            );
+            mob.custom_name = Some("Bessie".into());
+            game.mobs.last_mut().unwrap().custom_name = Some("Bessie".into());
+            game.mobs.last_mut().unwrap().extra.using_item = 3;
+            game.mob_died(&mob);
+            assert_eq!(
+                game.mobs.last().unwrap().extra.using_item,
+                0,
+                "stopUsingItem ends the use"
+            );
+            // Java's `%.2f` rounds half-up on the shortest decimal (1.005 ->
+            // 1.01, 0.125 -> 0.13) and spells infinity `Infinity`; Rust's
+            // `{:.2}` gives 1.00 / 0.12 / inf.
+            mob.position.x = 1.005;
+            mob.position.y = f64::INFINITY;
+            mob.position.z = 0.125;
+            assert_eq!(
+                crate::game::combat::named_death_line(&mob, "world", "Bessie was slain"),
+                format!(
+                    "Named entity Sheep['Bessie'/{}, l='ServerLevel[world]', x=1.01, y=Infinity, z=0.13] died: Bessie was slain",
+                    mob.id
+                )
+            );
         });
     }
 }

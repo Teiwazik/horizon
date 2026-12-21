@@ -422,7 +422,16 @@ impl AttributeWrite {
             }
             Self::ResetBase => {
                 let default = finalize::default_value(m, a).unwrap_or_default();
-                finalize::set_base(m, a, default);
+                // Vanilla `resetBaseValue` touches only an existing
+                // instance: with no stored base or modifier for the
+                // attribute, nothing is recorded (and nothing saves).
+                let recorded = m.extra.attributes.as_ref().is_some_and(|s| {
+                    s.bases.iter().any(|(x, _)| *x == a)
+                        || s.modifiers.iter().any(|x| x.attr == a)
+                });
+                if recorded {
+                    finalize::set_base(m, a, default);
+                }
                 true
             }
         }
@@ -454,8 +463,10 @@ impl Game<'_> {
     ///
     /// A mob's and a stand's live map (`living_attributes`, which the mod
     /// API's reads and the save use) takes the same write and keeps it
-    /// through a rebuild. A lower max health cuts a mob's health
-    /// (`LivingEntity.onAttributeUpdated`).
+    /// through a rebuild. A lower max health cuts a mob's health and a
+    /// lowered max absorption clamps its absorption amount at its next
+    /// tick (`LivingEntity.onAttributeUpdated` via
+    /// `refreshDirtyAttributes`).
     ///
     /// None when the entity has no such attribute or takes no attribute writes
     /// (the dragon, as `/attribute` refuses it); `Some(false)` when an add
@@ -467,6 +478,13 @@ impl Game<'_> {
         write: AttributeWrite,
     ) -> Option<bool> {
         let done = self.apply_attribute_write(t, name, write)?;
+        if done
+            && name == "minecraft:max_absorption"
+            && let Target::Mob(id) = t
+            && let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed)
+        {
+            finalize::mark_max_absorption_dirty(m);
+        }
         // A finalize write drops the mob's live map (its seed changed), which
         // takes the equipment's modifiers with it: collect them again at
         // once, so the next read — a hit's armor, the attribute sync — sees
@@ -493,7 +511,15 @@ impl Game<'_> {
             Target::Player | Target::Guest(_) => self
                 .for_player(t, |g| {
                     let live = &mut g.player.as_mut()?.attributes;
-                    let handle = live.get_instance(Some(live.key(name)?)).ok()??;
+                    let key = live.key(name)?;
+                    // Vanilla `resetBaseValue` creates nothing: an absent
+                    // instance makes the reset a successful no-op.
+                    if matches!(write, AttributeWrite::ResetBase)
+                        && !live.instances().any(|(_, k, _)| k.name() == name)
+                    {
+                        return Some(true);
+                    }
+                    let handle = live.get_instance(Some(key)).ok()??;
                     live.edit(&handle, |value, observer| {
                         write.apply(value, observer, default)
                     })
@@ -569,9 +595,17 @@ impl Game<'_> {
         write: AttributeWrite,
         default: f64,
     ) -> Option<bool> {
+        // Vanilla `resetBaseValue` touches only an existing instance:
+        // with none in the generic map or the live map's loaded entries,
+        // the reset succeeds but creates nothing (and so saves nothing).
+        let reset_absent =
+            matches!(write, AttributeWrite::ResetBase) && !self.live_has_instance(t, name);
         let map = self.generic_attributes(t, name)?;
         if !map.has(id) {
             return None;
+        }
+        if reset_absent && map.instance(id).is_none() {
+            return Some(true);
         }
         let done = map
             .edit(id, |value, observer| {
@@ -582,6 +616,24 @@ impl Game<'_> {
             self.write_live_attributes(t, name, write, default);
         }
         Some(done)
+    }
+
+    /// Whether the target's live map already holds an instance of `name`
+    /// (a loaded saved entry or a built one), without building it.
+    fn live_has_instance(&self, t: Target, name: &str) -> bool {
+        match t {
+            Target::Stand(id) => self
+                .armor_stands
+                .iter()
+                .find(|a| a.id == id)
+                .is_some_and(|a| a.live.has_instance(name)),
+            Target::Mob(id) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id && !m.removed)
+                .is_some_and(|m| m.extra.live.has_instance(name)),
+            _ => false,
+        }
     }
 
     /// The same write on a mob's or a stand's live map: its base and
@@ -619,6 +671,21 @@ impl Game<'_> {
             }
             _ => return,
         };
+        // `AttributeMap.resetBaseValue`: an instance that was never created
+        // stays absent (the reset is a no-op the command still reports as
+        // success); creating one here would pack an entry vanilla's save
+        // does not have.
+        if matches!(write, AttributeWrite::ResetBase) {
+            let has_instance = live.built().is_some_and(|map| {
+                map.key(name)
+                    .is_some_and(|key| map.lookup(Some(&key)).is_some())
+            });
+            if !has_instance && !live.holds(name) && !seed.iter().any(|e| {
+                horizon_client_core::nbt_value::text(e.get("id")).as_deref() == Some(name)
+            }) {
+                return;
+            }
+        }
         let record = write.transient_record().map(|(id, m)| (id.to_owned(), m));
         let done = live
             .edit(

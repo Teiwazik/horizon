@@ -103,11 +103,11 @@ PistonBaseBlock.getNeighborSignal	port	crates/horizon-world/src/level/pistons.rs
 PistonBaseBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	rotation goes through the table built from block data
 PistonBaseBlock.createBlockStateDefinition	skip:data		state properties come from the block data tables
 PistonHeadBlock.getShape	skip:data		collision and outline shapes come from the block data tables; the head shape is in piston_shape.rs
-PistonHeadBlock.isFittingBase	port	crates/horizon-world/src/level/pistons.rs::Sim::piston_head_fitting_base
+PistonHeadBlock.isFittingBase	port	crates/horizon-world/src/level/pistons.rs::Signals::piston_head_fitting_base
 PistonHeadBlock.playerWillDestroy	inline	crates/horizon-world/src/level/hooks.rs::Sim::affect_neighbors_after_removal	the base goes on removal whichever way the head leaves; creative only skips the drop, which creative players never get
 PistonHeadBlock.affectNeighborsAfterRemoval	port	crates/horizon-world/src/level/hooks.rs::Sim::affect_neighbors_after_removal	removes the fitting extended base
 PistonHeadBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	the head becomes air when it cannot survive from its facing side
-PistonHeadBlock.canSurvive	port	crates/horizon-world/src/level/pistons.rs::Sim::piston_head_can_survive
+PistonHeadBlock.canSurvive	port	crates/horizon-world/src/level/pistons.rs::Signals::piston_head_can_survive
 PistonHeadBlock.neighborChanged	port	crates/horizon-world/src/level/hooks.rs::Sim::neighbor_changed	the head passes the neighbour change to its base while it can survive
 PistonHeadBlock.getCloneItemStack	port	crates/horizon-client/src/game/blocks/block_items.rs::Game::picked_stack	ticked in arismoko/horizon#3516; `PistonHeadBlock.getCloneItemStack` is cited at crates/horizon-client/src/game/blocks/block_items.rs:57 (in a comment, so `where` names the enclosing fn)
 PistonHeadBlock.rotate	port	crates/horizon-world/src/worldgen/structure.rs::StateTransforms::rotate	rotation goes through the table built from block data
@@ -124,7 +124,7 @@ PistonStructureResolver.isSticky	port	crates/horizon-world/src/level/pistons.rs:
 PistonStructureResolver.canStickToEachOther	port	crates/horizon-world/src/level/pistons.rs::Sim::can_stick
 AmbientDesertBlockSoundsPlayer.columnContainsTriggeringBlock	inline	crates/horizon-client/src/animate_tick.rs::sand_sound_nearby	the column check runs for each of the four sides at eight blocks out
 AmbientLeavesBlockSoundPlayer.of	inline	crates/horizon-client/src/animate_tick.rs::leaves_ambient_sound	the 1 in 300 chance, the poplar log count and the three leaf count are in leaves_ambient_sound
-BlockBehaviour.isPathfindable	port	crates/horizon-client/src/game/mobs/natural_spawning.rs::GameLevel::pathfindable_land	gap: minor: only the LAND type; WATER is read as a fluid state in dolphin.rs and AIR is not used
+BlockBehaviour.isPathfindable	port	crates/horizon-client/src/game/mobs/natural_spawning.rs::Level::pathfindable_land	gap: minor: only the LAND type; WATER is read as a fluid state in dolphin.rs and AIR is not used
 BlockBehaviour.showAsInteractableInSpectatorMode	port	crates/horizon-client/src/game/items/hand.rs::Game::spectator_crosshair	the block branch lists the menu blocks and portals; a chest with a redstone block on top is not interactable
 BlockBehaviour.canBeReplaced	port	crates/horizon-world/src/level/place.rs::Sim::can_be_replaced	default case: replaceable, and not the same item as the one in hand
 BlockBehaviour.getDrops	port	crates/horizon-items/src/items.rs::Items::block_drops	the block's loot table, rolled with its BlockLootRoll

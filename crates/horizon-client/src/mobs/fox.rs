@@ -125,7 +125,7 @@ pub fn can_move(m: &Mob) -> bool {
 }
 /// `EntityReference.getEntity`: the entity a trusted UUID names, in the level.
 fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
-    if w.player.as_ref().is_some_and(|p| p.uuid == uuid) {
+    if w.selected_player().is_some_and(|p| p.uuid == uuid) {
         Some(Who::Player)
     } else {
         w.who_by_uuid(uuid)
@@ -136,9 +136,9 @@ fn trusted_who(w: &MobWorld, uuid: [i32; 4]) -> Option<Who> {
 fn hurt_by(w: &MobWorld, who: Who) -> (Option<Who>, i64) {
     match who {
         // `PlayerView.hurt_by` keeps the 100 ticks `LivingEntity.tick` keeps it.
+        // The player `trusted_who` and `can_defend` read.
         Who::Player => w
-            .player
-            .as_ref()
+            .selected_player()
             .and_then(|p| p.hurt_by)
             .map_or((None, 0), |(by, at)| (Some(by.who()), at)),
         Who::Mob(id) => w
@@ -155,7 +155,7 @@ fn can_defend(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         return false;
     };
     let range = m.attrs.follow_range;
-    let trusted = who == Who::Player && w.player.as_ref().is_some_and(|p| trusts(m, p.uuid));
+    let trusted = who == Who::Player && w.selected_player().is_some_and(|p| trusts(m, p.uuid));
     // `TargetingConditions.test` for combat: never an ally of the fox
     // (`isAlliedTo`, the teams), and the range is scaled by the target's
     // visibility (`testInvisible`), floored at 2 blocks.
@@ -695,13 +695,14 @@ pub fn consumed_before_effects(
         16,
     );
     // `FoodProperties.onConsume`, the food component's `ConsumableListener`: the
-    // consumable's sound again, at full volume. A fox is no player, so it eats
-    // no food and does not burp; `Level.playSound` is no `Entity.playSound`, so
-    // a silent fox's food is still heard.
-    if food.is_some() {
+    // consumable's sound again, at full volume, when it has one (26.4's
+    // optional sound). A fox is no player, so it eats no food and does not burp.
+    if food.is_some()
+        && let Some(sound) = &consumable.sound
+    {
         let pitch = m.random.triangle_float(1.0, 0.4);
         let at = [m.position.x, m.position.y, m.position.z];
-        events.push(MobEvent::SoundId(consumable.sound.clone(), at, 1.0, pitch));
+        events.push(MobEvent::SoundId(sound.clone(), at, 1.0, pitch));
     }
 }
 
@@ -744,14 +745,11 @@ impl EmissionWorld for Eater<'_> {
         );
         Ok(())
     }
-    fn overrides_consume_sound(&self) -> bool {
-        self.consume_sound.is_some()
-    }
-    fn consume_sound(&mut self, stack: crate::items::ItemStack) -> Result<String, Infallible> {
-        let sound = self
-            .consume_sound
-            .expect("only a mob that overrides its consume sound is asked for it");
-        Ok(sound(&stack))
+    fn consume_sound_override(
+        &mut self,
+        stack: crate::items::ItemStack,
+    ) -> Result<Option<String>, Infallible> {
+        Ok(self.consume_sound.map(|sound| sound(&stack)))
     }
     /// `Entity.playSound`: at the mob's feet, and nothing from a silent mob.
     fn play_sound(&mut self, sound: String, volume: f32, pitch: f32) -> Result<(), Infallible> {
@@ -872,33 +870,31 @@ fn has_shelter(m: &Mob, w: &MobWorld) -> bool {
 /// keep watch over (`FoxAlertableEntitiesSelector`).
 fn alertable(m: &Mob, w: &MobWorld) -> bool {
     let (from, id, y) = (m.position, m.id, m.position.y);
-    let mob = w
-        .nearby(from, 12.0, |s: &Seen| {
-            s.id != id
-                && (s.position.y - y).abs() <= 6.0
-                && {
-                    // `TargetingConditions.testInvisible`: the range shrinks
-                    // with visibility, floor 2.
-                    let range = if s.has_effect("invisibility") {
-                        2.0
-                    } else {
-                        12.0
-                    };
-                    m.distance_sqr(s.position) <= range * range
-                }
-                && match s.species {
-                    Species::Fox => false,
-                    Species::Chicken | Species::Rabbit => true,
-                    Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
-                    _ => true,
-                }
-        })
-        .next()
-        .is_some();
+    let mob = w.any_nearby(from, 12.0, |s: &Seen| {
+        s.id != id
+            && (s.position.y - y).abs() <= 6.0
+            && {
+                // `TargetingConditions.testInvisible`: the range shrinks
+                // with visibility, floor 2.
+                let range = if s.has_effect("invisibility") {
+                    2.0
+                } else {
+                    12.0
+                };
+                m.distance_sqr(s.position) <= range * range
+            }
+            && match s.species {
+                Species::Fox => false,
+                Species::Chicken | Species::Rabbit => true,
+                Species::Wolf | Species::Cat | Species::Parrot | Species::Nautilus => !s.tame,
+                _ => true,
+            }
+    });
     mob || w.selected_player().is_some_and(|p| {
         p.alive
             && !p.creative
             && !p.spectator
+            && !p.hidden
             && !p.sneaking
             && (p.position.y - y).abs() <= 6.0
             && {
@@ -926,7 +922,8 @@ impl Sleep {
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
-        // `Level.isBrightOutside`: never in a dimension with a fixed time.
+        // `Level.isBrightOutside`: never in a dimension with a fixed time
+        // (the End).
         w.daylight
             && !w.dimension_type.has_fixed_time
             && has_shelter(m, w)
@@ -1388,8 +1385,9 @@ impl Goal for SeekShelter {
         } else {
             self.interval = 100;
             // `ServerLevel.isVillage(pos)`: a section of a village POI or its
-            // neighbour's, where the fox keeps strolling in the sun.
-            // `Level.isBrightOutside`: never in a fixed-time dimension.
+            // neighbour's, where the fox keeps strolling in the sun. The
+            // daylight test is `Level.isBrightOutside`: never in a dimension
+            // with a fixed time (the End).
             cx.w.daylight
                 && !cx.w.dimension_type.has_fixed_time
                 && sees_sky
@@ -2320,27 +2318,27 @@ mod consume_tests {
         use crate::mobs::sensor_scan_tests::kind;
         use crate::mobs::world::with_built_test_world;
         use std::sync::Arc;
-        let shade = |world: &mut crate::world::World,
-                     registry: &horizon_world::registry::BlockRegistry| {
-            for cx in -1..=1 {
-                for cz in -1..=1 {
-                    world
-                        .chunks
-                        .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+        let shade =
+            |world: &mut crate::world::World, registry: &horizon_world::registry::BlockRegistry| {
+                for cx in -1..=1 {
+                    for cz in -1..=1 {
+                        world
+                            .chunks
+                            .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
+                    }
                 }
-            }
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            world.set(0, 0, 0, stone).unwrap();
-            // Skylight 14 at the fox's head block (0, 2, 0): not the full
-            // sky `canSeeSky` asks for, but bright enough that the animal
-            // walk-target value (magic brightness - 0.5) is not negative.
-            let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
-            let section = Arc::make_mut(&mut chunk.sections[4]);
-            let head = crate::chunk::index(0, 2, 0);
-            section.light = crate::chunk::Light::Full(Box::new(std::array::from_fn(|i| {
-                if i == head { 0xE0 } else { 0 }
-            })));
-        };
+                let stone = registry.default_state("minecraft:stone").unwrap();
+                world.set(0, 0, 0, stone).unwrap();
+                // Skylight 14 at the fox's head block (0, 2, 0): not the full
+                // sky `canSeeSky` asks for, but bright enough that the animal
+                // walk-target value (magic brightness - 0.5) is not negative.
+                let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
+                let section = Arc::make_mut(&mut chunk.sections[4]);
+                let head = crate::chunk::index(0, 2, 0);
+                section.light = crate::chunk::Light::full(&std::array::from_fn(|i| {
+                    if i == head { 0xE0 } else { 0 }
+                }));
+            };
         let mut outcomes = Vec::new();
         if !with_built_test_world(&[], shade, |w, _| {
             for end in [false, true] {
@@ -2393,9 +2391,8 @@ mod seek_shelter_tests {
         // Section 4 is y 0..16: the one the fox stands in.
         let section = Arc::make_mut(&mut chunk.sections[4]);
         let lit = crate::chunk::index(0, 1, 0);
-        section.light = crate::chunk::Light::Full(Box::new(std::array::from_fn(|i| {
-            if i == lit { 0xF0 } else { 0 }
-        })));
+        section.light =
+            crate::chunk::Light::full(&std::array::from_fn(|i| if i == lit { 0xF0 } else { 0 }));
     }
 
     /// A villager of a village whose bell is at (5, 1, 5): the fox's section.
@@ -2452,6 +2449,74 @@ mod seek_shelter_tests {
         };
         assert!(open, "outside a village the fox looks for shade");
         assert!(!village, "inside a village it stays in the open");
+    }
+
+    /// `village_with_shade` with a dim sky light (14 of 15) on the shaded
+    /// block beside the fox's: `SleepGoal`'s shelter test also wants a walk
+    /// target value there, which an animal scores from the light, and a
+    /// fully dark block scores below zero.
+    fn village_with_dim_shade(
+        world: &mut crate::world::World,
+        registry: &horizon_world::registry::BlockRegistry,
+    ) {
+        village_with_shade(world, registry);
+        let chunk = Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap());
+        let section = Arc::make_mut(&mut chunk.sections[4]);
+        if let crate::chunk::Light::Full(lit) = &mut section.light {
+            // The shelter test reads at the fox's head block; light both
+            // rows it can name from a fox standing at y 1.
+            let mut packed = [0u8; 4096];
+            for (i, v) in packed.iter_mut().enumerate() {
+                *v = lit.sky.get(i) << 4 | lit.block.get(i);
+            }
+            packed[crate::chunk::index(1, 1, 0)] = 0xE0;
+            packed[crate::chunk::index(1, 2, 0)] = 0xE0;
+            lit.sky = crate::chunk::NibbleRows::from_high(&packed);
+            lit.block = crate::chunk::NibbleRows::from_low(&packed);
+        }
+    }
+
+    /// `Fox.SeekShelterGoal.canUse` and `Fox.SleepGoal.canSleep` both gate on
+    /// `Level.isBrightOutside`: in a fixed-time dimension (the End) a fox
+    /// under open sky seeks no shelter, and one in the shade does not nap,
+    /// however bright the sky-darken reads.
+    #[test]
+    #[ignore = "daily"]
+    fn a_fixed_time_fox_neither_seeks_shelter_nor_sleeps() {
+        let mut outcomes = None;
+        let ran = with_built_test_world(&[], village_with_dim_shade, |w, types| {
+            let kind = Arc::new(types.types["minecraft:fox"].clone());
+            let mut end = w.clone();
+            end.dimension_type =
+                horizon_world::dimension_type::DimensionFacts::vanilla("minecraft:the_end")
+                    .unwrap();
+            let mut results = Vec::new();
+            for world in [w, &end] {
+                assert!(world.daylight, "the sky-darken forgets fixed time");
+                let mut open_fox = Mob::new(1, kind.clone(), Vec3::new(0.5, 1.0, 0.5), 0.0);
+                let mut goal = SeekShelter::new(1.25);
+                goal.interval = 0;
+                let mut level = TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                let seeks = goal.can_use(&mut open_fox, &mut cx);
+                let shaded_fox = Mob::new(1, kind.clone(), Vec3::new(1.5, 1.0, 0.5), 0.0);
+                let sleeps = Sleep { countdown: 0 }.can_sleep(&shaded_fox, world);
+                results.push((seeks, sleeps));
+            }
+            outcomes = Some(results);
+        });
+        assert!(ran, "vanilla data is missing");
+        let results = outcomes.expect("the test world ran");
+        assert_eq!(
+            results,
+            [(true, true), (false, false)],
+            "overworld: seeks shelter and sleeps in shade; fixed time: neither"
+        );
     }
 
     /// `SeekShelterGoal.canUse` reads `Level.isBrightOutside`, which a

@@ -7,9 +7,9 @@ Opt::PanoramaSpeed label (the same percent helper the file-backed options use)
 on the probe. The Rust probe normalizes Horizon's intentional 33..128
 render-distance extension to vanilla's default; a Rust slider/persistence
 regression covers the extended range."""
-from pathlib import Path
 import random
 import shutil
+import zipfile
 
 try:
     from . import lab, oracle_harness as harness
@@ -49,20 +49,16 @@ TAIL = 'musicFrequency:"FREQUENT"\nmodelPart_hat:false\n'  # shows whether a loa
 PERCENT_VALUES = [f'{i / 100:.2f}' for i in range(101)]
 
 
-def option_keys():
-    """Option-instance keys, read from the Rust table through the probe-independent
-    list below (generated from VanillaOptionsTableExporter output)."""
-    return ALL_KEYS
-
-
-# Every key the 26.3 Options writes, in processing order (verified by the
+# Every key the 26.4 Options writes, in processing order (verified by the
 # defaults case: a mismatch in either name or order fails the comparison).
 ALL_KEYS = [
     'ao', 'biomeBlendRadius', 'chunkSectionFadeInTime', 'cutoutLeaves', 'enableVsync', 'entityDistanceScaling',
     'entityShadows', 'forceUnicodeFont', 'japaneseGlyphVariants', 'fov', 'fovEffectScale', 'darknessEffectScale',
-    'glintSpeed', 'glintStrength', 'preferredGraphicsBackend', 'graphicsPreset', 'prioritizeChunkUpdates',
+    'glintSpeed', 'glintStrength', 'preferredGraphicsBackend', 'preferDXGIPresent', 'graphicsPreset',
+    'prioritizeChunkUpdates',
     'fullscreen', 'exclusiveFullscreen', 'macFullscreenMenuVisibility', 'gamma', 'guiScale', 'debugGuiScale',
-    'maxAnisotropyBit', 'textureFiltering', 'maxFps', 'improvedTransparency', 'inactivityFpsLimit', 'mipmapLevels',
+    'maxAnisotropyBit', 'textureFiltering', 'maxFps', 'improvedFog', 'improvedTransparency',
+    'inactivityFpsLimit', 'mipmapLevels',
     'narrator', 'particles', 'reducedDebugInfo', 'renderClouds', 'cloudRange', 'renderDistance',
     'simulationDistance', 'screenEffectScale', 'soundDevice', 'vignette', 'weatherRadius', 'autoJump',
     'rotateWithMinecart', 'operatorItemsTab', 'autoSuggestions', 'chatColors', 'chatLinks', 'chatLinksPrompt',
@@ -163,9 +159,13 @@ def make_cases(build):
         'resourcePacks:["programer_art","x"]\nincompatibleResourcePacks:[]\n', 'resourcePacks:[\'programer_art\']\n',
         'menuBackgroundBlurriness:-3\n', 'menuBackgroundBlurriness:1e3\n', 'menuBackgroundBlurriness:\n', 'chatOpacity:0\n',
         'chatOpacity:1\ntextBackgroundOpacity:0.2\n', 'preferredGraphicsBackend:vulkan\n', 'onboardAccessibility:true\n',
+        # 26.4's OptionsRenameFieldFix renames the social-interactions key binding.
+        'key_key.socialInteractions:key.keyboard.q\n',
+        'key_key.socialInteractions:key.keyboard.q\nkey_key.otherPlayers:key.keyboard.e\n',
     ]
     versions = [-1, 0, 100, 504, 505, 815, 816, 1343, 1344, 1445, 1446, 1935, 1936, 2555, 2556, 2557, 2558, 3200, 3201,
-                3213, 3214, 3318, 3319, 3942, 3943, 4650, 4651, 4660, 4661, 4891, 4892, 5022, 5023, 5024, 9999]
+                3213, 3214, 3318, 3319, 3942, 3943, 4650, 4651, 4660, 4661, 4891, 4892, 5022, 5023, 5024, 5120, 5121,
+                5122, 9999]
     for version in versions:
         for body in legacy:
             write(directory, n, f'version:{version}\n{body}')
@@ -181,6 +181,15 @@ def make_cases(build):
                  'fov:1 2\nfullscreenResolution:x\n', '﻿version:5023\nfov:0.5\n', 'FOV:0.5\n', ' fov:0.5\n', 'fov :0.5\n']:
         write(directory, n, f'version:{VERSION}\n{text}')
         n += 1
+    # Compare complete English widget messages after Options.load validates
+    # raw decimal boundaries (the slider values are discrete, not arbitrary doubles).
+    with zipfile.ZipFile(lab.GAME / 'jars' / 'client.jar') as jar:
+        jar.extract('assets/minecraft/lang/en_us.json', build)
+    for i, value in enumerate(('0', '0.5', '0.75', '1.0', '1.005', '1.05', '1.125', '1.995', '2', '6', '10')):
+        (directory / f'captions-{i}.txt').write_text(header + ''.join(
+            f'{key}:{value}\n' for key in ('mouseWheelSensitivity', 'chunkSectionFadeInTime',
+                                          'chatDelay', 'notificationDisplayTime')))
+        n += 1
     # Not an options.txt: one percentValueLabel double per line (see the oracle).
     (directory / 'percent.txt').write_text('\n'.join(PERCENT_VALUES) + '\n')
     n += 1
@@ -188,12 +197,13 @@ def make_cases(build):
 
 
 def main():
-    scope = ('Real Options.load and Options.save (26.3) on generated options.txt files: the full option table in '
+    scope = ('Real Options.load and Options.save (26.4) on generated options.txt files: the full option table in '
              'processing order with defaults, every codec/validator path (int ranges, quantised doubles, unit doubles with '
              'boolean alternative, string and id enums with wrapping, clouds, fov, frame limit, scroll sensitivity), plain '
              'fields, lenient Gson parsing and syntax-error aborts, key mappings (names, scancode-number forms, unbinding), '
              'sound volumes, model parts, line endings, the OPTIONS data fixers across version boundaries, and the '
-             'KeyMapping table (order, defaults, categories, toggle mappings), and '
+             'KeyMapping table (order, defaults, categories, toggle mappings), decimal captions for scroll sensitivity, '
+             'chunk fade, chat delay and notification time after validation, and '
              'Options.percentValueLabel\'s whole-percent argument for every hundredth in [0, 1] (the validated range of '
              'the stored unit doubles), against Horizon\'s Opt::PanoramaSpeed label from the same stored double. Does not cover '
              'other option screens or runtime side effects of setting an option. Horizon render distances 33..128 are '

@@ -374,12 +374,44 @@ impl Saved {
     pub fn save(&self, dir: &Path, uuid: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let path = Self::path(dir, uuid);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec(self).map_err(std::io::Error::other)?,
-        )?;
-        std::fs::rename(tmp, path)
+        // A private temporary file, not one fixed name per account: a click saved
+        // by the window and a trip saving its clone in the background must not
+        // truncate each other's file and rename a half-written one into place.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        use std::io::Write as _;
+        tmp.write_all(&serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
+        tmp.as_file().sync_all()?;
+        // On Windows, replacing a file another thread is also replacing can
+        // transiently report access denied; retry the same temporary file
+        // with bounded backoff so concurrent saves still leave one whole file.
+        let mut delay = Duration::from_millis(2);
+        for attempt in 0..10 {
+            match tmp.persist(&path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt + 1 < 10 =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        unreachable!("the last persist attempt always returns")
+    }
+
+    /// Keeps the changes made after the trip started (`started_with` was already
+    /// waiting then, and its sync sent them): the reply was built from a clone
+    /// taken before them, so they are put back — shown on the account they were
+    /// applied to — and wait for the next sync.
+    pub fn absorb(&mut self, live: &Saved, started_with: &[Change]) {
+        for change in &live.pending {
+            if !started_with.contains(change) && !self.pending.contains(change) {
+                self.change(change.clone());
+            }
+        }
     }
 
     /// Make `change` here: the outfit shows it at once and it waits to be sent. A newer change of

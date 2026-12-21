@@ -59,7 +59,15 @@ impl StationData {
             enchantments: std::sync::Arc::clone(&items.enchantments),
             recipes: StationRecipes::from_sources(root, items, sources),
             brewing: {
-                let mut brewing = crate::brewing::Brewing::load(root, items, overlay);
+                // The stand brews from the same resolved files as the typed
+                // snapshots, so a mod kind's load answer and component rules
+                // mean the same in both.
+                let resolved: Vec<(String, Value)> = sources
+                    .recipes
+                    .iter()
+                    .map(|recipe| (recipe.name.clone(), (*recipe.resolved).clone()))
+                    .collect();
+                let mut brewing = crate::brewing::Brewing::from_sources(resolved, items);
                 let added = |key| sources.property_additions.get(key).into_iter().flatten();
                 brewing.reagents.extend(added("brewing_reagent").cloned());
                 brewing.inputs.extend(added("brewing_input").cloned());
@@ -67,7 +75,7 @@ impl StationData {
             },
             trades: crate::merchant::Trades::load(root, overlay),
             professions: Arc::new(crate::mobs::villager::ResolvedProfessions::vanilla()),
-            banners: crate::banner::Banners::load(root, defaults),
+            banners: crate::banner::Banners::load_with_overlay(root, overlay, defaults),
             recipe_index: crate::recipe_book::RecipeIndex::from_recipes(recipes),
         }
     }
@@ -235,12 +243,25 @@ pub fn max_damage(items: &Items, stack: &ItemStack) -> i32 {
 fn damage_value(items: &Items, stack: &ItemStack) -> i32 {
     (stack.damage.min(i32::MAX as u32) as i32).clamp(0, max_damage(items, stack).max(0))
 }
+/// `ItemStack.isDamaged`: `isDamageableItem` and a clamped damage above zero.
+/// A patch removing `minecraft:damage` or `minecraft:max_damage` (or adding
+/// `minecraft:unbreakable`, which `is_damageable` already refuses) leaves the
+/// stack undamaged whatever its stored damage field says, and a patched
+/// `minecraft:max_damage` of zero clamps the damage to zero.
+pub fn is_damaged(items: &Items, stack: &ItemStack) -> bool {
+    if stack.data().is_some_and(|d| {
+        d.other("!minecraft:damage").is_some() || d.other("!minecraft:max_damage").is_some()
+    }) {
+        return false;
+    }
+    is_damageable(items, stack) && damage_value(items, stack) > 0
+}
 /// The `item.durability` line of an advanced tooltip (`ItemStack.addDetailsToTooltip`):
 /// `getMaxDamage - getDamageValue` and `getMaxDamage` of a damaged stack, from
 /// the stack's own `max_damage` rather than its item's.
 pub fn durability(items: &Items, stack: &ItemStack) -> Option<(i32, i32)> {
     let damage = damage_value(items, stack);
-    (is_damageable(items, stack) && damage > 0).then(|| {
+    is_damaged(items, stack).then(|| {
         let max = max_damage(items, stack);
         (max - damage, max)
     })
@@ -296,46 +317,86 @@ fn can_store_enchantments(stack: &ItemStack) -> bool {
 pub fn increased_repair_cost(cost: u32) -> u32 {
     (u64::from(cost) * 2 + 1).min(i32::MAX as u64) as u32
 }
-/// `ItemStack.getHoverName`: the custom name, a potion's or tipped arrow's
-/// contents, a written book's title, the `item_name` component, else the
-/// item's or head owner's name.
-pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
-    if let Some(name) = stack.custom_name() {
-        return name;
+/// A written name component (`custom_name` / `item_name`) as text, retaining
+/// the component as written: selector, score and nbt contents keep their form
+/// (the source `Text::from` retains) instead of decoding to a literal or to
+/// empty, as `component::name_text`'s renderer decode does. A plain string
+/// keeps its legacy formatting, as `name_text` reads it.
+fn written_name_text(component: &horizon_core::nbt::Tag) -> crate::text::Text {
+    match component {
+        horizon_core::nbt::Tag::String(s) => {
+            crate::text::Text::untrusted_legacy(&s.to_string_lossy())
+        }
+        t => crate::text::Text::from(crate::scoreboard::tag_to_json(t)),
     }
-    if let Some(key) = crate::brewing::contents_name_key(stack) {
-        return names
-            .display_get(&key)
-            .unwrap_or_else(|| names.display_item(&stack.item));
+}
+/// `ItemStack.getHoverName` as a text component, in vanilla order:
+/// 1. `minecraft:custom_name` as written (no rarity colour or italics),
+/// 2. `WrittenBookItem.getName`: a non-blank written book title,
+/// 3. `Item.getName` overrides: potion/tipped-arrow contents, shield base colour,
+///    lodestone compass, player head owner,
+/// 4. `minecraft:item_name` (or empty when removed with `!minecraft:item_name`),
+/// 5. ominous banner's name,
+/// 6. the item's default `minecraft:item_name` / description key as a translatable.
+pub fn hover_name_text(names: &crate::creative::Names, stack: &ItemStack) -> crate::text::Text {
+    if let Some(component) = stack.data().and_then(|d| d.custom_name.as_ref()) {
+        return written_name_text(component);
     }
+    // `WrittenBookItem.getName`: a non-blank title beats `item_name`.
     if let Some(title) = stack
         .data()
         .and_then(|d| d.written.as_ref())
         .map(|w| w.title.as_str())
         .filter(|t| !horizon_core::java_character::is_blank(t))
     {
-        return title.to_owned();
+        return crate::text::Text::literal(title);
     }
+    // `PotionItem.getName` / `TippedArrowItem.getName`: contents name beats `item_name`.
+    if let Some(key) = crate::brewing::contents_name_key(stack) {
+        return crate::text::Text::translate(&key, &[]);
+    }
+    // `ShieldItem.getName`: a shield's base colour names it over `item_name`.
+    if &*stack.item == "minecraft:shield"
+        && let Some(color) = stack.data().and_then(|d| d.base_color.as_deref())
+    {
+        return crate::text::Text::translate(&format!("item.minecraft.shield.{color}"), &[]);
+    }
+    // `CompassItem.getName`: a lodestone tracker names it over `item_name`.
+    if &*stack.item == "minecraft:compass"
+        && stack
+            .data()
+            .is_some_and(|d| d.other("minecraft:lodestone_tracker").is_some())
+    {
+        return crate::text::Text::translate("item.minecraft.lodestone_compass", &[]);
+    }
+    // `PlayerHeadItem.getName`: a profile's name, else the item name.
     if let Some(head) = crate::item_tooltip::player_head_name(stack) {
-        // `PlayerHeadItem.getName`: a profile's name, else the item name.
-        return head.title(&|key| names.display_get(key));
+        return head.text();
     }
-    if let Some(name) = stack.item_name() {
-        return name;
+    // `Item.getName`: `getOrDefault(ITEM_NAME, EMPTY)`.
+    if let Some(component) = stack.data().and_then(|d| d.other("minecraft:item_name")) {
+        return written_name_text(component);
     }
     if stack
         .data()
         .is_some_and(|d| d.other("!minecraft:item_name").is_some())
     {
-        // `Item.getName` is `getOrDefault(ITEM_NAME, EMPTY)`.
-        return String::new();
+        return crate::text::Text::empty();
     }
     if stack.data().is_some_and(|d| d.ominous_banner) {
-        return names
-            .display_get("block.minecraft.ominous_banner")
-            .unwrap_or_else(|| "Ominous Banner".to_owned());
+        return crate::text::Text::translate("block.minecraft.ominous_banner", &[]);
     }
-    names.display_item(&stack.item)
+    names.default_item_text(&stack.item)
+}
+/// `ItemStack.getHoverName`: plain text rendered from [`hover_name_text`].
+pub fn hover_name(names: &crate::creative::Names, stack: &ItemStack) -> String {
+    if crate::lang::current().is_some() {
+        hover_name_text(names, stack).plain()
+    } else if let Some(lang) = names.fallback_language() {
+        crate::lang::scoped_arc(lang, || hover_name_text(names, stack).plain())
+    } else {
+        hover_name_text(names, stack).plain()
+    }
 }
 /// `AnvilMenu.createResult`. `name` is the rename box text (None = untouched).
 pub fn anvil_result(
@@ -690,6 +751,28 @@ pub struct Stonecutting {
 pub(crate) enum ParsedStationRecipe {
     Smithing(Smithing),
     Stonecutting(Stonecutting),
+    Brewing {
+        input: crate::crafting::PotionIngredient,
+        reagent: crate::crafting::PotionIngredient,
+        result: ItemStack,
+    },
+}
+/// One `PotionIngredient` file object, as the brewing loader reads it: the
+/// `item` ingredient and the `potion_contents.potions` filter, if any.
+fn potion_ingredient(v: &Value, items: &Items) -> Option<crate::crafting::PotionIngredient> {
+    let potions = match &v["potion_contents"]["potions"] {
+        Value::String(s) => Some(vec![crate::crafting::qualified(s)]),
+        Value::Array(a) => Some(
+            a.iter()
+                .filter_map(|x| x.as_str().map(crate::crafting::qualified))
+                .collect(),
+        ),
+        _ => None,
+    };
+    Some(crate::crafting::PotionIngredient {
+        ingredient: Ingredient::parse(&v["item"], items)?,
+        potions,
+    })
 }
 impl ParsedStationRecipe {
     pub(crate) fn parse(id: String, v: &Value, items: &Items) -> Option<Self> {
@@ -738,6 +821,16 @@ impl ParsedStationRecipe {
                 result: crate::crafting::Template::parse(&v["result"])?.create(),
                 waiting: false,
             })),
+            // `BrewingRecipe`'s codec: `input`/`reagent` are
+            // `PotionIngredient`s (`item` plus an optional `potion_contents`
+            // predicate) and `output` an `ItemStackTemplate`.
+            "minecraft:brewing" => Some(Self::Brewing {
+                input: potion_ingredient(&v["input"], items)?,
+                reagent: potion_ingredient(&v["reagent"], items)?,
+                // `recipe_result` requires the template's item; an empty
+                // `output` fails the file instead of publishing an air result.
+                result: crate::crafting::recipe_result(&v["output"])?,
+            }),
             _ => None,
         }
     }
@@ -771,6 +864,15 @@ impl ParsedStationRecipe {
                 base: base.clone(),
                 addition: addition.clone(),
                 pattern: pattern.clone(),
+            },
+            Self::Brewing {
+                input,
+                reagent,
+                result,
+            } => crate::crafting::RecipeRule::Brewing {
+                input: input.clone(),
+                reagent: reagent.clone(),
+                result: result.clone(),
             },
         }
     }
@@ -814,6 +916,8 @@ impl StationRecipes {
                     stonecutting.push(recipe.clone())
                 }
                 ParsedStationRecipe::Stonecutting(_) => {}
+                // The brewing stand's table is `StationData::brewing`'s own load.
+                ParsedStationRecipe::Brewing { .. } => {}
             }
         }
         let mut trim_materials = Vec::new();
@@ -1780,6 +1884,91 @@ mod tests {
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
         assert_eq!(hover_name(&crate::creative::Names::default(), &sword), "");
+        assert_eq!(
+            hover_name_text(&crate::creative::Names::default(), &sword).plain(),
+            ""
+        );
+    }
+
+    /// `hover_name_text` returns vanilla components in vanilla order, choosing
+    /// `block.*` vs `item.*` without consulting any language file.
+    #[test]
+    fn hover_name_text_returns_vanilla_components_language_independently() {
+        let names = crate::creative::Names::default()
+            .with_item_defaults(std::iter::empty(), ["minecraft:stone"]);
+        let stack = |snbt: &str| item_data::parse_stack(snbt).unwrap().unwrap();
+        let json = |s: &ItemStack| hover_name_text(&names, s).component();
+
+        let renamed = stack(
+            r#"{id:"minecraft:diamond_sword",count:1,components:{"minecraft:custom_name":{text:"Blade",color:"gold"}}}"#,
+        );
+        assert_eq!(
+            json(&renamed),
+            serde_json::json!({"text": "Blade", "color": "gold"}),
+            "custom name keeps its style with no italic added"
+        );
+
+        let potion = stack(
+            r#"{id:"minecraft:potion",count:1,components:{"minecraft:potion_contents":{potion:"minecraft:strong_healing"}}}"#,
+        );
+        assert_eq!(
+            json(&potion),
+            serde_json::json!({"translate": "item.minecraft.potion.effect.healing"}),
+            "potion returns a translatable key, not a resolved string"
+        );
+
+        let book = stack(
+            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:"Log",author:"A"}}}"#,
+        );
+        assert_eq!(json(&book), serde_json::json!({"text": "Log"}));
+
+        let blank_book = stack(
+            r#"{id:"minecraft:written_book",count:1,components:{"minecraft:written_book_content":{title:"  ",author:"A"}}}"#,
+        );
+        assert_eq!(
+            json(&blank_book),
+            serde_json::json!({"translate": "item.minecraft.written_book"})
+        );
+
+        let stone = stack(r#"{id:"minecraft:stone",count:1}"#);
+        assert_eq!(
+            json(&stone),
+            serde_json::json!({"translate": "block.minecraft.stone"}),
+            "block item uses block.* from block registry even with empty language map"
+        );
+
+        let diamond = stack(r#"{id:"minecraft:diamond",count:1}"#);
+        assert_eq!(
+            json(&diamond),
+            serde_json::json!({"translate": "item.minecraft.diamond"})
+        );
+
+        // Selector and score contents keep their written form instead of
+        // decoding to a literal or to empty.
+        let selector = stack(
+            r#"{id:"minecraft:stick",count:1,components:{"minecraft:custom_name":{selector:"@a"}}}"#,
+        );
+        assert_eq!(json(&selector), serde_json::json!({"selector": "@a"}));
+
+        let scored = stack(
+            r##"{id:"minecraft:stick",count:1,components:{"minecraft:item_name":{score:{name:"#hover",objective:"points"}}}}"##,
+        );
+        assert_eq!(
+            json(&scored),
+            serde_json::json!({"score": {"name": "#hover", "objective": "points"}})
+        );
+
+        // A known prototype whose `item_name` was removed reads empty, not
+        // the description-key fallback (which serves callers with no
+        // prototype data, as `diamond` above shows).
+        let diamond_id = "minecraft:diamond".to_owned();
+        let diamond_proto = serde_json::json!({"minecraft:max_stack_size": 64});
+        let unnamed = crate::creative::Names::default()
+            .with_item_defaults([(&diamond_id, &diamond_proto)], std::iter::empty::<&str>());
+        assert_eq!(
+            hover_name_text(&unnamed, &diamond).component(),
+            serde_json::json!({"text": ""})
+        );
     }
 
     /// Grindstone: transmuting an empty enchanted book to a book drops the
@@ -1859,7 +2048,7 @@ mod tests {
         assert_eq!(e.full_name("minecraft:sharpness", 5).0, "Sharpness V");
         assert_eq!(e.enchantable("minecraft:golden_sword"), 22);
         // Brewing: water + nether wart = awkward.
-        assert_eq!(data.brewing.recipes.len(), 279);
+        assert_eq!(data.brewing.recipes.len(), 292);
         let water = ItemStack::new("minecraft:potion", 1).with_potion("minecraft:water");
         let r = data
             .brewing
@@ -2189,6 +2378,23 @@ mod tests {
         assert_eq!(result.item.as_ref(), "minecraft:diamond");
         assert_eq!(result.count, 2);
         assert_eq!(result.damage, 7);
+    }
+
+    #[test]
+    fn brewing_empty_output_fails_the_parse() {
+        let items = Items::for_tests(Default::default());
+        let json = serde_json::json!({"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:nether_wart"},"output":{}});
+        assert!(ParsedStationRecipe::parse("test:brew".into(), &json, &items).is_none());
+        let json = serde_json::json!({"type":"minecraft:brewing","input":{"item":"minecraft:potion"},"reagent":{"item":"minecraft:nether_wart"},"output":{"id":"minecraft:potion","count":2,"components":{"minecraft:potion_contents":{"potion":"minecraft:awkward"}}}});
+        let rule = ParsedStationRecipe::parse("test:brew".into(), &json, &items)
+            .unwrap()
+            .rule();
+        let crate::crafting::RecipeRule::Brewing { result, .. } = rule else {
+            panic!("wrong rule")
+        };
+        assert_eq!(result.item.as_ref(), "minecraft:potion");
+        assert_eq!(result.count, 2);
+        assert_eq!(result.potion(), Some("minecraft:awkward"));
     }
 
     #[test]

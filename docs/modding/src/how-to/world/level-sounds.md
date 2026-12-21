@@ -18,6 +18,13 @@ block change. A local player's ordinary sound is an `AtEntity` request but
 plays at the requested position; only a genuinely entity-bound sound
 (such as a goat horn) follows its emitter after playback starts.
 
+Server mods broadcast a level sound with `LevelRef::play_sound(host, sound, at, source, volume, pitch)`.
+To leave one player out, use `LevelRef::play_sound_except(host, sound, at, source, volume, pitch, except)`:
+passing `Some(player)` as `except` matches vanilla's `Level.playSound(except, ...)` and leaves that
+player's client out (for example, when their own client already predicted the sound); a fake player
+has no client and leaves no one out, while a stale handle queues nothing and returns `false`. Pass
+`None` to broadcast to every nearby player.
+
 | Client route | Level event | Vanilla call being represented |
 | --- | --- | --- |
 | Placement confirmation, predicted doors/buttons/levers | AtPosition | `BlockItem.place`, block `useWithoutItem` → `Level.playSound` |
@@ -37,6 +44,26 @@ instance across those calls. At an update only volume and pitch edits apply;
 `None` stops playback. Invalid edited volume (negative or non-finite) or pitch
 (non-positive or non-finite) refuses that refresh. Updates do not replay the sound,
 resolve a different source, or modify the instance's stored settings.
+
+## Sound seeds
+
+Vanilla's `Level.playSound` draws a seed from `soundSeedGenerator` and then
+forwards it to `playSeededSound`. Server mods that need the same two-step flow
+— for example, drawing a seed before deciding whether to broadcast a sound —
+can split the call into:
+
+- `level.next_sound_seed(host)` to draw the next seed from the server's
+  sound-seed stream without playing anything;
+- `level.play_seeded_sound(host, sound, at, source, volume, pitch, except, seed)`
+  to play a positional sound with that seed and an optional excluded player;
+- `entity.play_seeded_bound_sound(host, sound, source, volume, pitch, except, seed)`
+  to play an entity-bound sound with that seed and an optional excluded player.
+
+Seeded playback sends the supplied seed directly without advancing the
+sound-seed stream, while unseeded `play_sound` / `play_bound_sound` and
+`next_sound_seed` each advance it by one draw. Horizon currently shares one
+server-wide sound-seed stream across levels, where vanilla draws from each
+level's own generator.
 
 ## Block break sounds
 

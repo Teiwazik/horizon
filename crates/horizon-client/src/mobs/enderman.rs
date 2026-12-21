@@ -9,7 +9,10 @@ use super::{
         RandomLookAround, Stroll, TARGET, goal_clone, reduced,
     },
 };
-use crate::items::{BlockLootRoll, ItemStack};
+use crate::{
+    enchant::Enchantments,
+    items::{BlockLootRoll, ItemStack, Items},
+};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
@@ -50,7 +53,7 @@ pub fn stared_at(m: &Mob, w: &MobWorld) -> bool {
     let Some(p) = w.selected_player() else {
         return false;
     };
-    if !p.alive || super::ai::wears_gaze_disguise(p.head.as_deref(), w) {
+    if !p.alive || p.hidden || super::ai::wears_gaze_disguise(p.head.as_deref(), w) {
         return false;
     }
     let look = p.look;
@@ -396,6 +399,8 @@ impl Goal for FreezeWhenLookedAt {
         }
     }
 }
+/// How long a pending target stays the tick's player: past the aggro time.
+const PENDING_HOLD: i32 = 10;
 /// EndermanLookForPlayerGoal: anger after being stared at for 5 ticks,
 /// teleport away when stared at close up, or towards a far target.
 #[derive(Clone, Debug)]
@@ -410,16 +415,28 @@ impl Goal for LookForPlayer {
         TARGET
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = cx.w.selected_player() else {
-            return false;
-        };
-        self.pending = p.alive
-            && !p.creative
-            && !p.spectator
-            && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
-            && anger_inducing(m, cx.w)
-            // startAggroTargetConditions is forCombat(): in sight (a stare is).
-            && m.sees(cx.w, Who::Player);
+        // `getNearestPlayer(startAggroTargetConditions.range(followDistance),
+        // enderman)`: of every player of the level, the nearest one staring
+        // at it, who becomes the pending target.
+        let at = m.position;
+        let found = cx.w.nearest_player_to_select(m, at, |m, w| {
+            let Some(p) = w.selected_player() else {
+                return false;
+            };
+            p.alive
+                && !p.creative
+                && !p.spectator
+                && !p.hidden
+                && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
+                && anger_inducing(m, w)
+                // startAggroTargetConditions is forCombat(): in sight (a stare is).
+                && m.sees(w, Who::Player)
+        });
+        if let Some(key) = found {
+            // The pending target until the aggro time runs out.
+            cx.w.see_player(m, key, PENDING_HOLD, cx.events);
+        }
+        self.pending = found.is_some();
         self.pending
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
@@ -437,6 +454,9 @@ impl Goal for LookForPlayer {
         let Some(p) = cx.w.selected_player().cloned() else {
             return false;
         };
+        if p.hidden {
+            return false;
+        }
         if self.pending {
             if !anger_inducing(m, cx.w) {
                 return false;
@@ -581,13 +601,25 @@ impl Goal for LeaveBlock {
     }
 }
 
-/// The tool `Enderman.dropCustomDeathLoot` rolls the carried block's drops
-/// with: a diamond axe enchanted by `VanillaEnchantmentProviders.ENDERMAN_LOOT_DROP`
-/// (`enchantment_provider/enderman_loot_drop.json`, a single Silk Touch I),
-/// so the block itself comes back.
-pub fn carried_block_tool() -> ItemStack {
+/// `Enderman.dropCustomDeathLoot`: enchant the axe with the level's
+/// `ENDERMAN_LOOT_DROP` provider (Silk Touch I by default) on the mob's random.
+pub fn carried_block_tool(
+    enchantments: &Enchantments,
+    items: &Items,
+    random: &mut impl RandomSource,
+    special: f32,
+) -> ItemStack {
     let mut axe = ItemStack::new("minecraft:diamond_axe", 1);
-    axe.enchant("minecraft:silk_touch", 1);
+    let picked = enchantments.enchant_from_provider(
+        items,
+        "minecraft:enderman_loot_drop",
+        random,
+        &axe,
+        special,
+    );
+    for (enchantment, level) in picked {
+        axe.enchant(&enchantment, level);
+    }
     axe
 }
 
@@ -761,7 +793,6 @@ mod tests {
     /// block comes back as a grass block (not dirt) and a nylium as itself.
     #[test]
     fn a_killed_enderman_drops_its_carried_block() {
-        use crate::items::Items;
         use crate::mobs::drops;
         use crate::random_sequences::RandomSequences;
         use horizon_world::loot::{LootData, PackOverlay};
@@ -807,7 +838,8 @@ mod tests {
                 .into_iter()
                 .flat_map(|d| match d {
                     drops::Drop::CarriedBlock(state) => {
-                        let tool = carried_block_tool();
+                        let tool =
+                            carried_block_tool(&items.enchantments, &items, &mut m.random, 0.0);
                         let roll = carried_block_roll(&tool);
                         let stacks = Some((&mut sequences, 0));
                         let stacks = items.block_drops(registry, state, roll, &mut random, stacks);
@@ -833,6 +865,47 @@ mod tests {
                 .any(|d| matches!(d, drops::Drop::CarriedBlock(_))),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn carried_block_tool_samples_the_pack_provider_only_when_present() {
+        use horizon_core::random::LegacyRandom;
+        use horizon_world::loot::PackOverlay;
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("items.json"), "{}").unwrap();
+        let defaults = horizon_world::item_defaults::read(root.path()).unwrap();
+        let provider = br#"{
+            "type":"minecraft:single",
+            "enchantment":"minecraft:fortune",
+            "level":{"type":"minecraft:uniform","min_inclusive":1,"max_inclusive":3}
+        }"#;
+        let files = [
+            (
+                "enchantment/minecraft:fortune".to_owned(),
+                vec![br#"{"max_level":3}"#.to_vec()],
+            ),
+            (
+                "enchantment_provider/minecraft:enderman_loot_drop".to_owned(),
+                vec![provider.to_vec()],
+            ),
+        ];
+        let mut registry =
+            Enchantments::load_with(root.path(), &PackOverlay::new(&files), &defaults).unwrap();
+        let items = Items::for_tests(Default::default());
+        let mut random = LegacyRandom::new(7);
+        let mut expected = LegacyRandom::new(7);
+        let level = expected.next_int_bound(3).unwrap() as u32 + 1;
+        let tool = carried_block_tool(&registry, &items, &mut random, 0.0);
+        assert_eq!(&*tool.item, "minecraft:diamond_axe");
+        assert_eq!(tool.enchantment_level("minecraft:fortune"), level);
+        assert_eq!(tool.enchantment_level("minecraft:silk_touch"), 0);
+
+        registry.providers.remove("minecraft:enderman_loot_drop");
+        let plain = carried_block_tool(&registry, &items, &mut random, 0.0);
+        assert_eq!(&*plain.item, "minecraft:diamond_axe");
+        assert!(plain.enchantments().is_empty());
+        assert_eq!(random.next_int(), expected.next_int());
     }
 
     /// `EndermanLookForPlayerGoal` finds its player with

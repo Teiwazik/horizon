@@ -926,6 +926,33 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
     );
     assert_eq!((sound.x, sound.y, sound.z), (452, 512, 66));
     assert_eq!((sound.source, sound.volume, sound.pitch), (4, 2.0, 1.25));
+    // The excluded connection hears nothing in its viewed level either, as
+    // `Level.playSound(except, ...)` leaves it out in its own level; excluding
+    // someone else changes nothing.
+    let excluded = hub.guests[0].conn;
+    hub.sound(
+        "minecraft:block.anvil.land",
+        at,
+        2.0,
+        1.25,
+        4,
+        Some(excluded),
+    );
+    assert_eq!(got(&rx[0]), [], "the excluded viewer hears nothing");
+    hub.sound(
+        "minecraft:block.anvil.land",
+        at,
+        2.0,
+        1.25,
+        4,
+        Some(excluded + 1_000),
+    );
+    let sent = got(&rx[0]);
+    assert_eq!(
+        wrapped_sounds(&sent).len(),
+        1,
+        "excluding another connection changes nothing"
+    );
     assert_eq!(got(&rx[1]), [], "2 does not hold chunk (3, 0)");
     assert_eq!(got(&rx[2]), [], "3 answered revision 2");
     // A sound bound to an entity the view does not track is not sent to it.
@@ -942,6 +969,13 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
         None,
     );
     assert_eq!(got(&rx[0]), []);
+    // The excluded viewer (connection 1) gets no wrapped copy either, though it holds the chunk.
+    hub.sound("minecraft:block.anvil.land", at, 2.0, 1.25, 4, Some(1));
+    assert_eq!(
+        got(&rx[0]),
+        [],
+        "the excluded viewer is left out of the wrapped copy"
+    );
 }
 
 /// With no client viewing a level, or none holding a sound's chunk, no wrapped copy of the sound
@@ -951,7 +985,7 @@ fn a_viewed_sound_reaches_a_viewer_holding_its_chunk_within_its_distance() {
 fn with_no_viewer_no_copy_is_built() {
     let (mut hub, rx) = hub_with(&[1], 2);
     let built = || -> Vec<u8> { panic!("a copy was built") };
-    hub.send_viewed_sound(NETHER, [8.5, 64.0, 8.5], 16.0, None, built);
+    hub.send_viewed_sound(NETHER, [8.5, 64.0, 8.5], 16.0, None, None, built);
     hub.set_viewed_areas(1, "test:portal", nether(1)).unwrap();
     hub.set_dimension(NETHER);
     run_level(&mut hub, &mut lit_columns(2));
@@ -959,8 +993,15 @@ fn with_no_viewer_no_copy_is_built() {
         wrapped_columns(&got(&rx[0]), ids::LEVEL_CHUNK_WITH_LIGHT).len(),
         9
     );
-    hub.send_viewed_sound("minecraft:the_end", [8.5, 64.0, 8.5], 16.0, None, built);
-    hub.send_viewed_sound(NETHER, [40.5, 64.0, 8.5], 16.0, None, built);
+    hub.send_viewed_sound(
+        "minecraft:the_end",
+        [8.5, 64.0, 8.5],
+        16.0,
+        None,
+        None,
+        built,
+    );
+    hub.send_viewed_sound(NETHER, [40.5, 64.0, 8.5], 16.0, None, None, built);
     assert_eq!(got(&rx[0]), []);
 }
 

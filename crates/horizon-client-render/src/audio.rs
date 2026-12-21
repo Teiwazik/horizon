@@ -6,6 +6,8 @@
 //! and attenuated, multi-channel buffers (stereo music and records) played
 //! direct as OpenAL does.
 pub(crate) mod capture;
+mod hrtf;
+mod streams;
 
 use crate::Result;
 use crate::sound_engine::{
@@ -25,6 +27,14 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+mod decode;
+mod fx;
+mod reverb;
+#[cfg(test)]
+use decode::CACHE_BYTES;
+use decode::{Samples, SoundCache, decode};
+use fx::Muffle;
 
 /// An OpenAL source's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +73,11 @@ struct Channel {
     /// Its first buffer rises from silence: a mod's sound, whose level its fades steer
     /// (`SoundRef::fade`), and which the engine's first tick may already have raised.
     rising: bool,
+    /// Per-sound gain, filtering, and shared reverb sends (`SoundPlay::effects`).
+    effects: mod_api::SoundEffects,
+    /// Fixed-size per-voice filter and send state (no heap allocation).
+    fx: fx::VoiceFx,
+    binaural: Option<Box<hrtf::Voice>>,
 }
 /// A channel's levels and speed as the mixer plays them: `[left, right, gain]` (`gain` is the
 /// mono output's) and the source frames per output frame.
@@ -91,10 +106,13 @@ struct Released {
     looping: bool,
     played: Played,
     muffled: bool,
+    owner: u8,
+    fx: Option<(mod_api::SoundEffects, fx::VoiceFx)>,
+    binaural: Option<Box<hrtf::Voice>>,
 }
 impl Released {
     /// `c` fading out from where it plays, when it is stopped mid-sound.
-    fn from(c: &Channel) -> Option<Released> {
+    fn from(c: &mut Channel) -> Option<Released> {
         if c.state != State::Playing {
             return None;
         }
@@ -104,6 +122,8 @@ impl Released {
         if played.gains.iter().all(|g| g.abs() < SETTLED) {
             return None;
         }
+        let fx = (!c.fx.is_plain(&c.effects)).then_some((c.effects, c.fx));
+        let binaural = fx.is_none().then(|| c.binaural.take()).flatten();
         Some(Released {
             samples: samples.clone(),
             source_channels: usize::from(*source_channels),
@@ -111,61 +131,14 @@ impl Released {
             looping: c.looping,
             played,
             muffled: !c.unmuffled,
+            owner: c.owner,
+            fx,
+            binaural,
         })
     }
 }
-/// The cutoff of the muffle's low-pass at full strength: the world heard through ringing ears.
-const MUFFLED_CUTOFF: f32 = 300.0;
-/// The cutoff it sweeps down from as its strength rises.
-const OPEN_CUTOFF: f32 = 20_000.0;
-/// How long the muffle takes to glide to a new level: a game tick's step (50 ms) would click.
-const MUFFLE_GLIDE: f32 = 0.02;
-/// A mod's muffle (`Audio::muffle`) in the mixer: the other sounds are mixed apart, low-passed by
-/// two one-pole stages and turned down, then added to the sounds it leaves clear. While it is off
-/// (never set, or faded out) the sounds mix straight into the output, as without it.
-#[derive(Default)]
-struct Muffle {
-    /// `[amount, lowpass]`, each 0 to 1, as the game's tick last set them.
-    target: [f32; 2],
-    /// Where the output is now, gliding to `target`.
-    current: [f32; 2],
-    /// The low-pass stages' state for the left and right output channels.
-    stages: [[f32; 2]; 2],
-    /// The muffled sounds of one buffer, reused.
-    bus: Vec<f32>,
-}
-impl Muffle {
-    fn active(&self) -> bool {
-        self.target != [0.0; 2] || self.current.iter().any(|v| *v > 1e-4)
-    }
-    /// Adds `bus` (the muffled sounds) to `data`, low-passed and turned down.
-    fn apply(&mut self, bus: &[f32], data: &mut [f32], channels: usize, rate: u32) {
-        let rate = rate as f32;
-        let glide = 1.0 - (-1.0 / (MUFFLE_GLIDE * rate)).exp();
-        let mut last_lowpass = f32::NAN;
-        let mut a = 0.0f32;
-        for (frame, muffled) in data.chunks_mut(channels).zip(bus.chunks(channels)) {
-            for (current, target) in self.current.iter_mut().zip(self.target) {
-                *current += (target - *current) * glide;
-            }
-            let [amount, lowpass] = self.current;
-            let gain = 1.0 - amount;
-            if lowpass != last_lowpass {
-                let cutoff = OPEN_CUTOFF * (MUFFLED_CUTOFF / OPEN_CUTOFF).powf(lowpass);
-                a = 1.0 - (-std::f32::consts::TAU * cutoff / rate).exp();
-                last_lowpass = lowpass;
-            }
-            for ((out, s), stage) in frame.iter_mut().zip(muffled).zip(&mut self.stages) {
-                stage[0] += (s - stage[0]) * a;
-                stage[1] += (stage[0] - stage[1]) * a;
-                // Dry at no strength, so a muffle that only turns sounds down leaves them as they were.
-                *out += (s + (stage[1] - s) * lowpass) * gain;
-            }
-        }
-    }
-}
-#[derive(Default)]
 struct Mixer {
+    hrtf: hrtf::Banks,
     channels: crate::fast_hash::FxHashMap<ChannelId, Channel>,
     listener: [f64; 3],
     listener_yaw: f32,
@@ -179,10 +152,14 @@ struct Mixer {
     world_names: Vec<String>,
     /// The callback's cameras (position, basis, world), kept to be refilled without allocating.
     cameras: Vec<([f64; 3], Basis, u32)>,
-    /// Mods' audio sources (`push_voice`), each with its queue.
-    mod_audio: Vec<ModAudioSource>,
+    /// Client mod audio streams (`ClientHost::open_audio_stream`), each with its preallocated ring.
+    pub(super) mod_streams: Vec<streams::StreamVoice>,
+    /// Effective category gains (`master * source_volume[i]`, without music fade) for mod streams.
+    pub(super) stream_category_gains: [f32; 11],
     /// A mod's muffle of the sounds it does not exempt.
     muffle: Muffle,
+    /// Voices share buses within a player, so one level can unload independently.
+    reverbs: reverb::Owners,
     /// Channels stopped while they played, fading out.
     released: Vec<Released>,
     limiter_peak: f32,
@@ -217,6 +194,41 @@ pub struct AudioOutput {
     pub sample_rate: u32,
     pub channels: u16,
     pub sample_format: String,
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self {
+            hrtf: Default::default(),
+            channels: Default::default(),
+            listener: [0.0; 3],
+            listener_yaw: 0.0,
+            listener_pitch: 0.0,
+            listeners: Default::default(),
+            worlds: Default::default(),
+            world_names: Vec::new(),
+            cameras: Vec::new(),
+            mod_streams: Vec::new(),
+            stream_category_gains: [1.0; 11],
+            muffle: Muffle::default(),
+            reverbs: reverb::Owners::default(),
+            released: Vec::new(),
+            limiter_peak: 0.0,
+            #[cfg(feature = "audio")]
+            device_name: String::new(),
+            #[cfg(any(feature = "audio", test))]
+            lost: None,
+            #[cfg(any(feature = "audio", test))]
+            stream_errors: StreamErrors::default(),
+            #[cfg(any(feature = "audio", test))]
+            buffer_steps: 0,
+            output: None,
+            #[cfg(feature = "audio")]
+            stream_token: None,
+            output_frames: 0,
+            capture: None,
+        }
+    }
 }
 
 /// How the output was lost, as the stream's error callback saw it. The worse one wins.
@@ -366,92 +378,28 @@ impl Reopen {
 }
 /// A camera's forward, up and right vectors.
 type Basis = ([f64; 3], [f64; 3], [f64; 3]);
-/// How much audio one mod source may have waiting, in seconds (`push_voice`): a burst past it
-/// is refused rather than delayed, so a stalled sender cannot pile up latency.
-const MOD_AUDIO_SECONDS: f64 = 2.0;
-/// How many mod audio sources may play at once, across mods.
-const MOD_AUDIO_SOURCES: usize = 64;
-/// The distance at which positioned mod audio has faded out, in blocks (linear, as a sound's
-/// `AL_LINEAR_DISTANCE` fades).
-const MOD_AUDIO_RANGE: f32 = 48.0;
-/// One of a mod's audio sources (`push_voice`): a speaker, keyed by the mod and its own id
-/// for it. Its chunks play one after another, oldest first, so each speaker's audio stays in
-/// order while different speakers play at the same time.
-struct ModAudioSource {
-    mod_id: String,
-    source: u128,
-    chunks: std::collections::VecDeque<ModAudioChunk>,
-    /// How far into the head chunk the callback has got, in its own samples.
-    played: f64,
-}
-/// A block of mono samples a mod queued.
-struct ModAudioChunk {
-    /// Mono samples, -1 to 1.
-    samples: Vec<f32>,
-    /// The rate they were sampled at.
-    rate: u32,
-    /// Where they were spoken, for distance and direction; none plays them centred.
-    at: Option<[f64; 3]>,
-}
 impl Mixer {
+    /// `Library.createAttributes`: HRTF applies only to a stereo device.
+    /// Set up histories away from the output callback, including on a reopen.
+    fn prepare_hrtf(&mut self, channels: usize, rate: u32) {
+        if !self.hrtf.select(channels, rate) {
+            return;
+        }
+        let active = self.hrtf.current().is_some();
+        for channel in self.channels.values_mut() {
+            if channel.samples.as_ref().is_some_and(|s| s.2 == 1) {
+                channel.binaural = active.then(hrtf::Voice::new);
+                channel.played = None;
+            }
+        }
+        self.released.retain(|r| r.binaural.is_none());
+    }
     fn live_output(&self) -> Option<&AudioOutput> {
         #[cfg(any(feature = "audio", test))]
         if self.lost.is_some() {
             return None;
         }
         self.output.as_ref()
-    }
-    /// Queues `samples` behind what `source` of `mod_id` already has waiting. False, and
-    /// nothing queued, when they are empty or the rate is 0, when the source would hold more
-    /// than [`MOD_AUDIO_SECONDS`], or when a new source would pass [`MOD_AUDIO_SOURCES`].
-    fn push_mod_audio(
-        &mut self,
-        mod_id: &str,
-        source: u128,
-        samples: &[f32],
-        rate: u32,
-        at: Option<[f64; 3]>,
-    ) -> bool {
-        if samples.is_empty() || rate == 0 {
-            return false;
-        }
-        let seconds = |len: usize, rate: u32| len as f64 / f64::from(rate);
-        let added = seconds(samples.len(), rate);
-        let chunk = ModAudioChunk {
-            samples: samples.to_vec(),
-            rate,
-            at,
-        };
-        match self
-            .mod_audio
-            .iter()
-            .position(|s| s.source == source && s.mod_id == mod_id)
-        {
-            Some(i) => {
-                let s = &mut self.mod_audio[i];
-                let waiting: f64 = s
-                    .chunks
-                    .iter()
-                    .map(|c| seconds(c.samples.len(), c.rate))
-                    .sum();
-                if waiting + added > MOD_AUDIO_SECONDS {
-                    return false;
-                }
-                s.chunks.push_back(chunk);
-            }
-            None => {
-                if added > MOD_AUDIO_SECONDS || self.mod_audio.len() >= MOD_AUDIO_SOURCES {
-                    return false;
-                }
-                self.mod_audio.push(ModAudioSource {
-                    mod_id: mod_id.to_owned(),
-                    source,
-                    chunks: std::collections::VecDeque::from([chunk]),
-                    played: 0.0,
-                });
-            }
-        }
-        true
     }
     /// The id of world `name` (1 and up), given once per name.
     fn world_id(&mut self, name: &str) -> u32 {
@@ -490,24 +438,6 @@ impl MuffleFade {
     fn level(&self) -> [f32; 2] {
         let left = self.left as f32 / self.ticks as f32;
         [self.amount * left, self.lowpass * left]
-    }
-}
-impl MixerBackend {
-    /// Queues a mod's audio for the output callback (`Host::push_voice`). False when nothing
-    /// was queued: no output device, or what [`Mixer::push_mod_audio`] refuses.
-    pub fn push_voice(
-        &self,
-        mod_id: &str,
-        source: u128,
-        samples: &[f32],
-        rate: u32,
-        at: Option<[f64; 3]>,
-    ) -> bool {
-        self.live
-            && self
-                .mixer
-                .lock()
-                .is_ok_and(|mut m| m.push_mod_audio(mod_id, source, samples, rate, at))
     }
 }
 /// The mixer side of the engine (`Backend`).
@@ -554,6 +484,7 @@ impl Drop for MixerBackend {
             m.worlds.remove(&self.owner);
             let owner = self.owner;
             m.channels.retain(|_, c| c.owner != owner);
+            m.discard_tails(owner);
         }
     }
 }
@@ -565,51 +496,6 @@ static SHARED_CHANNELS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 const SAME_SOUND: std::time::Duration = std::time::Duration::from_millis(150);
 /// Decoded interleaved samples, their rate and channel count.
 type PcmSamples = (Arc<Vec<f32>>, u32, u16);
-/// `None` means the file did not load.
-type Samples = Option<PcmSamples>;
-/// Decoded static sounds (`SoundBufferLibrary`'s buffers), dropped least
-/// recently used first past `CACHE_BYTES`: kept forever, every sound heard in
-/// a session stayed (up to 1.4 GiB of samples, villages playing hundreds).
-#[derive(Default)]
-struct SoundCache {
-    entries: HashMap<String, (Samples, u64)>,
-    bytes: usize,
-    clock: u64,
-}
-const CACHE_BYTES: usize = 64 << 20;
-impl SoundCache {
-    fn get(&mut self, key: &str) -> Option<Samples> {
-        self.clock += 1;
-        let entry = self.entries.get_mut(key)?;
-        entry.1 = self.clock;
-        Some(entry.0.clone())
-    }
-    fn insert(&mut self, key: String, samples: Samples) {
-        self.clock += 1;
-        self.bytes += Self::size(&samples);
-        if let Some((old, _)) = self.entries.insert(key, (samples, self.clock)) {
-            self.bytes -= Self::size(&old);
-        }
-        while self.bytes > CACHE_BYTES && self.entries.len() > 1 {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, used))| *used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some((gone, _)) = self.entries.remove(&oldest) {
-                self.bytes -= Self::size(&gone);
-            }
-        }
-    }
-    fn size(samples: &Samples) -> usize {
-        samples
-            .as_ref()
-            .map_or(0, |(s, _, _)| s.len() * std::mem::size_of::<f32>())
-    }
-}
 /// A static sound to decode for a channel waiting on it.
 struct Decode {
     key: String,
@@ -633,31 +519,42 @@ fn attach_at(
     looping: bool,
     start: u64,
 ) {
-    if let Ok(mut m) = mixer.lock()
-        && let Some(c) = m.channels.get_mut(&channel)
-    {
-        c.attach_at(samples, looping, start);
+    if let Ok(mut m) = mixer.lock() {
+        m.attach_at(channel, samples, looping, start, None);
     }
 }
 
-impl Channel {
-    fn attach(&mut self, samples: Samples, looping: bool) {
-        self.attach_at(samples, looping, 0);
-    }
-
-    fn attach_at(&mut self, samples: Samples, looping: bool, start: u64) {
-        if !matches!(self.state, State::Initial | State::Held) {
+impl Mixer {
+    fn attach_at(
+        &mut self,
+        channel: ChannelId,
+        samples: Samples,
+        looping: bool,
+        start: u64,
+        stream: Option<StreamState>,
+    ) {
+        let Some(c) = self.channels.get_mut(&channel) else {
+            return;
+        };
+        if !matches!(c.state, State::Initial | State::Held) {
             return;
         }
-        let held = self.state == State::Held;
-        if samples.is_some() {
-            self.position = start as f64;
-            self.looping |= looping;
-            self.state = if held { State::Paused } else { State::Playing };
+        c.stream = stream;
+        if let Some((_, _, channels)) = &samples {
+            if *channels == 1 && self.hrtf.current().is_some() {
+                c.binaural = Some(hrtf::Voice::new());
+            }
+            c.position = start as f64;
+            c.looping |= looping;
+            c.state = if c.state == State::Held {
+                State::Paused
+            } else {
+                State::Playing
+            };
         } else {
-            self.state = State::Stopped;
+            c.state = State::Stopped;
         }
-        self.samples = samples;
+        c.samples = samples;
     }
 }
 
@@ -831,14 +728,11 @@ impl StreamDecode {
     fn finish(&mut self, decoded: Option<(PcmSamples, StreamPcm)>, looping: bool) {
         if let Some(channel) = self.channel.take()
             && let Ok(mut m) = self.mixer.lock()
-            && let Some(c) = m.channels.get_mut(&channel)
-            && matches!(c.state, State::Initial | State::Held)
         {
             let (samples, stream) = decoded.map_or((None, None), |(s, pcm)| {
                 (Some(s), Some(StreamState::Loaded { _pcm: pcm }))
             });
-            c.stream = stream;
-            c.attach(samples, looping);
+            m.attach_at(channel, samples, looping, 0, stream);
         }
     }
 }
@@ -884,17 +778,53 @@ pub struct CapturedSound {
 }
 
 impl Audio {
-    /// Plays a mod's audio (`Host::push_voice`): mono samples, -1 to 1, at `rate`, behind what
-    /// `source` of `mod_id` already has waiting; `at` places them for distance and direction.
-    pub fn push_voice(
+    /// Opens a continuous PCM audio stream for `owner` (`ClientHost::open_audio_stream`).
+    pub fn open_mod_audio_stream(
         &self,
-        mod_id: &str,
-        source: u128,
-        samples: &[f32],
-        rate: u32,
-        at: Option<[f64; 3]>,
-    ) -> bool {
-        self.backend.push_voice(mod_id, source, samples, rate, at)
+        owner: &str,
+        spec: &mod_api::StreamSpec,
+        initial_entity_pos: Option<[f64; 3]>,
+    ) -> std::result::Result<mod_api::AudioStreamRef, mod_api::AudioRefusal> {
+        let mut pool = self.mod_streams.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = pool.open(
+            self.backend.owner,
+            owner,
+            spec,
+            initial_entity_pos,
+            &self.backend.mixer,
+        )?;
+        self.has_mod_streams
+            .store(!pool.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        Ok(handle)
+    }
+
+    /// Resolves entity-following audio stream placements for the current frame.
+    /// Takes no lock when no streams are open or mod audio gain is zero.
+    pub fn resolve_mod_audio_entities(
+        &self,
+        resolve: impl FnMut(mod_api::EntityRef) -> Option<[f64; 3]>,
+    ) {
+        if !self
+            .has_mod_streams
+            .load(std::sync::atomic::Ordering::Relaxed)
+            || horizon_hooks::sound::mod_audio_gain() <= 0.0
+        {
+            return;
+        }
+        let pool = self.mod_streams.lock().unwrap_or_else(|e| e.into_inner());
+        pool.resolve_entities(self.backend.owner, resolve);
+    }
+
+    /// Unplaces all positional mod audio streams (on level exit or dimension change).
+    pub fn unplace_mod_audio_streams(&self) {
+        if !self
+            .has_mod_streams
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return;
+        }
+        let pool = self.mod_streams.lock().unwrap_or_else(|e| e.into_inner());
+        pool.unplace_positional(self.backend.owner);
     }
 }
 
@@ -939,6 +869,12 @@ pub struct Audio {
     muffle: Option<MuffleFade>,
     /// Whether the mixer's muffle bus should be released once its glide finishes.
     muffle_release_pending: bool,
+    /// Open client mod audio streams (`ClientHost::open_audio_stream`), kept on the main thread.
+    mod_streams: Arc<Mutex<streams::StreamPool>>,
+    /// Fast-path flag so ticks and frames take no lock when no mod audio streams are open.
+    has_mod_streams: Arc<std::sync::atomic::AtomicBool>,
+    /// Last category gains pushed to the mixer for mod streams (`master * source_volume[i]`).
+    stream_category_gains: [f32; 11],
     /// `SoundEngine.lastSeenDevices`: the system default output last seen.
     #[cfg(feature = "audio")]
     default_seen: Option<String>,
@@ -1114,69 +1050,6 @@ impl DecodedPcm {
         Some(())
     }
 }
-
-fn decode(
-    source: &ResourceSource,
-    path: &str,
-    limits: DecodeLimits,
-    mut reservation: Option<&mut StreamPcm>,
-    cancelled: impl Fn() -> bool,
-) -> Option<(Vec<f32>, u32, u16)> {
-    use symphonia::core::{
-        audio::AudioBufferRef, codecs::DecoderOptions, formats::FormatOptions,
-        io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
-    };
-    if cancelled() {
-        return None;
-    }
-    let file = std::io::Cursor::new(source.read_limited(path, limits.encoded_bytes).ok()?);
-    if cancelled() {
-        return None;
-    }
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    hint.with_extension("ogg");
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            stream,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?;
-    let mut format = probed.format;
-    let track = format.default_track()?;
-    let id = track.id;
-    let mut pcm = DecodedPcm::new(
-        track.codec_params.sample_rate?,
-        track.codec_params.channels?.count(),
-        limits,
-    )?;
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .ok()?;
-    while !cancelled() {
-        let Ok(packet) = format.next_packet() else {
-            break;
-        };
-        if packet.track_id() != id {
-            continue;
-        }
-        let Ok(AudioBufferRef::F32(buffer)) = decoder.decode(&packet) else {
-            continue;
-        };
-        pcm.append(&buffer, reservation.as_deref_mut(), &cancelled)?;
-    }
-    if cancelled() || pcm.samples.is_empty() {
-        return None;
-    }
-    // Long tracks should stop charging growth slack as soon as they enter the mixer.
-    pcm.samples.shrink_to_fit();
-    if let Some(reservation) = reservation {
-        reservation.trim(pcm.samples.capacity());
-    }
-    Some((pcm.samples, pcm.rate, pcm.source_channels.min(2) as u16))
-}
 /// A sound file without its variant number (`mob/creeper/say2.ogg` is `mob/creeper/say`): each
 /// player's game picks its own variant of the same event.
 // ponytail: variants named by a trailing number, as vanilla's are; the event name if a pack breaks it.
@@ -1297,15 +1170,18 @@ impl Backend for MixerBackend {
                 unmuffled: false,
                 played: None,
                 rising: false,
+                effects: mod_api::SoundEffects::NONE,
+                fx: fx::VoiceFx::default(),
+                binaural: None,
             },
         );
         Some(id)
     }
     fn destroy(&mut self, channel: ChannelId) {
         if let Ok(mut m) = self.mixer.lock()
-            && let Some(c) = m.channels.remove(&channel)
+            && let Some(mut c) = m.channels.remove(&channel)
         {
-            m.released.extend(Released::from(&c));
+            m.released.extend(Released::from(&mut c));
         }
     }
     fn set_pitch(&mut self, channel: ChannelId, pitch: f32) {
@@ -1332,6 +1208,14 @@ impl Backend for MixerBackend {
     fn set_rising(&mut self, channel: ChannelId) {
         self.with(channel, |c| c.rising = true);
     }
+    fn set_effects(&mut self, channel: ChannelId, effects: mod_api::SoundEffects) {
+        if let Ok(mut m) = self.mixer.lock()
+            && let Some(c) = m.channels.get_mut(&channel)
+        {
+            c.effects = effects;
+            m.reverbs.prepare(self.owner, effects);
+        }
+    }
     fn configure_channel(
         &mut self,
         channel: ChannelId,
@@ -1342,6 +1226,7 @@ impl Backend for MixerBackend {
         position: [f64; 3],
         relative: bool,
         unmuffled: bool,
+        effects: mod_api::SoundEffects,
     ) {
         if let Ok(mut m) = self.mixer.lock()
             && let Some(c) = m.channels.get_mut(&channel)
@@ -1353,24 +1238,33 @@ impl Backend for MixerBackend {
             c.at = [position[0] as f32, position[1] as f32, position[2] as f32];
             c.relative = relative;
             c.unmuffled = unmuffled;
+            c.effects = effects;
+            c.fx = fx::VoiceFx::new(effects);
+            m.reverbs.prepare(self.owner, effects);
         }
     }
-    fn update_channel(&mut self, channel: ChannelId, volume: f32, pitch: f32, position: [f64; 3]) {
-        if let Ok(mut m) = self.mixer.lock()
-            && let Some(c) = m.channels.get_mut(&channel)
-        {
-            c.gain = volume;
-            c.pitch = pitch;
-            c.at = [position[0] as f32, position[1] as f32, position[2] as f32];
-        }
+    fn update_channel(
+        &mut self,
+        channel: ChannelId,
+        volume: f32,
+        pitch: f32,
+        position: [f64; 3],
+        effects: mod_api::SoundEffects,
+    ) {
+        self.update_channels(&[(channel, volume, pitch, position, effects)]);
     }
-    fn update_channels(&mut self, updates: &[(ChannelId, f32, f32, [f64; 3])]) {
+    fn update_channels(
+        &mut self,
+        updates: &[(ChannelId, f32, f32, [f64; 3], mod_api::SoundEffects)],
+    ) {
         if let Ok(mut m) = self.mixer.lock() {
-            for &(channel, volume, pitch, position) in updates {
+            for &(channel, volume, pitch, position, effects) in updates {
                 if let Some(c) = m.channels.get_mut(&channel) {
                     c.gain = volume;
                     c.pitch = pitch;
                     c.at = [position[0] as f32, position[1] as f32, position[2] as f32];
+                    c.effects = effects;
+                    m.reverbs.prepare(self.owner, effects);
                 }
             }
         }
@@ -1378,8 +1272,8 @@ impl Backend for MixerBackend {
     fn destroy_batch(&mut self, channels: &[ChannelId]) {
         if let Ok(mut m) = self.mixer.lock() {
             for &channel in channels {
-                if let Some(c) = m.channels.remove(&channel) {
-                    m.released.extend(Released::from(&c));
+                if let Some(mut c) = m.channels.remove(&channel) {
+                    m.released.extend(Released::from(&mut c));
                 }
             }
         }
@@ -1632,6 +1526,35 @@ fn mix_channel(
     }
     match (source_channels > 1, channels >= 2) {
         (false, true) => {
+            // Stereo out: fixed-size frames and a source slice bounded by `frames`, with the
+            // position kept in a local across the buffer. Same interpolation arithmetic and
+            // the same sequence of `position += step` updates as the general loop below.
+            if channels == 2
+                && out.len() == buffer_frames * 2
+                && let Some(src) = samples.get(..frames)
+            {
+                let mut pos = *position;
+                for frame in out.as_chunks_mut::<2>().0 {
+                    let mut i = pos as usize;
+                    if i + 1 >= frames {
+                        if looping && frames > 1 {
+                            pos = 0.0;
+                            i = 0;
+                        } else {
+                            *state = State::Stopped;
+                            *position = pos;
+                            return;
+                        }
+                    }
+                    let t = (pos - i as f64) as f32;
+                    let s = src[i] + (src[i + 1] - src[i]) * t;
+                    frame[0] += s * left;
+                    frame[1] += s * right;
+                    pos += step;
+                }
+                *position = pos;
+                return;
+            }
             for frame in out.chunks_mut(channels) {
                 let mut i = *position as usize;
                 if i + 1 >= frames {
@@ -1651,6 +1574,33 @@ fn mix_channel(
             }
         }
         (true, true) => {
+            if channels == 2
+                && out.len() == buffer_frames * 2
+                && let Some(src) = frames.checked_mul(2).and_then(|n| samples.get(..n))
+            {
+                let mut pos = *position;
+                for frame in out.as_chunks_mut::<2>().0 {
+                    let mut i = pos as usize;
+                    if i + 1 >= frames {
+                        if looping && frames > 1 {
+                            pos = 0.0;
+                            i = 0;
+                        } else {
+                            *state = State::Stopped;
+                            *position = pos;
+                            return;
+                        }
+                    }
+                    let t = (pos - i as f64) as f32;
+                    let l = src[i * 2] + (src[(i + 1) * 2] - src[i * 2]) * t;
+                    let r = src[i * 2 + 1] + (src[(i + 1) * 2 + 1] - src[i * 2 + 1]) * t;
+                    frame[0] += l * left;
+                    frame[1] += r * right;
+                    pos += step;
+                }
+                *position = pos;
+                return;
+            }
             for frame in out.chunks_mut(channels) {
                 let mut i = *position as usize;
                 if i + 1 >= frames {
@@ -1671,6 +1621,31 @@ fn mix_channel(
             }
         }
         (false, false) => {
+            if channels == 1
+                && let Some(src) = samples.get(..frames)
+            {
+                let mut pos = *position;
+                for frame in out.iter_mut() {
+                    let mut i = pos as usize;
+                    if i + 1 >= frames {
+                        if looping && frames > 1 {
+                            pos = 0.0;
+                            i = 0;
+                        } else {
+                            *state = State::Stopped;
+                            *position = pos;
+                            return;
+                        }
+                    }
+                    let t = (pos - i as f64) as f32;
+                    let s = src[i] + (src[i + 1] - src[i]) * t;
+                    // A mono output has no panning: the source's own gain.
+                    *frame += s * gain;
+                    pos += step;
+                }
+                *position = pos;
+                return;
+            }
             for frame in out.chunks_mut(channels) {
                 let mut i = *position as usize;
                 if i + 1 >= frames {
@@ -1690,6 +1665,31 @@ fn mix_channel(
             }
         }
         (true, false) => {
+            if channels == 1
+                && let Some(src) = frames.checked_mul(2).and_then(|n| samples.get(..n))
+            {
+                let mut pos = *position;
+                for frame in out.iter_mut() {
+                    let mut i = pos as usize;
+                    if i + 1 >= frames {
+                        if looping && frames > 1 {
+                            pos = 0.0;
+                            i = 0;
+                        } else {
+                            *state = State::Stopped;
+                            *position = pos;
+                            return;
+                        }
+                    }
+                    let t = (pos - i as f64) as f32;
+                    let l = src[i * 2] + (src[(i + 1) * 2] - src[i * 2]) * t;
+                    let r = src[i * 2 + 1] + (src[(i + 1) * 2 + 1] - src[i * 2 + 1]) * t;
+                    *frame += (l + r) * 0.5 * gain;
+                    pos += step;
+                }
+                *position = pos;
+                return;
+            }
             for frame in out.chunks_mut(channels) {
                 let mut i = *position as usize;
                 if i + 1 >= frames {
@@ -1713,16 +1713,17 @@ fn mix_channel(
 // Only the output stream mixes; a build without one (no `audio` feature) never does.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
-    data.fill(0.0);
     if channels == 0 {
         return;
     }
+    data.fill(0.0);
     let muffling = mixer.muffle.active();
-    // Idle fast path: no active sources or muffle -> skip trig, scanning, and per-frame limiter.
+    // Idle fast path: no active sources, reverbs, or muffle -> skip trig, scanning, and per-frame limiter.
     if mixer.channels.is_empty()
-        && mixer.mod_audio.is_empty()
+        && mixer.mod_streams.is_empty()
         && mixer.released.is_empty()
         && !muffling
+        && !mixer.reverbs.any_active()
     {
         mixer.muffle.current = [0.0; 2];
         mixer.muffle.stages = [[0.0; 2]; 2];
@@ -1735,6 +1736,41 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         }
         return;
     }
+    let frames = data.len() / channels;
+    let max_samples = reverb::SEND_BLOCK_FRAMES * channels;
+    let mut remaining = data.len();
+    for chunk in data.chunks_mut(max_samples) {
+        remaining -= chunk.len();
+        mix_block(mixer, chunk, channels, rate, frames, remaining == 0);
+    }
+    // Limit the whole buffer together, preserving waveform and stereo balance
+    // instead of flattening each overloaded sample; release over 200 ms
+    // (OpenAL Soft's output limiter, `ALC_OUTPUT_LIMITER_SOFT`, releases
+    // over 0.2 s). Skip the scaling pass when no sample exceeds 1.0 and the
+    // limiter is already idle.
+    let peak = data.iter().fold(1.0f32, |peak, s| peak.max(s.abs()));
+    mixer.limiter_peak = mixer.limiter_peak.max(peak);
+    if mixer.limiter_peak > 1.0 {
+        let release = (-1.0 / (0.2 * rate as f32)).exp();
+        for frame in data.chunks_mut(channels) {
+            let gain = mixer.limiter_peak.recip();
+            for s in frame {
+                *s *= gain;
+            }
+            mixer.limiter_peak = (mixer.limiter_peak * release).max(peak);
+        }
+    }
+}
+#[cfg_attr(not(feature = "audio"), allow(dead_code))]
+fn mix_block(
+    mixer: &mut Mixer,
+    data: &mut [f32],
+    channels: usize,
+    rate: u32,
+    callback_frames: usize,
+    last: bool,
+) {
+    let muffling = mixer.muffle.active();
     // The camera's forward and up vectors (`Camera.forwardVector`/`upVector`)
     // and OpenAL's right = forward x up.
     let basis = |yaw: f32, pitch: f32| {
@@ -1788,6 +1824,7 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
     let listener_yaw = mixer.listener_yaw;
     let listener_pitch = mixer.listener_pitch;
     let cameras = &mixer.cameras;
+    let bank = mixer.hrtf.current();
     for c in mixer.channels.values_mut() {
         let Channel {
             samples,
@@ -1803,6 +1840,10 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
             unmuffled,
             played,
             rising,
+            owner,
+            effects,
+            fx,
+            binaural,
             ..
         } = c;
         if *state != State::Playing {
@@ -1816,6 +1857,26 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         // (`CalcVoiceParams`' non-spatialized path, vanilla's HRTF-off stereo context). Vanilla's
         // music and records are stereo. A mono buffer is the positional one.
         let direct = source_channels > 1;
+        let plain_fx = fx.is_plain(effects);
+        if !plain_fx && let Some(voice) = binaural.as_deref_mut() {
+            voice.clear();
+        }
+        let mut headphone = plain_fx
+            .then(|| bank.zip(binaural.as_deref_mut()))
+            .flatten();
+        let mut pan = |right: f32, up: f32, forward: f32, distance: f32| {
+            if let Some((bank, voice)) = &mut headphone {
+                let direction = if distance <= f32::EPSILON {
+                    [0.0, 0.0, 1.0]
+                } else {
+                    [right, up, forward]
+                };
+                voice.aim(bank, direction, buffer_frames);
+                [1.0; 2]
+            } else {
+                stereo_gains_with_length(right, up, forward, distance)
+            }
+        };
         let at = [
             f64::from(ch_at[0]),
             f64::from(ch_at[1]),
@@ -1848,16 +1909,11 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
                     let distance = d_sqr.sqrt() as f32;
                     let gain = ch_gain.clamp(0.0, 1.0) * distance_gain(*linear, distance);
                     let [left, right] = if *relative {
-                        stereo_gains_with_length(d[0] as f32, d[1] as f32, -d[2] as f32, distance)
+                        pan(d[0] as f32, d[1] as f32, -d[2] as f32, distance)
                     } else {
                         let (forward, up, right_v) = *primary_basis
                             .get_or_insert_with(|| basis(listener_yaw, listener_pitch));
-                        stereo_gains_with_length(
-                            dot(d, right_v),
-                            dot(d, up),
-                            dot(d, forward),
-                            distance,
-                        )
+                        pan(dot(d, right_v), dot(d, up), dot(d, forward), distance)
                     };
                     (gain, [left * gain, right * gain])
                 }
@@ -1870,6 +1926,9 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
                 .map(|camera| (camera.0, camera.1));
             let Some((listener, (forward, up, right_v))) = camera else {
                 // Camera in another world: inaudible, still advances position below.
+                if let Some((_, voice)) = headphone {
+                    voice.clear();
+                }
                 let step = f64::from(*source_rate) / f64::from(rate) * f64::from(pitch.max(0.0));
                 let frames = samples.len() / source_channels;
                 advance_inaudible(position, state, *looping, frames, buffer_frames, step);
@@ -1895,14 +1954,9 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
                     let distance = d_sqr.sqrt() as f32;
                     let gain = ch_gain.clamp(0.0, 1.0) * distance_gain(*linear, distance);
                     let [mut left, mut right] = if *relative {
-                        stereo_gains_with_length(d[0] as f32, d[1] as f32, -d[2] as f32, distance)
+                        pan(d[0] as f32, d[1] as f32, -d[2] as f32, distance)
                     } else {
-                        stereo_gains_with_length(
-                            dot(d, right_v),
-                            dot(d, up),
-                            dot(d, forward),
-                            distance,
-                        )
+                        pan(dot(d, right_v), dot(d, up), dot(d, forward), distance)
                     };
                     let middle = (left + right) * 0.5;
                     left = middle + (left - middle) * 0.5;
@@ -1930,9 +1984,48 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         } else {
             &mut *data
         };
-        if from != target {
-            // A new volume or pitch since the last buffer: glide to it frame by frame.
-            *played = Some(mix_gliding(
+        if plain_fx {
+            fx.mark_started_plain();
+            if let Some((bank, voice)) = headphone {
+                if gain == 0.0 && from.gains[2] == 0.0 && !voice.ringing() {
+                    advance_inaudible(position, state, *looping, frames, buffer_frames, step);
+                    *played = Some(target);
+                } else {
+                    *played = Some(voice.mix(
+                        bank, position, state, *looping, samples, out, from, target, GAIN_GLIDE,
+                    ));
+                }
+                continue;
+            }
+            if from != target {
+                // A new volume or pitch since the last buffer: glide to it frame by frame.
+                *played = Some(mix_gliding(
+                    position,
+                    state,
+                    *looping,
+                    samples,
+                    source_channels,
+                    frames,
+                    out,
+                    channels,
+                    from,
+                    target,
+                    [GAIN_GLIDE, PITCH_GLIDE],
+                    rate,
+                ));
+                continue;
+            }
+            *played = Some(target);
+            let inaudible = if channels >= 2 {
+                left == 0.0 && right == 0.0
+            } else {
+                gain == 0.0
+            };
+            if inaudible {
+                advance_inaudible(position, state, *looping, frames, buffer_frames, step);
+                continue;
+            }
+            mix_channel(
                 position,
                 state,
                 *looping,
@@ -1941,37 +2034,46 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
                 frames,
                 out,
                 channels,
-                from,
-                target,
-                [GAIN_GLIDE, PITCH_GLIDE],
-                rate,
-            ));
-            continue;
-        }
-        *played = Some(target);
-        let inaudible = if channels >= 2 {
-            left == 0.0 && right == 0.0
+                left,
+                right,
+                gain,
+                step,
+            );
         } else {
-            gain == 0.0
-        };
-        if inaudible {
-            advance_inaudible(position, state, *looping, frames, buffer_frames, step);
-            continue;
+            let mut fx_buf = fx.begin_block(*effects, callback_frames, rate);
+            let mut send_slices = mixer.reverbs.slices(*owner, &fx_buf, buffer_frames);
+            let src = fx::FxMixSource {
+                position,
+                state,
+                looping: *looping,
+                samples,
+                source_channels,
+                frames,
+            };
+            let dest = fx::FxMixDest {
+                out,
+                channels,
+                reverb_sends: &mut send_slices,
+            };
+            if from != target {
+                *played = Some(fx::mix_fx_gliding(
+                    src,
+                    dest,
+                    fx::FxGlide {
+                        from,
+                        to: target,
+                        glide: [GAIN_GLIDE, PITCH_GLIDE],
+                        rate,
+                    },
+                    fx,
+                    &mut fx_buf,
+                ));
+            } else {
+                *played = Some(target);
+                fx::mix_fx_channel(src, dest, [left, right, gain], step, fx, &mut fx_buf);
+            }
+            fx.finish_block(fx_buf, last);
         }
-        mix_channel(
-            position,
-            state,
-            *looping,
-            samples,
-            source_channels,
-            frames,
-            out,
-            channels,
-            left,
-            right,
-            gain,
-            step,
-        );
     }
     let mut released = std::mem::take(&mut mixer.released);
     released.retain_mut(|r| {
@@ -1986,6 +2088,49 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
             gains: [0.0; 3],
             step: r.played.step,
         };
+        if let Some((effects, ref mut voice_fx)) = r.fx {
+            let mut fx_buf = voice_fx.begin_block(effects, callback_frames, rate);
+            let mut send_slices = mixer.reverbs.slices(r.owner, &fx_buf, buffer_frames);
+            r.played = fx::mix_fx_gliding(
+                fx::FxMixSource {
+                    position: &mut r.position,
+                    state: &mut state,
+                    looping: r.looping,
+                    samples: &r.samples,
+                    source_channels: r.source_channels,
+                    frames,
+                },
+                fx::FxMixDest {
+                    out,
+                    channels,
+                    reverb_sends: &mut send_slices,
+                },
+                fx::FxGlide {
+                    from: r.played,
+                    to: silence,
+                    glide: [RELEASE_GLIDE, PITCH_GLIDE],
+                    rate,
+                },
+                voice_fx,
+                &mut fx_buf,
+            );
+            voice_fx.finish_block(fx_buf, last);
+            return state == State::Playing && r.played != silence;
+        }
+        if let Some((bank, voice)) = bank.zip(r.binaural.as_deref_mut()) {
+            r.played = voice.mix(
+                bank,
+                &mut r.position,
+                &mut state,
+                r.looping,
+                &r.samples,
+                out,
+                r.played,
+                silence,
+                RELEASE_GLIDE,
+            );
+            return state == State::Playing && (r.played != silence || voice.ringing());
+        }
         r.played = mix_gliding(
             &mut r.position,
             &mut state,
@@ -2003,6 +2148,25 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         state == State::Playing && r.played != silence
     });
     mixer.released = released;
+    let reverb_out: &mut [f32] = if muffling { &mut bus } else { data };
+    mixer.reverbs.run(buffer_frames, reverb_out, channels, rate);
+    // Client mod audio streams (`ClientHost::open_audio_stream`): mix into the muffled bus when
+    // muffling is active so `muffle_sounds` covers streams as well.
+    if !mixer.mod_streams.is_empty() {
+        let mix_ctx = streams::StreamMixCtx {
+            channels,
+            output_rate: rate,
+            category_gains: &mixer.stream_category_gains,
+            mod_gain: horizon_hooks::sound::mod_audio_gain(),
+            listener: listener_pos,
+        };
+        let out = if muffling { &mut bus } else { &mut *data };
+        for voice in &mut mixer.mod_streams {
+            voice.mix(out, &mix_ctx, &mut primary_basis, || {
+                basis(listener_yaw, listener_pitch)
+            });
+        }
+    }
     if muffling {
         mixer.muffle.apply(&bus, data, channels, rate);
     } else {
@@ -2011,86 +2175,11 @@ fn mix(mixer: &mut Mixer, data: &mut [f32], channels: usize, rate: u32) {
         mixer.muffle.stages = [[0.0; 2]; 2];
     }
     mixer.muffle.bus = bus;
-    // A mod's audio (`push_voice`): every source at once, each playing its own chunks in order;
-    // a chunk that ends mid-buffer hands the rest of the buffer to the next one.
-    if !mixer.mod_audio.is_empty() {
-        let (forward, up, right) =
-            *primary_basis.get_or_insert_with(|| basis(listener_yaw, listener_pitch));
-        let listener = listener_pos;
-        let frames = data.len() / channels;
-        for source in &mut mixer.mod_audio {
-            let ModAudioSource { chunks, played, .. } = source;
-            let mut f = 0;
-            while f < frames {
-                let Some(chunk) = chunks.front() else {
-                    break;
-                };
-                let len = chunk.samples.len();
-                let [left, right_gain, gain] = match chunk.at {
-                    Some(at) => {
-                        let d = [
-                            at[0] - listener[0],
-                            at[1] - listener[1],
-                            at[2] - listener[2],
-                        ];
-                        let gain = distance_gain(Some(MOD_AUDIO_RANGE), dot(d, d).sqrt());
-                        let [l, r] = stereo_gains(dot(d, right), dot(d, up), dot(d, forward));
-                        [l * gain, r * gain, gain]
-                    }
-                    None => [1.0; 3],
-                };
-                let step = f64::from(chunk.rate) / f64::from(rate);
-                while f < frames && (*played as usize) < len {
-                    let i = *played as usize;
-                    let t = (*played - i as f64) as f32;
-                    let next = chunk
-                        .samples
-                        .get(i + 1)
-                        .copied()
-                        .unwrap_or(chunk.samples[i]);
-                    let s = chunk.samples[i] * (1.0 - t) + next * t;
-                    let frame = &mut data[f * channels..(f + 1) * channels];
-                    if channels >= 2 {
-                        frame[0] += s * left;
-                        frame[1] += s * right_gain;
-                    } else {
-                        frame[0] += s * gain;
-                    }
-                    *played += step;
-                    f += 1;
-                }
-                if *played as usize >= len {
-                    // The next chunk starts where this one's last step left off.
-                    *played -= len as f64;
-                    chunks.pop_front();
-                }
-            }
-        }
-        mixer.mod_audio.retain(|s| !s.chunks.is_empty());
-    }
-    // Limit the whole buffer together, preserving waveform and stereo balance
-    // instead of flattening each overloaded sample; release over 200 ms
-    // (OpenAL Soft's output limiter, `ALC_OUTPUT_LIMITER_SOFT`, releases
-    // over 0.2 s). Skip the scaling pass when no sample exceeds 1.0 and the
-    // limiter is already idle.
-    let peak = data.iter().fold(1.0f32, |peak, s| peak.max(s.abs()));
-    mixer.limiter_peak = mixer.limiter_peak.max(peak);
-    if mixer.limiter_peak > 1.0 {
-        let release = (-1.0 / (0.2 * rate as f32)).exp();
-        for frame in data.chunks_mut(channels) {
-            let gain = mixer.limiter_peak.recip();
-            for s in frame {
-                *s *= gain;
-            }
-            mixer.limiter_peak = (mixer.limiter_peak * release).max(peak);
-        }
-    }
 }
 /// Mixes a channel while its levels and speed glide from `from` to `to` (one-pole, time
 /// constants `glide` = `[levels, speed]` in seconds), as `mix_channel` mixes a settled one.
 /// Answers where it got to; a glide within `SETTLED` of its target arrives.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
 fn mix_gliding(
     position: &mut f64,
     state: &mut State,
@@ -2240,6 +2329,7 @@ impl OpenedOutput {
         }
         m.capture = None;
         retire_old_tap();
+        m.prepare_hrtf(self.output.channels.into(), self.output.sample_rate);
         m.device_name = self.output.device_name.clone();
         m.output = Some(self.output);
         m.stream_token = Some(self.token);
@@ -2508,14 +2598,27 @@ pub fn output_devices() -> Vec<String> {
 
 impl Audio {
     pub fn new(root: &ResourceSource) -> Self {
-        Self::with_device(root, "")
+        Self::with_device(root, "", false)
     }
-    pub fn with_device(root: &ResourceSource, device_name: &str) -> Self {
-        Self::with_output(root, true, device_name)
+    pub fn with_device(root: &ResourceSource, device_name: &str, directional: bool) -> Self {
+        Self::with_output(root, true, device_name, directional)
     }
     /// No output device: the dedicated server.
     pub fn silent(root: &ResourceSource) -> Self {
-        Self::with_output(root, false, "")
+        Self::with_output(root, false, "", false)
+    }
+    /// `Options.directionalAudio`: the primary player owns the shared stereo output.
+    pub fn set_directional_audio(&mut self, enabled: bool) {
+        if self.backend.owner == 0
+            && let Ok(mut mixer) = self.backend.mixer.lock()
+            && mixer.hrtf.enabled != enabled
+        {
+            mixer.hrtf.enabled = enabled;
+            if let Some(output) = &mixer.output {
+                let (channels, rate) = (output.channels, output.sample_rate);
+                mixer.prepare_hrtf(channels.into(), rate);
+            }
+        }
     }
     /// The output device asked for (`soundDevice`), empty for the system's default; the
     /// default plays when that one can't be opened, as in vanilla.
@@ -2532,7 +2635,13 @@ impl Audio {
         self.engine.set_loop_context(context);
         self.engine.notify_loaded();
     }
-    fn with_output(root: &ResourceSource, output: bool, target_device: &str) -> Self {
+    /// `SoundEngine.loadLibrary`: load the registry and configure the chosen output.
+    fn with_output(
+        root: &ResourceSource,
+        output: bool,
+        target_device: &str,
+        directional: bool,
+    ) -> Self {
         let registry = SoundRegistry::load(root);
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
@@ -2541,7 +2650,9 @@ impl Audio {
                  launcher (or run horizon-prepare sounds)"
             );
         }
-        let mixer = Arc::new(Mutex::new(Mixer::default()));
+        let mut mixer = Mixer::default();
+        mixer.hrtf.enabled = directional;
+        let mixer = Arc::new(Mutex::new(mixer));
         let opened = if output {
             Self::open_output(mixer.clone(), target_device)
         } else {
@@ -2601,6 +2712,9 @@ impl Audio {
             preview: Default::default(),
             muffle: None,
             muffle_release_pending: false,
+            mod_streams: Arc::new(Mutex::new(streams::StreamPool::new(live))),
+            has_mod_streams: Arc::default(),
+            stream_category_gains: [1.0; 11],
             #[cfg(feature = "audio")]
             default_seen: if live { default_output_name() } else { None },
             #[cfg(feature = "audio")]
@@ -2751,6 +2865,10 @@ impl Audio {
         self.device_name = name.to_owned();
         self.backend.live = true;
         self.engine.loaded = true;
+        self.mod_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_output_restored();
         self.engine.notify_loaded();
         Ok(())
     }
@@ -2865,6 +2983,9 @@ impl Audio {
             preview: Default::default(),
             muffle: None,
             muffle_release_pending: false,
+            mod_streams: self.mod_streams.clone(),
+            has_mod_streams: self.has_mod_streams.clone(),
+            stream_category_gains: self.stream_category_gains,
             // The device belongs to the first player's output, which looks after it.
             #[cfg(feature = "audio")]
             default_seen: self.default_seen.clone(),
@@ -2887,6 +3008,16 @@ impl Audio {
         let mut volumes = [self.master; 11];
         for (i, v) in volumes.iter_mut().enumerate().skip(1) {
             *v = crate::settings::source_volume(i);
+        }
+        let mut effective = [self.master; 11];
+        for i in 1..11 {
+            effective[i] = self.master * volumes[i];
+        }
+        if self.stream_category_gains != effective {
+            self.stream_category_gains = effective;
+            if let Ok(mut m) = self.backend.mixer.lock() {
+                m.stream_category_gains = effective;
+            }
         }
         for source in 0..11 {
             if self.engine.source_volumes[source] != volumes[source] {
@@ -3024,14 +3155,30 @@ impl Audio {
                     log::info!("Horizon: the audio output is back");
                 }
                 self.reopen = Reopen::default();
+                self.mod_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_output_restored();
                 true
             }
             Err(e) if self.reopen.failed(retrying) => {
                 log::warn!("Horizon: could not reopen the audio output ({e}); trying again soon");
+                self.mod_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_output_lost(&self.backend.mixer);
+                self.has_mod_streams
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 false
             }
             Err(e) => {
                 log::warn!("Horizon: could not reopen the audio output ({e}); it stays off");
+                self.mod_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_output_lost(&self.backend.mixer);
+                self.has_mod_streams
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 false
             }
         }
@@ -3120,6 +3267,15 @@ impl Audio {
         self.poll_capture();
         if !self.backend.mod_pcm.is_empty() {
             self.forget_mod_pcm();
+        }
+        if self
+            .has_mod_streams
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut pool = self.mod_streams.lock().unwrap_or_else(|e| e.into_inner());
+            pool.reap_stopped(&self.backend.mixer);
+            self.has_mod_streams
+                .store(!pool.is_empty(), std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(feature = "audio")]
         if self.backend.owner == 0 {
@@ -3278,6 +3434,9 @@ impl Audio {
     /// `SoundManager.stop()`: every sound.
     pub fn stop_all(&mut self) {
         self.engine.stop_all(&mut self.backend);
+        if let Ok(mut mixer) = self.backend.mixer.lock() {
+            mixer.discard_tails(self.backend.owner);
+        }
     }
     /// `SoundManager.reload` (resource packs changed): stop every sound, then
     /// read sound events and sound files from the new resource root.
@@ -3458,7 +3617,6 @@ impl Audio {
             stream: false,
             preload: false,
             attenuation_distance: 16,
-            sentinel: crate::sound_events::Sentinel::None,
         });
         instance.chosen = true;
         let id = if after == 0 {
@@ -3752,6 +3910,7 @@ impl Audio {
     /// Mixes one buffer of audio into `data` (channels: 1 or 2, rate in Hz).
     pub fn mix_buffer(&mut self, data: &mut [f32], channels: usize, rate: u32) {
         if let Ok(mut m) = self.backend.mixer.lock() {
+            m.prepare_hrtf(channels, rate);
             mix(&mut m, data, channels, rate);
         }
     }
@@ -3802,5 +3961,7 @@ impl Sounds for Audio {
     }
 }
 
+#[cfg(test)]
+mod fx_tests;
 #[cfg(test)]
 mod tests;

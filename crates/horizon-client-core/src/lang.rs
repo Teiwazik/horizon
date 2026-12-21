@@ -149,271 +149,28 @@ impl ResourceSource for Bundled {
             .strip_prefix("assets/horizon/lang/")?
             .strip_suffix(".json")?;
         let (file, swiss) = bundled_code(code);
-        let path = format!("assets/horizon/lang/{file}.json");
-        let body = match path.as_str() {
-            "assets/horizon/lang/en_us.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/en_us.json")
-            }
-            "assets/horizon/lang/zh_cn.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/zh_cn.json")
-            }
-            "assets/horizon/lang/ru_ru.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ru_ru.json")
-            }
-            "assets/horizon/lang/pl_pl.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/pl_pl.json")
-            }
-            "assets/horizon/lang/uk_ua.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/uk_ua.json")
-            }
-            "assets/horizon/lang/hi_in.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/hi_in.json")
-            }
-            "assets/horizon/lang/id_id.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/id_id.json")
-            }
-            "assets/horizon/lang/tr_tr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/tr_tr.json")
-            }
-            "assets/horizon/lang/ko_kr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ko_kr.json")
-            }
-            "assets/horizon/lang/hr_hr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/hr_hr.json")
-            }
-            "assets/horizon/lang/pt_pt.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/pt_pt.json")
-            }
-            "assets/horizon/lang/ur_pk.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ur_pk.json")
-            }
-            "assets/horizon/lang/fa_ir.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fa_ir.json")
-            }
-            "assets/horizon/lang/he_il.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/he_il.json")
-            }
-            "assets/horizon/lang/hu_hu.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/hu_hu.json")
-            }
-            "assets/horizon/lang/ro_ro.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ro_ro.json")
-            }
-            "assets/horizon/lang/da_dk.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/da_dk.json")
-            }
-            "assets/horizon/lang/fi_fi.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fi_fi.json")
-            }
-            "assets/horizon/lang/no_no.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/no_no.json")
-            }
-            "assets/horizon/lang/bg_bg.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/bg_bg.json")
-            }
-            "assets/horizon/lang/sk_sk.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sk_sk.json")
-            }
-            "assets/horizon/lang/lt_lt.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/lt_lt.json")
-            }
-            "assets/horizon/lang/it_it.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/it_it.json")
-            }
-            "assets/horizon/lang/nl_nl.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/nl_nl.json")
-            }
-            "assets/horizon/lang/vi_vn.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/vi_vn.json")
-            }
-            "assets/horizon/lang/th_th.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/th_th.json")
-            }
-            "assets/horizon/lang/ja_jp.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ja_jp.json")
-            }
-            "assets/horizon/lang/ar_sa.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ar_sa.json")
-            }
-            "assets/horizon/lang/pt_br.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/pt_br.json")
-            }
-            "assets/horizon/lang/cs_cz.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/cs_cz.json")
-            }
-            "assets/horizon/lang/sv_se.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sv_se.json")
-            }
-            "assets/horizon/lang/el_gr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/el_gr.json")
-            }
-            "assets/horizon/lang/ca_es.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ca_es.json")
-            }
-            "assets/horizon/lang/et_ee.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/et_ee.json")
-            }
-            "assets/horizon/lang/lv_lv.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/lv_lv.json")
-            }
-            "assets/horizon/lang/sl_si.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sl_si.json")
-            }
-            "assets/horizon/lang/sr_cs.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sr_cs.json")
-            }
-            "assets/horizon/lang/is_is.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/is_is.json")
-            }
-            "assets/horizon/lang/af_za.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/af_za.json")
-            }
-            "assets/horizon/lang/ms_my.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ms_my.json")
-            }
-            "assets/horizon/lang/be_by.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/be_by.json")
-            }
-            "assets/horizon/lang/sr_sp.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sr_sp.json")
-            }
-            "assets/horizon/lang/az_az.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/az_az.json")
-            }
-            "assets/horizon/lang/uz_uz.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/uz_uz.json")
-            }
-            "assets/horizon/lang/kk_kz.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/kk_kz.json")
-            }
-            "assets/horizon/lang/ka_ge.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ka_ge.json")
-            }
-            "assets/horizon/lang/hy_am.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/hy_am.json")
-            }
-            "assets/horizon/lang/bs_ba.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/bs_ba.json")
-            }
-            "assets/horizon/lang/mk_mk.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/mk_mk.json")
-            }
-            "assets/horizon/lang/sq_al.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sq_al.json")
-            }
-            "assets/horizon/lang/cy_gb.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/cy_gb.json")
-            }
-            "assets/horizon/lang/ga_ie.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ga_ie.json")
-            }
-            "assets/horizon/lang/eu_es.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/eu_es.json")
-            }
-            "assets/horizon/lang/gl_es.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/gl_es.json")
-            }
-            "assets/horizon/lang/fil_ph.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fil_ph.json")
-            }
-            "assets/horizon/lang/ta_in.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ta_in.json")
-            }
-            "assets/horizon/lang/mn_mn.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/mn_mn.json")
-            }
-            "assets/horizon/lang/lo_la.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/lo_la.json")
-            }
-            "assets/horizon/lang/so_so.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/so_so.json")
-            }
-            "assets/horizon/lang/fy_nl.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fy_nl.json")
-            }
-            "assets/horizon/lang/gd_gb.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/gd_gb.json")
-            }
-            "assets/horizon/lang/lb_lu.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/lb_lu.json")
-            }
-            "assets/horizon/lang/ky_kg.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ky_kg.json")
-            }
-            "assets/horizon/lang/kn_in.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/kn_in.json")
-            }
-            "assets/horizon/lang/mt_mt.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/mt_mt.json")
-            }
-            "assets/horizon/lang/eo_uy.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/eo_uy.json")
-            }
-            "assets/horizon/lang/haw_us.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/haw_us.json")
-            }
-            "assets/horizon/lang/ig_ng.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ig_ng.json")
-            }
-            "assets/horizon/lang/la_la.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/la_la.json")
-            }
-            "assets/horizon/lang/tt_ru.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/tt_ru.json")
-            }
-            "assets/horizon/lang/yi_de.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/yi_de.json")
-            }
-            "assets/horizon/lang/yo_ng.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/yo_ng.json")
-            }
-            "assets/horizon/lang/ba_ru.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/ba_ru.json")
-            }
-            "assets/horizon/lang/br_fr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/br_fr.json")
-            }
-            "assets/horizon/lang/cv_cu.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/cv_cu.json")
-            }
-            "assets/horizon/lang/fo_fo.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fo_fo.json")
-            }
-            "assets/horizon/lang/fur_it.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fur_it.json")
-            }
-            "assets/horizon/lang/li_li.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/li_li.json")
-            }
-            "assets/horizon/lang/lmo.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/lmo.json")
-            }
-            "assets/horizon/lang/oc_fr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/oc_fr.json")
-            }
-            "assets/horizon/lang/sah_sah.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/sah_sah.json")
-            }
-            "assets/horizon/lang/se_no.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/se_no.json")
-            }
-            "assets/horizon/lang/szl.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/szl.json")
-            }
-            "assets/horizon/lang/vec_it.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/vec_it.json")
-            }
-            "assets/horizon/lang/de_de.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/de_de.json")
-            }
-            "assets/horizon/lang/fr_fr.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/fr_fr.json")
-            }
-            "assets/horizon/lang/es_es.json" => {
-                include_str!("../../horizon-client/assets/horizon/lang/es_es.json")
-            }
-            _ => return None,
-        };
+        macro_rules! bundled {
+            ($($code:literal),+ $(,)?) => {
+                match file {
+                    $($code => include_str!(concat!(
+                        "../../horizon-client/assets/horizon/lang/", $code, ".json"
+                    )),)+
+                    _ => return None,
+                }
+            };
+        }
+        let body = bundled!(
+            "af_za", "ar_sa", "az_az", "ba_ru", "be_by", "bg_bg", "br_fr", "bs_ba", "ca_es",
+            "cs_cz", "cv_cu", "cy_gb", "da_dk", "de_de", "el_gr", "en_us", "eo_uy", "es_es",
+            "et_ee", "eu_es", "fa_ir", "fi_fi", "fil_ph", "fo_fo", "fr_fr", "fur_it", "fy_nl",
+            "ga_ie", "gd_gb", "gl_es", "haw_us", "he_il", "hi_in", "hr_hr", "hu_hu", "hy_am",
+            "id_id", "ig_ng", "is_is", "it_it", "ja_jp", "ka_ge", "kk_kz", "kn_in", "ko_kr",
+            "ky_kg", "la_la", "lb_lu", "li_li", "lmo", "lo_la", "lt_lt", "lv_lv", "mk_mk", "mn_mn",
+            "ms_my", "mt_mt", "nl_nl", "no_no", "oc_fr", "pl_pl", "pt_br", "pt_pt", "ro_ro",
+            "ru_ru", "sah_sah", "se_no", "sk_sk", "sl_si", "so_so", "sq_al", "sr_cs", "sr_sp",
+            "sv_se", "szl", "ta_in", "th_th", "tr_tr", "tt_ru", "uk_ua", "ur_pk", "uz_uz",
+            "vec_it", "vi_vn", "yi_de", "yo_ng", "zh_cn",
+        );
         if swiss {
             return Some(body.replace('ß', "ss").into_bytes());
         }
@@ -512,6 +269,20 @@ pub fn read_lang_file(bytes: &[u8], map: &mut HashMap<String, String>) {
     }
 }
 
+/// Merge `lang/<code>.json` layers in priority order (bottom first) through [`read_lang_file`],
+/// returning a strict JSON object with the merged key-value pairs.
+pub fn merge_lang_file(layers: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let mut strings = HashMap::new();
+    for layer in layers {
+        read_lang_file(layer, &mut strings);
+    }
+    let map: serde_json::Map<String, serde_json::Value> = strings
+        .into_iter()
+        .map(|(k, v)| (k, serde_json::Value::String(v)))
+        .collect();
+    serde_json::to_vec(&serde_json::Value::Object(map)).ok()
+}
+
 /// `Language.UNSUPPORTED_FORMAT_PATTERN` (`%(\d+\$)?[\d.]*[df]`) replaced with `%$1s`, which
 /// `Language.loadFromJson` runs on every value it loads: the game's text formatter only takes
 /// `%s`, so a lang file's `%d`, `%5d`, `%.2f` become `%s` and `%1$d` becomes `%1$s`. Matches
@@ -582,6 +353,10 @@ impl Language {
     pub fn load(sources: &[&dyn ResourceSource], code: &str) -> Self {
         let crate_files = CRATE_FILES.get().copied().unwrap_or_default();
         Self::load_with(sources, code, crate_files)
+    }
+    /// English (`en_us`) strings from `sources`, loaded with the same rules as [`Self::load`].
+    pub fn english(sources: &[&dyn ResourceSource]) -> HashMap<String, String> {
+        Self::load(sources, DEFAULT).map
     }
 
     /// [`Language::load`] with these crates' lang files.
@@ -959,6 +734,26 @@ pub fn scoped<R>(language: Language, f: impl FnOnce() -> R) -> (R, Vec<String>) 
             .map(|s| std::mem::take(&mut s.missed))
     });
     (result, missed.unwrap_or_default())
+}
+
+/// Run `f` with a shared language active on this thread, without cloning its table.
+pub fn scoped_arc<R>(language: Arc<Language>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Scope>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPE.with(|s| *s.borrow_mut() = self.0.take());
+            scope_changed();
+        }
+    }
+    let outer = SCOPE.with(|s| {
+        s.borrow_mut().replace(Scope {
+            language,
+            missed: Vec::new(),
+        })
+    });
+    let _restore = Restore(outer);
+    scope_changed();
+    f()
 }
 /// `key` was asked for in a `scoped` language that has no text for it.
 fn missed(key: &str) {
@@ -1961,132 +1756,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod shared_source_tests {
-    use super::*;
-    #[test]
-    fn selected_language_and_english_fallback_read_resolved_resources() {
-        use horizon_assets::resource_source::{Resource, ResourceSource};
-        let source = ResourceSource::indexed(std::collections::BTreeMap::from([
-            (
-                "assets/reader/lang/en_us.json".into(),
-                Resource::bytes(
-                    br#"{"reader.hello":"Hello","reader.only":"English fallback"}"#.to_vec(),
-                ),
-            ),
-            (
-                "assets/reader/lang/fr_fr.json".into(),
-                Resource::bytes(br#"{"reader.hello":"Bonjour"}"#.to_vec()),
-            ),
-            (
-                "assets/mod_fixture/lang/fr_fr.json".into(),
-                Resource::bytes(br#"{"mod_fixture.menu":"Mod layer"}"#.to_vec()),
-            ),
-        ]));
-        let language = Language::load(&[&source], "fr_fr");
-        assert_eq!(language.map["reader.hello"], "Bonjour");
-        assert_eq!(language.map["reader.only"], "English fallback");
-        assert_eq!(language.map["mod_fixture.menu"], "Mod layer");
-    }
-
-    #[test]
-    fn mod_entries_lie_over_the_packs_and_come_off_again() {
-        struct Cleanup;
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                clear_mod_entries("mod_a");
-                clear_mod_entries("mod_b");
-            }
-        }
-        let _cleanup = Cleanup;
-        let _isolated = isolate_publication(Language::of("en_us", []));
-
-        // Publish an English pack language first.
-        set(Language::of(
-            "en_us",
-            [
-                ("pack.shared".into(), "Pack EN".into()),
-                ("pack.only".into(), "Untouched EN".into()),
-            ],
-        ));
-        assert_eq!(get("pack.shared"), "Pack EN");
-        assert!(!has("mod.only"));
-
-        // Mod A overlays a pack key and adds a new key in en_us + fr_fr.
-        let gen_before = generation();
-        set_mod_entries(
-            "mod_a",
-            "en_us",
-            &[
-                ("pack.shared".into(), "Mod A EN".into()),
-                ("mod.only".into(), "Mod A Only EN".into()),
-                ("mod.fallback".into(), "Fallback EN".into()),
-            ],
-        );
-        assert!(generation() > gen_before);
-        assert_eq!(get("pack.shared"), "Mod A EN");
-        assert_eq!(get("pack.only"), "Untouched EN");
-        assert!(has("mod.only"));
-        assert_eq!(get("mod.only"), "Mod A Only EN");
-
-        set_mod_entries(
-            "mod_a",
-            "fr_fr",
-            &[
-                ("pack.shared".into(), "Mod A FR".into()),
-                ("mod.only".into(), "Mod A Only FR".into()),
-            ],
-        );
-        // Active language is still en_us, so fr_fr doesn't override it.
-        assert_eq!(get("pack.shared"), "Mod A EN");
-
-        // Mod B sorts after Mod A, so its en_us entry wins over Mod A's en_us entry.
-        set_mod_entries(
-            "mod_b",
-            "en_us",
-            &[("pack.shared".into(), "Mod B EN".into())],
-        );
-        assert_eq!(get("pack.shared"), "Mod B EN");
-
-        // Resource reload (re-publishing en_us) preserves mod overlays.
-        set(Language::of(
-            "en_us",
-            [
-                ("pack.shared".into(), "Pack EN Reloaded".into()),
-                ("pack.only".into(), "Untouched EN".into()),
-            ],
-        ));
-        assert_eq!(get("pack.shared"), "Mod B EN");
-        assert_eq!(get("mod.only"), "Mod A Only EN");
-
-        // Language switch to fr_fr applies en_us fallback, then fr_fr on top.
-        set(Language::of(
-            "fr_fr",
-            [("pack.shared".into(), "Pack FR".into())],
-        ));
-        assert_eq!(get("pack.shared"), "Mod A FR");
-        assert_eq!(get("mod.only"), "Mod A Only FR");
-        assert_eq!(get("mod.fallback"), "Fallback EN");
-
-        // Passing an empty list drops Mod A's fr_fr entries; en_us fallback takes over.
-        set_mod_entries("mod_a", "fr_fr", &[]);
-        assert_eq!(get("pack.shared"), "Mod B EN");
-        assert_eq!(get("mod.only"), "Mod A Only EN");
-
-        // Language switch back to en_us still has Mod A and Mod B.
-        set(Language::of(
-            "en_us",
-            [("pack.shared".into(), "Pack EN Reloaded".into())],
-        ));
-        assert_eq!(get("pack.shared"), "Mod B EN");
-
-        // Clearing Mod B restores Mod A's value.
-        clear_mod_entries("mod_b");
-        assert_eq!(get("pack.shared"), "Mod A EN");
-
-        // Clearing Mod A restores the pack value and removes mod-only keys.
-        clear_mod_entries("mod_a");
-        assert_eq!(get("pack.shared"), "Pack EN Reloaded");
-        assert!(!has("mod.only"));
-        assert_eq!(get("mod.only"), "mod.only");
-    }
-}
+#[path = "lang_tests.rs"]
+mod shared_source_tests;

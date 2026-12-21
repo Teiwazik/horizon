@@ -31,7 +31,7 @@ impl Aabb {
             && self.lo.z < o.hi.z && self.hi.z > o.lo.z
     }
 }
-struct ExperienceOrb { join: u32, id: u32, x: f64, value: i32, count: u32, age: u32, ticks: u32 }
+struct ExperienceOrb { join: u32, id: u32, x: f64, value: i32, count: u32, age: i32, ticks: u32 }
 impl ExperienceOrb {
     fn bounds(&self) -> Aabb {
         Aabb::new(Vec3::new(self.x - 0.25, 0.0, -0.25), Vec3::new(self.x + 0.25, 0.5, 0.25))
@@ -45,9 +45,22 @@ trait Locate { fn locate(&self, join: u32) -> Option<usize>; }
 impl Locate for Vec<ExperienceOrb> {
     fn locate(&self, join: u32) -> Option<usize> { self.iter().position(|o| o.join == join) }
 }
+struct OrbGrid;
+impl OrbGrid {
+    fn ensure(&mut self, _: u64, _: &[ExperienceOrb]) {}
+    fn collect_near_ordered(&self, area: Aabb, orbs: &[ExperienceOrb], out: &mut Vec<(usize, u32)>) {
+        out.extend(
+            orbs.iter()
+                .enumerate()
+                .filter(|(_, o)| o.bounds().intersects(area))
+                .map(|(i, o)| (i, o.join)),
+        );
+    }
+}
 struct Dim;
 impl Dim { fn id(&self) -> &'static str { "minecraft:overworld" } }
 struct Game { orbs: Vec<ExperienceOrb>, remote: Option<()>, dim: Dim, added: Vec<u32>,
+              ticks: u64, orb_grid: OrbGrid,
               flip: bool, cancel: bool, asked: Vec<(u32, u32, i32, i32)>, merged: Vec<(u32, u32)>,
               // What a mod's merge hook writes with set_experience_orb: into's value and count,
               // and a change to the source's value that makes the decision stale.
@@ -82,7 +95,8 @@ fn orb(id: u32, x: f64, value: i32, ticks: u32) -> ExperienceOrb {
     ExperienceOrb { join: id, id, x, value, count: 1, age: 10, ticks }
 }
 fn game(orbs: Vec<ExperienceOrb>, flip: bool, cancel: bool) -> Game {
-    Game { orbs, remote: None, dim: Dim, added: vec![], flip, cancel, asked: vec![], merged: vec![],
+    Game { orbs, remote: None, dim: Dim, added: vec![], ticks: 0, orb_grid: OrbGrid,
+           flip, cancel, asked: vec![], merged: vec![],
            write: None, stale: false, seen: vec![] }
 }
 fn counted(id: u32, x: f64, value: i32, count: u32) -> ExperienceOrb {
@@ -114,6 +128,25 @@ fn a_merge_hook_write_is_the_merged_orb() {
     g.award_orb([0.0, 0.0, 0.0], 5, 1);
     assert_eq!((g.orbs[0].value, g.orbs[0].count, g.orbs[0].age), (3, 2, 10));
     assert_eq!((g.orbs.len(), g.added.clone()), (1, vec![5]));
+}
+#[test]
+fn a_negative_age_is_kept_on_scan_and_reset_only_on_a_successful_award() {
+    for (into, from) in [(-1000, 10), (10, -1000)] {
+        let mut g = game(vec![orb(1, 0.0, 3, 0), orb(41, 0.2, 3, 0)], false, false);
+        g.orbs[0].age = into;
+        g.orbs[1].age = from;
+        g.merge_orb(0);
+        assert_eq!((g.orbs.len(), g.orbs[0].count, g.orbs[0].age), (1, 2, -1000));
+    }
+    let mut g = game(vec![orb(41, 0.0, 3, 0)], false, true);
+    g.orbs[0].age = -1000;
+    g.award_orb([0.0, 0.0, 0.0], 3, 1);
+    assert_eq!((g.orbs[0].count, g.orbs[0].age), (1, -1000));
+    assert_eq!(g.added, [3]);
+    g.cancel = false;
+    g.award_orb([0.0, 0.0, 0.0], 3, 1);
+    assert_eq!((g.orbs[0].count, g.orbs[0].age), (2, 0));
+    assert_eq!(g.added, [3]);
 }
 #[test]
 fn a_spawning_merge_tells_the_hook_the_signed_value() {

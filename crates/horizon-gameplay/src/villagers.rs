@@ -6,9 +6,12 @@ use horizon_client::{
     entities::ItemEntity,
     gossip::{self, GossipType},
     items::{ItemStack, Items},
-    mobs::{Mob, Species, spawning, villager, villager_brain},
+    mobs::{Mob, Species, Who, villager, villager_brain, villager_types::VillagerType},
 };
-use horizon_core::{geometry::Vec3, position::BlockPos};
+use horizon_core::{
+    geometry::{Aabb, Vec3},
+    position::BlockPos,
+};
 
 fn block_of(p: Vec3) -> [i32; 3] {
     [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
@@ -176,11 +179,36 @@ pub fn try_spawn_iron_golem<L: VillagerLevel + ?Sized>(l: &mut L, start: [i32; 3
     };
     let id = l.parts().next_entity + 1;
     let mut random = l.parts().world.random.clone();
-    let golem = villager::summon_golem(&l.mob_world(), start, &mut random, |random, at, yaw| {
-        let mut m = Mob::new(id, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
-    });
+    // `LevelReader.isUnobstructed`'s population, gathered once for the search
+    // (attempts span start ±8 across and start -6..=+6 up; the area here is a
+    // superset) instead of per attempt.
+    let area = Aabb::new(
+        Vec3::new(
+            f64::from(start[0] - 9),
+            f64::from(start[1] - 7),
+            f64::from(start[2] - 9),
+        ),
+        Vec3::new(
+            f64::from(start[0] + 10),
+            f64::from(start[1] + 10),
+            f64::from(start[2] + 10),
+        ),
+    );
+    let mut blockers = l.building_blocker_boxes();
+    blockers.retain(|b| b.intersects(area));
+    let golem = villager::summon_golem(
+        &l.mob_world(),
+        start,
+        &blockers,
+        kind.width as f32,
+        kind.height as f32,
+        &mut random,
+        |random, at, yaw| {
+            let mut m = Mob::new(id, kind.clone(), at, yaw);
+            villager::finalize_summoned_golem(&mut m, random);
+            m
+        },
+    );
     l.parts().world.random = random;
     let Some(golem) = golem else {
         return false;
@@ -204,7 +232,7 @@ pub fn villager_birth<L: VillagerLevel + ?Sized>(
     l: &mut L,
     parent: u32,
     partner: u32,
-    child: Option<([i32; 3], Option<u8>)>,
+    child: Option<([i32; 3], Option<u32>)>,
 ) {
     let (Some(ia), Some(ib)) = (l.villager_index(parent), l.villager_index(partner)) else {
         return;
@@ -212,7 +240,7 @@ pub fn villager_birth<L: VillagerLevel + ?Sized>(
     let p = l.parts();
     villager::ext_mut(&mut p.mobs[ib]).eat_and_digest(p.items);
     let from = p.mobs[ia].position;
-    let Some((bed, variant)) = child else {
+    let Some((bed, inherited_from)) = child else {
         // VillagerMakeLove: entity event 13 for the partner, then the parent.
         for i in [ib, ia] {
             let id = l.mobs()[i].id;
@@ -220,14 +248,12 @@ pub fn villager_birth<L: VillagerLevel + ?Sized>(
         }
         return;
     };
-    let variant = variant.unwrap_or_else(|| {
-        let facts = l.biome_facts(
-            from.x.floor() as i32,
-            from.y.floor() as i32,
-            from.z.floor() as i32,
-        );
-        spawning::villager_type(&facts)
-    });
+    // `Villager.getBreedOffspring`: resolve the biome at the initiating parent
+    // or copy the chosen parent's identity, not its vanilla fallback slot.
+    let variant = match inherited_from {
+        Some(id) => VillagerType::of(&p.mobs[if id == partner { ib } else { ia }]),
+        None => l.biome_villager_type(block_of(from)),
+    };
     l.parts().mobs[ib].extra.age = 6000;
     let Some(id) = l.spawn_mob_raw("minecraft:villager", [from.x, from.y, from.z], true) else {
         // `VillagerMakeLove.tryToGiveBirth` releases the child's bed when
@@ -245,7 +271,9 @@ pub fn villager_birth<L: VillagerLevel + ?Sized>(
 
 /// `NearestItemSensor.doTick` for the villagers whose sensor is due: the
 /// nearest dropped item within 32 blocks that `Villager.wantsToPickUp`
-/// accepts and the villager sees, or none.
+/// accepts and the villager sees, or none. The sensor stores the memory
+/// for every villager, as vanilla does; `GoToWantedItem.create` then gates
+/// targeting on `canPickUpLoot()`.
 pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     if l.dropped().is_empty() {
         let p = l.parts();
@@ -276,7 +304,15 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
     // Reuse the existing item-cell index only for large, spread-out item
     // sets with many due sensors. Small and clustered scenes retain the
     // original full scan without building an index.
-    let mut nearby = ItemAreas::worthwhile(l.dropped(), due.len()).then(ItemAreas::default);
+    let indexed = ItemAreas::worthwhile(l.dropped(), due.len());
+    // The level's retained cells, taken out for this pass (`mob_world` below
+    // borrows the level shared, so the scans cannot reach them through
+    // `parts`) and put back after: rebuilt from the items as they lie now.
+    let mut retained = indexed.then(|| {
+        let p = l.parts();
+        p.item_areas.invalidate();
+        std::mem::take(&mut *p.item_areas)
+    });
     let next_entity = l.parts().next_entity;
     let w = l.mob_world();
     let mut found = Vec::new();
@@ -287,7 +323,7 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
         let requested = villager::requested_items(m, &professions);
         let eye = Vec3::new(m.position.x, m.eye_y(), m.position.z);
         let mut best: Option<(f64, Vec3)> = None;
-        let mut scan = nearby
+        let mut scan = retained
             .as_mut()
             .map(|index| index.scan(l.dropped(), next_entity, area));
         let mut j = 0;
@@ -305,9 +341,14 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
                 continue;
             }
             let item = &e.stack.item;
-            let wants = villager::food_points(l.items(), item) > 0
-                || picks_up.as_ref().is_some_and(|t| t.contains(&**item))
-                || requested.iter().any(|key| key == &**item);
+            let wants = horizon_client::gameplay_knobs::villager_wants_item(
+                m,
+                l.items(),
+                item,
+                villager::food_points(l.items(), item) > 0
+                    || picks_up.as_ref().is_some_and(|t| t.contains(&**item))
+                    || requested.iter().any(|key| key == &**item),
+            );
             let fits = villager::ext(m).is_none_or(|x| x.can_add(&e.stack, l.item_max_stack(item)));
             // ItemEntity's eye height is 0.2125.
             let at = Vec3::new(
@@ -320,6 +361,9 @@ pub fn villager_item_sense<L: VillagerLevel + ?Sized>(l: &mut L) {
             }
         }
         found.push((i, best.map(|(_, p)| [p.x, p.y, p.z])));
+    }
+    if let Some(areas) = retained.take() {
+        *l.parts().item_areas = areas;
     }
     for (i, at) in found {
         villager_brain::set_wanted_item(&mut l.parts().mobs[i], at);
@@ -338,7 +382,8 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     // the items of the cells it meets as before, testing the cheap reach
     // first: a server's villagers and dropped items each run into the
     // hundreds or thousands.
-    let mut near_items = ItemAreas::default();
+    // The level's retained cells, rebuilt from the items as they lie now.
+    l.parts().item_areas.invalidate();
     for i in 0..l.mobs().len() {
         let p = l.parts();
         let m = &p.mobs[i];
@@ -354,8 +399,10 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             Vec3::new(pos.x - half, pos.y - 0.25, pos.z - half),
             Vec3::new(pos.x + half, pos.y + top, pos.z + half),
         );
-        let next_entity = l.parts().next_entity;
-        let mut scan = near_items.scan(l.dropped(), next_entity, reach);
+        let mut scan = {
+            let p = l.parts();
+            p.item_areas.scan(p.dropped, p.next_entity, reach)
+        };
         if scan.is_empty() {
             continue;
         }
@@ -376,9 +423,14 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                 continue;
             }
             let item = e.stack.item.clone();
-            let wants = villager::food_points(l.items(), &item) > 0
-                || picks_up.as_ref().is_some_and(|t| t.contains(&*item))
-                || requested.iter().any(|key| key == &*item);
+            let wants = horizon_client::gameplay_knobs::villager_wants_item(
+                &l.mobs()[i],
+                l.items(),
+                &item,
+                villager::food_points(l.items(), &item) > 0
+                    || picks_up.as_ref().is_some_and(|t| t.contains(&*item))
+                    || requested.iter().any(|key| key == &*item),
+            );
             if !wants {
                 j += 1;
                 continue;
@@ -409,37 +461,53 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     }
 }
 
-/// `Villager.setLastHurtByMob` and `ServerLevel.onReputationEvent`: a hit
-/// from a player counts against that player with the villager that was hit.
-pub fn villager_reputation_tick<L: VillagerLevel + ?Sized>(l: &mut L) {
-    let mut angry = Vec::new();
-    for i in 0..l.mobs().len() {
-        let m = &l.mobs()[i];
-        if m.species() != Species::Villager
-            || m.ai.last_hurt_by != Some(horizon_client::mobs::Who::Player)
-        {
-            continue;
-        }
-        let time = m.ai.last_hurt_by_time;
-        let alive = m.alive();
-        let at = m.id;
-        if villager::ext(m).is_some_and(|e| e.hurt_seen == time) {
-            continue;
-        }
-        let Some(uuid) = l.hurt_by_player_uuid(at) else {
-            continue;
-        };
-        let p = l.parts();
-        let e = villager::ext_mut(&mut p.mobs[i]);
-        e.hurt_seen = time;
+fn apply_hurt_gossip(villager_mob: &mut Mob, hits: &[(Who, [i32; 4])]) -> usize {
+    let alive = villager_mob.alive();
+    let e = villager::ext_mut(villager_mob);
+    let mut angry = 0;
+    for &(attacker, uuid) in hits {
         e.gossips.add(
             uuid,
             GossipType::MinorNegative,
             gossip::REPUTATION_CHANGE_PER_EVENT,
         );
-        if alive {
-            angry.push(at);
+        if alive && attacker == Who::Player {
+            angry += 1;
         }
+    }
+    angry
+}
+
+/// `Villager.setLastHurtByMob` and `ServerLevel.onReputationEvent`: each
+/// accepted hit counts against that hit's attacker with the villager that was
+/// hit, and player hits on a living villager emit the angry-villager event.
+pub fn villager_reputation_tick<L: VillagerLevel + ?Sized>(l: &mut L) {
+    let mut angry = Vec::new();
+    for i in 0..l.mobs().len() {
+        let m = &l.mobs()[i];
+        if m.species() != Species::Villager
+            || !villager::ext(m).is_some_and(|e| !e.pending_hurt_by.is_empty())
+        {
+            continue;
+        }
+        let at = m.id;
+        let pending =
+            std::mem::take(&mut villager::ext_mut(&mut l.parts().mobs[i]).pending_hurt_by);
+        let resolved: Vec<(Who, [i32; 4])> = pending
+            .into_iter()
+            .filter_map(|(attacker, stamped)| {
+                // A player hit stamped when it landed names its own attacker;
+                // only an unstamped one falls back to the victim's last
+                // remembered player credit.
+                let uuid = match attacker {
+                    Who::Player => stamped.or_else(|| l.hurt_by_uuid(at, attacker)),
+                    Who::Mob(_) => l.hurt_by_uuid(at, attacker),
+                };
+                uuid.map(|uuid| (attacker, uuid))
+            })
+            .collect();
+        let count = apply_hurt_gossip(&mut l.parts().mobs[i], &resolved);
+        angry.extend(std::iter::repeat_n(at, count));
     }
     // Villager.setLastHurtByMob: entity event 13.
     for id in angry {
@@ -525,8 +593,12 @@ pub fn kick_villager_out_of_bed<L: VillagerLevel + ?Sized>(l: &mut L, head: [i32
 
 /// `Villager.getBreedOffspring`: sets the child's type, clears its profession,
 /// marks its data finalized, and sets baby age and claimed bed.
-fn init_bred_child(child: &mut Mob, variant: u8, bed: [i32; 3]) {
-    child.extra.variant = variant;
+fn init_bred_child(
+    child: &mut Mob,
+    variant: horizon_client::mobs::villager_types::VillagerType,
+    bed: [i32; 3],
+) {
+    variant.apply(child);
     child.extra.profession = Default::default();
     child.extra.age = -24000;
     child.extra.bed = Some(bed);
@@ -536,15 +608,17 @@ fn init_bred_child(child: &mut Mob, variant: u8, bed: [i32; 3]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use horizon_client::mobs::{Anim, Brain, MobType, Part};
+    use horizon_client::{
+        health::TestLevel,
+        mobs::{Anim, Brain, Damage, DamageKind, MobType, Part},
+    };
     use std::sync::Arc;
 
-    #[test]
-    fn bred_villager_child_is_finalized() {
-        let kind = MobType {
+    fn test_mob_type(id: &str, species: Species) -> Arc<MobType> {
+        Arc::new(MobType {
             shadow: None,
-            id: "minecraft:villager".into(),
-            species: Species::Villager,
+            id: id.into(),
+            species,
             width: 0.6,
             height: 1.95,
             eye_height: 1.62,
@@ -560,6 +634,7 @@ mod tests {
             armor_toughness: 0.0,
             knockback_resistance: 0.0,
             jump_strength: 0.42,
+            spawn_reinforcements: 0.0,
             attributes: Arc::default(),
             item_stack_limits: Arc::default(),
             attribute_bounds: Default::default(),
@@ -590,12 +665,151 @@ mod tests {
             food: Arc::default(),
             tempt: Arc::default(),
             passenger_attachments: Vec::new(),
-        };
-        let mut child = Mob::new(1, Arc::new(kind), Vec3::ZERO, 0.0);
-        init_bred_child(&mut child, 2, [4, 64, 8]);
-        assert_eq!(child.extra.variant, 2);
+        })
+    }
+
+    #[test]
+    fn bred_villager_child_is_finalized() {
+        let mut child = Mob::new(
+            1,
+            test_mob_type("minecraft:villager", Species::Villager),
+            Vec3::ZERO,
+            0.0,
+        );
+        init_bred_child(
+            &mut child,
+            VillagerType::Custom("example:mars".into()),
+            [4, 64, 8],
+        );
+        assert_eq!(child.extra.variant, 0);
+        assert_eq!(child.extra.villager_type.as_deref(), Some("example:mars"));
         assert_eq!(child.extra.age, -24000);
         assert_eq!(child.extra.bed, Some([4, 64, 8]));
         assert!(villager::ext(&child).is_some_and(|e| e.data_finalized));
+    }
+
+    #[test]
+    fn villager_same_tick_player_and_mob_hits_both_add_gossip_and_only_player_angers() {
+        let mut villager_mob = Mob::new(
+            1,
+            test_mob_type("minecraft:villager", Species::Villager),
+            Vec3::new(0.5, 64.0, 0.5),
+            0.0,
+        );
+        villager_mob.age = 50;
+        let zombie = Mob::new(
+            2,
+            test_mob_type("minecraft:zombie", Species::Zombie),
+            Vec3::new(1.5, 64.0, 0.5),
+            0.0,
+        );
+        let player_uuid = [1, 2, 3, 4];
+        let other_player_uuid = [9, 10, 11, 12];
+        let zombie_uuid = [5, 6, 7, 8];
+
+        let mut test_level = TestLevel::new(0);
+        // Player hit (1.0), a stronger mob hit (3.0), a second player's hit
+        // (5.0), plus a no-anger hit (6.0) which must not queue gossip. Each
+        // player hit is stamped with its attacker's UUID as it lands, as the
+        // game does in `remember_mob_player_credit`.
+        assert!(villager_mob.damage(
+            &mut test_level.level(),
+            1.0,
+            Damage {
+                kind: DamageKind::PlayerAttack,
+                attacker: Some(Who::Player),
+                from: Some([1.5, 64.0, 0.5]),
+                attacker_species: None,
+                direct: true,
+                direct_on_fire: false,
+            },
+        ));
+        villager::ext_mut(&mut villager_mob).stamp_pending_hurt_by_player(player_uuid);
+        assert!(villager_mob.damage(
+            &mut test_level.level(),
+            3.0,
+            Damage {
+                kind: DamageKind::MobAttack,
+                attacker: Some(Who::Mob(zombie.id)),
+                from: Some([1.5, 64.0, 0.5]),
+                attacker_species: Some(Species::Zombie),
+                direct: true,
+                direct_on_fire: false,
+            },
+        ));
+        assert!(villager_mob.damage(
+            &mut test_level.level(),
+            5.0,
+            Damage {
+                kind: DamageKind::PlayerAttack,
+                attacker: Some(Who::Player),
+                from: Some([1.5, 64.0, 0.5]),
+                attacker_species: None,
+                direct: true,
+                direct_on_fire: false,
+            },
+        ));
+        villager::ext_mut(&mut villager_mob).stamp_pending_hurt_by_player(other_player_uuid);
+        assert!(villager_mob.damage(
+            &mut test_level.level(),
+            6.0,
+            Damage {
+                kind: DamageKind::MobAttackNoAggro,
+                attacker: Some(Who::Mob(zombie.id)),
+                from: Some([1.5, 64.0, 0.5]),
+                attacker_species: Some(Species::Goat),
+                direct: true,
+                direct_on_fire: false,
+            },
+        ));
+
+        let pending = std::mem::take(&mut villager::ext_mut(&mut villager_mob).pending_hurt_by);
+        assert_eq!(
+            pending,
+            vec![
+                (Who::Player, Some(player_uuid)),
+                (Who::Mob(zombie.id), None),
+                (Who::Player, Some(other_player_uuid)),
+            ]
+        );
+
+        // The tick's resolution: a stamped player hit keeps its own attacker,
+        // a mob hit resolves through the mob.
+        let resolved: Vec<(Who, [i32; 4])> = pending
+            .into_iter()
+            .filter_map(|(attacker, stamped)| {
+                let uuid = match attacker {
+                    Who::Player => stamped,
+                    Who::Mob(id) if id == zombie.id => Some(zombie_uuid),
+                    Who::Mob(_) => None,
+                }?;
+                Some((attacker, uuid))
+            })
+            .collect();
+        let angry_events = apply_hurt_gossip(&mut villager_mob, &resolved);
+
+        assert_eq!(angry_events, 2, "only the player hits anger the villager");
+        let ext = villager::ext(&villager_mob).expect("villager ext present");
+        assert!(ext.pending_hurt_by.is_empty(), "drained queue stays empty");
+        assert_eq!(
+            ext.gossips.get(player_uuid, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT,
+            "the first player's hit counts against the first player only"
+        );
+        assert_eq!(
+            ext.gossips
+                .get(other_player_uuid, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT,
+            "the second player's hit counts against the second player only"
+        );
+        assert_eq!(
+            ext.gossips.get(zombie_uuid, GossipType::MinorNegative),
+            gossip::REPUTATION_CHANGE_PER_EVENT
+        );
+
+        // Draining again must not replay either hit.
+        let second = std::mem::take(&mut villager::ext_mut(&mut villager_mob).pending_hurt_by);
+        assert!(second.is_empty());
+        assert_eq!(apply_hurt_gossip(&mut villager_mob, &[]), 0);
     }
 }

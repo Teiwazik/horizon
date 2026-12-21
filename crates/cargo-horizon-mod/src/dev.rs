@@ -347,6 +347,7 @@ struct PrebuiltIdentity {
     slices: Option<PrebuiltSlices>,
     #[serde(default)]
     registry_patches: Option<toml::Table>,
+    registry_lock: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -705,6 +706,9 @@ fn compile_registry(
         .engine
         .as_ref()
         .ok_or("registry native mod requires the SDK engine slice")?;
+    // Cargo and its rustc wrapper run from the stage, not the project where the CLI started.
+    let out_dir =
+        dunce::canonicalize(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     let whole = out_dir.join("sdk-whole");
     merge_slices(&[&slices.runtime, &slices.api, engine], &whole)?;
 
@@ -759,12 +763,24 @@ fn compile_registry(
     fs::write(stage.join("Cargo.toml"), staged_cargo.to_string())
         .map_err(|e| format!("staged Cargo.toml: {e}"))?;
 
-    // Copy existing Cargo.lock into stage if present.
     let project_lock = project.root.join("Cargo.lock");
-    if project_lock.is_file() {
-        fs::copy(&project_lock, stage.join("Cargo.lock"))
-            .map_err(|e| format!("Cargo.lock: {e}"))?;
-    }
+    let pins = crate::game_pins::GamePins::parse(
+        identity
+            .registry_lock
+            .as_deref()
+            .ok_or("prebuilt SDK has no registry_lock for registry dependencies")?,
+    )?;
+    fs::write(stage.join("Cargo.lock"), pins.seed(&project_lock)?)
+        .map_err(|e| format!("staged Cargo.lock: {e}"))?;
+    let mut cargo = Command::new(&toolchain.cargo);
+    cargo
+        .arg("metadata")
+        .current_dir(&stage)
+        .env("RUSTC", &toolchain.rustc);
+    let package = project.cargo["package"]["name"]
+        .as_str()
+        .expect("checked package name");
+    pins.resolve(cargo, &toolchain.host, &[(package, &project.manifest.id)])?;
 
     let whole_deps = whole.join("deps");
     let externs = sdk_externs(&whole_deps, project)?;
@@ -786,7 +802,13 @@ fn compile_registry(
     let target_dir = out_dir.join("cargo-target");
     let mut cmd = Command::new(&toolchain.cargo);
     cmd.current_dir(&stage)
-        .args(["build", "--release", "--target", &toolchain.host])
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            &toolchain.host,
+        ])
         .arg("--target-dir")
         .arg(&target_dir)
         .env("RUSTC", &toolchain.rustc);
@@ -932,10 +954,15 @@ fn copy_dir_all(from: &Path, to: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("{}: {e}", from.display()))?;
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if src.is_dir() {
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", src.display()))?;
+        if kind.is_dir() {
             copy_dir_all(&src, &dst)?;
-        } else if src.is_file() {
+        } else if kind.is_file() {
             fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+        } else {
+            return Err(format!("{}: unsupported package path", src.display()));
         }
     }
     Ok(())
@@ -1117,11 +1144,14 @@ pub(crate) fn assemble_run_plan(
     fs::write(run_dir.join("native-mods.json"), record_bytes)
         .map_err(|e| format!("native-mods.json: {e}"))?;
 
-    // Stage the mod's manifest, assets, and data where horizon-client discovers native mod content.
+    // The client reads an adjacent native package even when the library is prebuilt.
+    // Stage its declared source, not the SDK or target/ (which contains this run).
     let content_dest = run_dir.join(NATIVE_DIR).join(&built.id);
-    fs::create_dir_all(&content_dest).map_err(|e| format!("{}: {e}", content_dest.display()))?;
-    fs::copy(project_dir.join(MANIFEST), content_dest.join(MANIFEST))
-        .map_err(|e| format!("{MANIFEST}: {e}"))?;
+    copy_dir_all(&project_dir.join("src"), &content_dest.join("src"))?;
+    for name in [MANIFEST, "Cargo.toml"] {
+        fs::copy(project_dir.join(name), content_dest.join(name))
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
     for sub in ["assets", "data"] {
         let src = project_dir.join(sub);
         if src.is_dir() {

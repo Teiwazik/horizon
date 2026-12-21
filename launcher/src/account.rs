@@ -34,8 +34,16 @@ const NO_PROFILE: &str =
 const OTHER_PROFILE: &str =
     "The Microsoft account now has another Minecraft profile. Sign in again.";
 const SIGN_IN_AGAIN: &str = "Your Microsoft sign-in expired. Sign in again.";
-/// The Minecraft token is renewed when it has less than this left.
+/// The Minecraft token is renewed when it has less than this left: the game uses it for the
+/// whole session, so Play renews one with less.
 const RENEW_BEFORE: u64 = 3600;
+/// The launcher renews a token in the background once it has less than this left, so that
+/// Play seldom has to (`session::renew_ahead`).
+pub const RENEW_AHEAD: u64 = 6 * 3600;
+/// How long the services' "owns the game" answer lets Play start without asking them again.
+/// The launcher asks again in the background once the game runs; a "no" then blocks the next
+/// Play, never the running game.
+const OWNERSHIP_TRUSTED: u64 = 24 * 3600;
 
 /// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
 /// empty value means none.
@@ -623,15 +631,29 @@ fn refresh_ms(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens
 
 /// The XSTS `XErr` codes, as the official launcher explains them.
 fn xsts_error(code: u64) -> String {
+    let code_str = code.to_string();
+    let args = [("code", code_str.as_str())];
     match code {
-        2148916233 => "This Microsoft account has no Xbox profile yet. Sign in once at xbox.com to create one, then try again.".into(),
-        2148916235 => "Xbox Live is not available in your country or region.".into(),
-        2148916236 | 2148916237 => "This account needs adult verification on xbox.com before it can play.".into(),
-        2148916238 => crate::i18n::trf(
-            "This is a child account (error {code}): an adult needs to add this account to a Microsoft family in Microsoft family settings.",
-            &[("code", &code.to_string())],
+        2148916233 => crate::i18n::trf(
+            "This Microsoft account has no Xbox profile yet (error {code}). Sign in once at xbox.com to create one, then try again.",
+            &args,
         ),
-        other => format!("Xbox Live refused the sign-in (error {other})."),
+        2148916235 => crate::i18n::trf(
+            "Xbox Live is not available in your country or region (error {code}).",
+            &args,
+        ),
+        2148916236 | 2148916237 => crate::i18n::trf(
+            "This account needs adult verification on xbox.com before it can play (error {code}).",
+            &args,
+        ),
+        2148916238 => crate::i18n::trf(
+            "This is a child account (error {code}): an adult needs to add this account to a Microsoft family in Microsoft family settings ({url}).",
+            &[
+                ("code", code_str.as_str()),
+                ("url", horizon_addresses::MICROSOFT_FAMILY),
+            ],
+        ),
+        _ => crate::i18n::trf("Xbox Live refused the sign-in (error {code}).", &args),
     }
 }
 
@@ -674,6 +696,7 @@ fn minecraft_login(
         "Xbox Live",
     )?;
     if let Some(code) = xsts.get("XErr").and_then(Value::as_u64) {
+        log_line(format_args!("Horizon: XSTS refused sign-in: XErr={code}"));
         return Err(xsts_error(code));
     }
     let claims = xsts.pointer("/DisplayClaims/xui/0");
@@ -859,6 +882,10 @@ pub struct Secrets {
     /// existed passed the same check at sign-in, which refuses everyone else.
     #[serde(default = "owned_at_sign_in")]
     owns: bool,
+    /// When the services last answered [`Self::owns`] (Unix seconds; 0: not known, as for
+    /// accounts saved before it existed, which are asked at their next Play).
+    #[serde(default)]
+    owns_checked_at: u64,
 }
 fn owned_at_sign_in() -> bool {
     true
@@ -894,6 +921,7 @@ pub fn finish_sign_in_with_progress(
 }
 
 impl Secrets {
+    /// A sign-in that just passed the ownership check.
     fn new(refresh_token: String, mc: Minecraft) -> Self {
         Self {
             refresh_token,
@@ -902,7 +930,24 @@ impl Secrets {
             minecraft_expires_at: mc.expires_at,
             xuid: mc.xuid,
             owns: true,
+            owns_checked_at: now(),
         }
+    }
+
+    /// Whether Play may start on what is kept, without asking the services, at `now`: a token
+    /// that needs no renewal and an "owns the game" answer younger than [`OWNERSHIP_TRUSTED`].
+    fn trusted_at(&self, now: u64) -> bool {
+        self.owns
+            && !self.sign_in_required
+            && !self.token_due(now)
+            && now
+                .checked_sub(self.owns_checked_at)
+                .is_some_and(|age| age < OWNERSHIP_TRUSTED)
+    }
+
+    /// Whether the Minecraft token has less than Play's margin left at `now`.
+    fn token_due(&self, now: u64) -> bool {
+        self.minecraft_expires_at <= now + RENEW_BEFORE
     }
 }
 
@@ -910,18 +955,26 @@ impl Secrets {
 enum Check {
     /// It owns the game: its profile as it is now (the name may have changed) and its tokens.
     Owns(Account, Secrets),
+    /// Not asked: it owned the game at a recent check and its token needs no renewal
+    /// ([`Secrets::trusted_at`]). The profile is the one kept.
+    Trusted(Account, Secrets),
     /// The services said it doesn't own the game (or has no profile any more).
     DoesNot(Secrets),
     /// No answer (no network, a sign-in that can't be renewed): the last answer stands.
     NoAnswer(String, Secrets),
 }
 
-/// Asks whether `account` owns the game, with a Minecraft token renewed through the refresh token
-/// first when it has less than an hour left. The secrets come back renewed whatever the answer.
+/// The owner gate's check of `account` at Play: its kept answer when that is recent and its token
+/// needs no renewal, else [`check_with`]'s.
 fn check(ep: &Endpoints, client_id: Option<&str>, account: &Account, secrets: Secrets) -> Check {
+    if secrets.trusted_at(now()) {
+        return Check::Trusted(account.clone(), secrets);
+    }
     check_with(ep, client_id, account, secrets, false, &|_| {})
 }
 
+/// Renews the Minecraft token through the refresh token, keeping the ownership answer and when
+/// it was asked ([`Secrets::owns_checked_at`]): a renewal alone does not stale the answer.
 fn renew_secrets(
     ep: &Endpoints,
     client_id: Option<&str>,
@@ -944,6 +997,7 @@ fn renew_secrets(
     let mc = minecraft_login(ep, &ms.access, progress)?;
     *secrets = Secrets {
         owns: secrets.owns,
+        owns_checked_at: secrets.owns_checked_at,
         ..Secrets::new(secrets.refresh_token.clone(), mc)
     };
     Ok(())
@@ -998,6 +1052,7 @@ fn check_with(
         Err(ServiceError::Other(e)) => Check::NoAnswer(e, secrets),
         Ok((None, _)) => Check::DoesNot(Secrets {
             owns: false,
+            owns_checked_at: now(),
             ..secrets
         }),
         Ok((Some(p), _)) if p.uuid != account.uuid => Check::NoAnswer(
@@ -1011,6 +1066,7 @@ fn check_with(
             p,
             Secrets {
                 owns: true,
+                owns_checked_at: now(),
                 ..secrets
             },
         ),
@@ -2146,7 +2202,9 @@ impl Accounts {
         crate::backend::data_dir().join("accounts.json")
     }
     pub fn load() -> Self {
-        Self::load_from(&Self::path())
+        let accounts = Self::load_from(&Self::path());
+        crate::launcher_log::learn(&accounts);
+        accounts
     }
     pub fn save(&self) -> Result<(), String> {
         self.save_to(&Self::path())
@@ -2193,6 +2251,27 @@ impl Accounts {
         store: &dyn SecretStore,
         path: &Path,
     ) -> Result<(), String> {
+        // Nothing renewed to save (a Play on trusted answers renews no profile): don't wait
+        // on the accounts lock another operation holds, and don't rewrite the same list.
+        // A changed profile still goes through the lock below and is merged into the list
+        // as it is then, so sign-ins and sign-outs meanwhile stay.
+        let saved = Self::load_from(path);
+        let unchanged = self.old_offline.is_empty()
+            && self.accounts.iter().all(|a| {
+                saved
+                    .accounts
+                    .iter()
+                    .find(|s| s.uuid == a.uuid)
+                    .is_none_or(|s| s == a)
+            })
+            && !(saved.selected().is_none()
+                && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|u| saved.accounts.iter().any(|a| &a.uuid == u)));
+        if unchanged {
+            return Ok(());
+        }
         let _operation = session::lock(store)?;
         let mut saved = Self::load_from(path);
         for account in &self.accounts {
@@ -2330,26 +2409,75 @@ pub struct Launch {
     /// A renewed sign-in the keychain refused to keep: it plays now, and may have to sign in
     /// again next time.
     pub unsaved: Option<String>,
+    /// The account that plays on its kept ownership answer, not asked now: the launcher asks
+    /// again once the game runs.
+    pub recheck: Option<String>,
 }
 
-/// The last [`Launch::unsaved`], for the window or the terminal to show once.
-static UNSAVED: Mutex<Option<String>> = Mutex::new(None);
+/// Renewed sign-ins the keychain refused to keep since the last showing, for
+/// the window or the terminal to show once. Accumulated, not replaced: one
+/// launch can fail to save several accounts (the selected, then partners).
+static UNSAVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// What the last launch couldn't save in the keychain, once.
+/// What launches since the last showing couldn't save in the keychain, once each.
 pub fn take_unsaved() -> Option<String> {
-    UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).take()
+    let mut held = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    if held.is_empty() {
+        None
+    } else {
+        Some(std::mem::take(&mut *held).join("\n"))
+    }
+}
+
+fn note_unsaved(said: String) {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).push(said);
+}
+
+fn unsaved_notice(name: &str, error: &str) -> String {
+    crate::i18n::trf(
+        "{account}'s renewed sign-in couldn't be saved in the keychain ({error}): you may \
+         have to sign in again next time.",
+        &[("account", name), ("error", error)],
+    )
 }
 
 /// The owner gate: the game starts only while an account in the launcher owns Minecraft: Java
 /// Edition. The accounts are asked again, the selected one first, until one owns it; each keeps
 /// the answer in the keychain. An account that gets no answer (no network) keeps its last one, so
 /// being offline never blocks a player who passed before, while "doesn't own" blocks at once.
+/// An answer younger than a day, with a token that needs no renewal, is not asked again
+/// ([`Secrets::trusted_at`]): the caller asks once the game runs ([`Launch::recheck`]).
+/// The gate waits for another account operation (a renewal in the background) unless the kept
+/// answer is trusted at one captured moment ([`Secrets::trusted_at`]: a token needing no renewal
+/// and an ownership answer younger than a day); beside it, it asks nothing and saves nothing.
 /// The caller saves `accounts` (renewed names and skins).
 pub fn launch(
     ep: &Endpoints,
     client_id: Option<&str>,
     store: &dyn SecretStore,
     accounts: &mut Accounts,
+) -> Result<Launch, NoOwner> {
+    launch_inner(ep, client_id, store, accounts, false)
+}
+
+/// [`launch`], asking the services now even when a kept answer is trusted: a trusted answer
+/// lets Play start, but only a current "owns the game" authorizes downloading Mojang's files
+/// (`Launch::owner`), so a download waits for another account operation and asks afresh.
+pub fn launch_fresh(
+    ep: &Endpoints,
+    client_id: Option<&str>,
+    store: &dyn SecretStore,
+    accounts: &mut Accounts,
+) -> Result<Launch, NoOwner> {
+    launch_inner(ep, client_id, store, accounts, true)
+}
+
+fn launch_inner(
+    ep: &Endpoints,
+    client_id: Option<&str>,
+    store: &dyn SecretStore,
+    accounts: &mut Accounts,
+    fresh: bool,
 ) -> Result<Launch, NoOwner> {
     let selected = accounts.selected.clone();
     let mut order = accounts.accounts.clone();
@@ -2362,8 +2490,26 @@ pub fn launch(
             break;
         }
         let plays = Some(&account.uuid) == selected.as_ref();
-        let operation = session::lock(store);
-        let read = match store.get(&account.uuid) {
+        let mut operation = session::lock_within(store, Some(Duration::ZERO));
+        let busy = |op: &Result<_, String>| matches!(op, Err(e) if e == session::BUSY);
+        let read_kept = || store.get(&account.uuid);
+        let mut kept = read_kept();
+        // One moment decides trust: a later `now()` in the check beside the lock holder must not
+        // find the margin crossed and renew unlocked (its rotated refresh token then unsaved).
+        let at = now();
+        let untrusted = |kept: &Result<Option<String>, String>| {
+            !matches!(kept, Ok(Some(text)) if serde_json::from_str::<Secrets>(text)
+                .is_ok_and(|s| s.trusted_at(at)))
+        };
+        if busy(&operation) && (fresh || untrusted(&kept)) {
+            // Its token needs the renewal under way (or this gate must ask afresh): wait for
+            // it, then read what it saved.
+            operation = session::lock(store);
+            kept = read_kept();
+        }
+        // Another operation holds the keychain: what this gate learns isn't saved over its own.
+        let beside = busy(&operation);
+        let read = match kept {
             Ok(text) => text.and_then(|s| serde_json::from_str::<Secrets>(&s).ok()),
             Err(why) => {
                 // Not "signed out": the keyring didn't say (#12179). With no owner, the refusal
@@ -2391,10 +2537,23 @@ pub fn launch(
         };
         let before = serde_json::to_string(&secrets).ok();
         let checked = match &operation {
+            Ok(_) if fresh => check_with(ep, client_id, &account, secrets, false, &|_| {}),
             Ok(_) => check(ep, client_id, &account, secrets),
+            // Beside the lock holder only a trusted answer (above) is used, as kept: asking the
+            // services here would run unlocked and its answer could not be saved over theirs.
+            Err(_) if beside => Check::Trusted(account.clone(), secrets),
             Err(e) => Check::NoAnswer(e.clone(), secrets),
         };
         let (said, secrets) = match checked {
+            Check::Trusted(kept, secrets) => {
+                if plays {
+                    pass.session = Some((kept.clone(), secrets.clone()));
+                    pass.recheck = Some(kept.uuid.clone());
+                }
+                // Not the download owner: only a current "owns" ([`Check::Owns`]) authorizes
+                // downloading Mojang's files; the kept answer only lets Play start.
+                (None, secrets)
+            }
             Check::Owns(renewed, secrets) => {
                 accounts.update(renewed.clone());
                 if plays {
@@ -2411,16 +2570,12 @@ pub fn launch(
             pass.offline = said;
         }
         let after = serde_json::to_string(&secrets).ok();
-        if after != before {
+        if after != before && !beside {
             if let Some(text) = after {
                 // The game still starts; the player hears why the next launch may ask again.
                 if let Err(e) = store.set(&account.uuid, &text) {
-                    let said = format!(
-                        "{}'s renewed sign-in couldn't be saved in the keychain ({e}): you may \
-                         have to sign in again next time.",
-                        account.name
-                    );
-                    *UNSAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(said.clone());
+                    let said = unsaved_notice(&account.name, &e.to_string());
+                    note_unsaved(said.clone());
                     pass.unsaved = Some(said);
                 }
             }
@@ -2448,10 +2603,17 @@ pub fn launch_for_game(
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
     }
     let pass = launch(ep, client_id, store, accounts)?;
-    let owns = accounts
-        .selected()
-        .and_then(|a| secrets_in(store, &a.uuid))
-        .is_some_and(|s| s.owns);
+    // This pass's verdict first: a session means the services just said the
+    // selected account owns it (its save may have failed — the pass already
+    // carries that warning), and a DOES_NOT_OWN reason blocks even if the
+    // cached copy still says otherwise. Only with no answer from the services
+    // does the stored last answer decide, as before.
+    let owns = pass.session.is_some()
+        || (pass.offline.as_deref() != Some(DOES_NOT_OWN)
+            && accounts
+                .selected()
+                .and_then(|a| secrets_in(store, &a.uuid))
+                .is_some_and(|s| s.owns));
     if owns {
         Ok(pass)
     } else {
@@ -2685,6 +2847,9 @@ pub struct GameSession {
     pub offline: Option<String>,
     /// The other accounts' sessions, for splitscreen players (`account_sessions`).
     pub env: Vec<(&'static str, String)>,
+    /// The account that plays on its kept ownership answer ([`Launch::recheck`]): ask again once
+    /// the game runs.
+    pub recheck: Option<String>,
 }
 
 /// The owner gate for the game about to start, then the selected account's session in a file
@@ -2757,6 +2922,7 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
     let mut out = GameSession {
         env,
         offline: pass.offline,
+        recheck: pass.recheck,
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {
@@ -2863,12 +3029,13 @@ fn account_sessions_until(
         };
         let known = holds(&secrets, RENEW_BEFORE);
         let late = operation.is_err() || Instant::now() >= deadline;
+        let partner_name = account.name.clone();
         let (account, secrets) = match known {
             true => (Some(account), secrets),
             // Out of time: its token while it holds, else Sign in again.
             false if late => (holds(&secrets, 60).then_some(account), secrets),
             false => match check(ep, client_id, &account, secrets) {
-                Check::Owns(renewed, secrets) => {
+                Check::Owns(renewed, secrets) | Check::Trusted(renewed, secrets) => {
                     accounts.update(renewed.clone());
                     (Some(renewed), secrets)
                 }
@@ -2885,9 +3052,16 @@ fn account_sessions_until(
             },
         };
         // A renewed token, or the services' answer, kept for the next launch.
+        // A failed keep is said, as `launch` says it for the selected account:
+        // the rotated refresh token is otherwise lost, and this partner would
+        // silently stop being offered next launch.
         let after = serde_json::to_string(&secrets).ok();
         if let (true, Some(text)) = (after != before, after) {
-            let _ = store.set(&uuid, &text);
+            if let Err(e) = store.set(&uuid, &text) {
+                let said = unsaved_notice(&partner_name, &e.to_string());
+                log_line(format_args!("Horizon: {said}"));
+                note_unsaved(said);
+            }
         }
         drop(operation);
         let Some(account) = account else {

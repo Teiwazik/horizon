@@ -45,20 +45,17 @@ impl Game<'_> {
     /// (`shouldEmitParticlesAndSounds`; the sounds come from the server).
     pub(super) fn remote_player_eating_body(
         &mut self,
-        item: &str,
+        stack: &ItemStack,
         ticks: u32,
         at: [f64; 3],
         eye: f64,
         pitch: f32,
         yaw: f32,
     ) {
-        let Some(consumable) = self
-            .res
-            .items()
-            .get(item)
-            .and_then(|i| i.consumable.as_ref())
-            .filter(|c| c.particles)
-        else {
+        // The stack's effective consumable: a component override on the
+        // equipped stack wins over the item default.
+        let info = self.res.items().get(&stack.item);
+        let Some(consumable) = stack.consumable(info).filter(|c| c.particles) else {
             return;
         };
         let duration = consumable.ticks().max(0) as u32;
@@ -66,7 +63,7 @@ impl Game<'_> {
         if !consumable.should_emit(remaining as i32) {
             return;
         }
-        let options = self.item_particle(&ItemStack::new(item, 1));
+        let options = self.item_particle(stack);
         let mut spawned = Vec::new();
         horizon_client::particles::item_use_particles(
             &mut self.world.random,
@@ -86,6 +83,9 @@ impl Game<'_> {
     /// vehicle and sprint, or `sendPosition`'s sprint and move. The held slot is not sent here:
     /// `MultiPlayerGameMode.tick` sends it at the start of the next tick (`remote_handle_input`).
     pub(super) fn remote_send_state_body(&mut self, input: u8) {
+        if self.local_player_removed() {
+            return;
+        }
         let Some(p) = self.player.as_ref() else {
             return;
         };
@@ -228,12 +228,21 @@ impl Game<'_> {
             self.send(packet);
         }
         for (slot, stack) in creative_slots {
-            let item = self.to_network(&stack);
-            self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot,
-                item,
-            }));
+            self.send_creative_slot(slot, stack);
         }
+    }
+    /// `MultiPlayerGameMode.handleCreativeModeItemAdd`: the connection's
+    /// enabled features apply to immediate edits, the tick's diff and drops.
+    pub(super) fn send_creative_slot(&self, slot: i16, stack: Option<ItemStack>) -> bool {
+        let id = stack.as_ref().map_or("minecraft:air", |s| &*s.item);
+        if !self.item_enabled(id) {
+            return false;
+        }
+        let item = self.to_network(&stack);
+        self.send_play(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
+            slot,
+            item,
+        }))
     }
     pub(super) fn creative_stacks_body(&self) -> Vec<Option<ItemStack>> {
         creative_sync_stacks(&self.inventory, &self.offhand, &self.armor)
@@ -259,11 +268,29 @@ impl Game<'_> {
             }
         }
         for (slot, stack) in changed {
-            let item = self.to_network(&stack);
-            self.send(S::SetCreativeModeSlot(play::SetCreativeModeSlot {
-                slot,
-                item,
-            }));
+            self.send_creative_slot(slot, stack);
+        }
+    }
+    /// `send_creative_slots_body` for only the slots changed since `before`: a creative give
+    /// syncs every slot it filled (even if it restores the stack last synced before a pending
+    /// menu prediction) without flushing unrelated slots a menu click predicted.
+    pub(super) fn send_creative_slots_since_body(&mut self, before: &[Option<ItemStack>]) {
+        if !self.creative {
+            return;
+        }
+        let stacks = self.creative_stacks();
+        let Some(r) = self.remote.as_mut() else {
+            return;
+        };
+        let mut changed = Vec::new();
+        for (i, stack) in stacks.into_iter().enumerate() {
+            if before.get(i) != Some(&stack) {
+                r.synced[i] = stack.clone();
+                changed.push((creative_sync_slot(i), stack));
+            }
+        }
+        for (slot, stack) in changed {
+            self.send_creative_slot(slot, stack);
         }
     }
     /// Inventory as the server last described it.

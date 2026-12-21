@@ -134,7 +134,12 @@ fn install_mod_resources(
     game.pack.source = root.source().clone();
     game.pack.data_source = root.data().clone();
     game.pack.data_changes = root.data_changes().clone();
-    assert!(game.stage_enabled_inventory().unwrap().is_none());
+    assert!(
+        game.mods
+            .stage_enabled_inventory(&game.options.resources, &game.vanilla_root())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1076,6 +1081,9 @@ mod villager_secondary_reload_tests;
 
 #[path = "datapack_publication_tests.rs"]
 mod datapack_publication_tests;
+
+#[path = "pack_stonecutter_tests.rs"]
+mod pack_stonecutter_tests;
 
 #[path = "pack_damage_type_tests.rs"]
 mod pack_damage_type_tests;

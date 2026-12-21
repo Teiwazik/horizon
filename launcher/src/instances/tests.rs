@@ -320,6 +320,157 @@ fn icons_are_a_texture_name_or_a_colour() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// On Linux, Java's `FileChannel.tryLock` is a record lock, which `flock` alone
+/// does not see; the copy takes both, so a Java instance's open world is refused.
+#[cfg(target_os = "linux")]
+#[test]
+fn copying_refuses_a_world_java_has_a_record_lock_on() {
+    use std::os::fd::AsRawFd;
+    let root = scratch("copy-java-lock");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    let world = source.home.join("saves/Java");
+    fs::create_dir_all(&world).unwrap();
+    fs::write(world.join("level.dat"), b"level").unwrap();
+    let java = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(world.join("session.lock"))
+        .unwrap();
+    let whole = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    // SAFETY: `java` is open for as long as the call.
+    assert_eq!(
+        unsafe { libc::fcntl(java.as_raw_fd(), libc::F_OFD_SETLK, &whole) },
+        0,
+        "java's record lock is taken"
+    );
+    assert!(
+        create_in(&home, &data, "Copy", Some(&source), None).is_err(),
+        "java's open world is not copied"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Copying an instance whose world the game has open is refused instead of
+/// copying a world it is still writing, and the copy never carries the lock.
+#[test]
+fn copying_an_instance_whose_world_the_game_has_open_is_refused() {
+    let root = scratch("copy-open-world");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    let world = source.home.join("saves/World");
+    fs::create_dir_all(world.join("region")).unwrap();
+    fs::write(world.join("level.dat"), b"level").unwrap();
+    fs::write(world.join("region/r.0.0.mca"), [7u8; 64]).unwrap();
+    {
+        let _game = crate::worlds::lock_world(&world).unwrap();
+        assert!(
+            create_in(&home, &data, "Copy", Some(&source), None).is_err(),
+            "an open world is not copied"
+        );
+        assert!(
+            !list_in(&home, &data).iter().any(|i| i.name == "Copy"),
+            "no instance is made"
+        );
+    }
+    let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
+    assert_eq!(
+        fs::read(copy.home.join("saves/World/level.dat")).unwrap(),
+        b"level"
+    );
+    assert!(
+        !copy.home.join("saves/World/session.lock").exists(),
+        "the lock file stays out of the copy"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A duplicate plays the same build as its source: the pin, the channel, the
+/// native profile and the launch settings come along — otherwise the copy
+/// defaults to Nightly and opens the just-copied worlds in another build.
+#[test]
+fn a_duplicate_keeps_the_build_pin_channel_and_launch_settings() {
+    let root = scratch("duplicate-pin");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    let source = create_in(&home, &data, "Source", None, None).unwrap();
+    edit_in(&home, &data, "Source", |m| {
+        m.version = Some("v0.3.0".into());
+        m.channel = Some(Channel::Stable);
+        m.native_profile = Some(crate::native_mods::Profile::Optimized);
+        m.launch.pre_launch = "echo hi".into();
+        m.launch.env.insert("KEY".into(), "value".into());
+    })
+    .unwrap();
+    let source = find_in(&list_in(&home, &data), &source.id).unwrap();
+    let copy = create_in(&home, &data, "Copy", Some(&source), None).unwrap();
+    assert_eq!(copy.version.as_deref(), Some("v0.3.0"));
+    assert_eq!(copy.channel, Channel::Stable);
+
+    assert_eq!(copy.launch.pre_launch, "echo hi");
+    assert_eq!(
+        copy.launch.env.get("KEY").map(String::as_str),
+        Some("value")
+    );
+    let saved = Store::load(&data).unwrap();
+    assert_eq!(
+        saved.instances[&copy.id].native_profile,
+        Some(crate::native_mods::Profile::Optimized),
+        "the saved native profile is the source's, not the default"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A failure after the folder was made (here: the store cannot be saved into
+/// a read-only data folder) removes it again, instead of leaving an instance
+/// the listing picks up as real.
+#[cfg(unix)]
+#[test]
+fn a_failed_create_removes_the_folder_it_made() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores the read-only mode below, so the save would succeed and
+    // this case would test nothing (pattern as in data_location tests).
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    if unsafe { geteuid() } == 0 {
+        eprintln!(
+            "SKIP a_failed_create_removes_the_folder_it_made: root bypasses chmod;              run as an unprivileged user"
+        );
+        return;
+    }
+    let root = scratch("create-cleanup");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    fs::create_dir_all(&data).unwrap();
+    let writable = data.clone();
+    let result = create_checked_in(&home, &data, "Copy", None, None, |_| {
+        fs::set_permissions(&writable, fs::Permissions::from_mode(0o555))
+            .expect("data folder made read-only");
+        Ok(())
+    });
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(result.is_err(), "the store save fails: {result:?}");
+    assert!(
+        !home.join("instances/copy").exists(),
+        "the folder made for the failed instance is gone"
+    );
+    assert!(
+        !list_in(&home, &data).iter().any(|i| i.id == "copy"),
+        "and no instance is listed for it"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn an_instance_keeps_its_own_version_until_it_follows_updates_again() {
     let root = scratch("version");
@@ -871,6 +1022,75 @@ fn groups_sort_case_insensitively_with_their_names() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// Accented names fold Unicode case for duplicates and lookup, as they do
+/// in the lists' ordering: `CAFÉ` cannot be created beside `Café`, finds
+/// it, and cannot be renamed onto it.
+#[test]
+fn accented_names_match_case_insensitively_for_duplicates_and_lookup() {
+    let root = scratch("accent-name");
+    let (home, data) = (root.join("home"), root.join("data"));
+    player_home(&home);
+    create_in(&home, &data, "Café", None, None).unwrap();
+    assert!(
+        create_in(&home, &data, "CAFÉ", None, None).is_err(),
+        "the accented duplicate is refused"
+    );
+    assert_eq!(
+        find_in(&list_in(&home, &data), "CAFÉ").unwrap().name,
+        "Café"
+    );
+    create_in(&home, &data, "Other", None, None).unwrap();
+    assert!(
+        edit_in(&home, &data, "Other", |m| m.name = Some("CAFÉ".into())).is_err(),
+        "renaming onto the folded name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    let other = store
+        .instances
+        .iter()
+        .find(|(_, meta)| meta.name.as_deref() == Some("Other"))
+        .map(|(id, _)| id.clone())
+        .unwrap();
+    // A case-only rename of `Café` onto `café`, held by another instance in
+    // the store, still validates: the check runs on exact inequality.
+    store.instances.entry(other.clone()).or_default().name = Some("café".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_err(),
+        "a case-only rename onto an existing folded name is refused"
+    );
+    // Without the collision the same case-only rename succeeds.
+    store.instances.entry(other.clone()).or_default().name = Some("Else".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Café", |m| m.name = Some("café".into())).is_ok(),
+        "a case-only rename without a collision works"
+    );
+    // An ASCII case-only rename has the same hazard: the old predicate
+    // (`eq_ignore_ascii_case`) treated `Cafe` -> `cafe` as no rename at all
+    // and skipped validation, letting it collide with another `cafe`.
+    create_in(&home, &data, "Cafe", None, None).unwrap();
+    let mut store = Store::load(&data).unwrap();
+    store.instances.entry(other).or_default().name = Some("cafe".into());
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_err(),
+        "an ASCII case-only rename onto an existing name is refused"
+    );
+    let mut store = Store::load(&data).unwrap();
+    store
+        .instances
+        .iter_mut()
+        .filter(|(_, meta)| meta.name.as_deref() == Some("cafe"))
+        .for_each(|(_, meta)| meta.name = Some("Else".into()));
+    store.save(&data).unwrap();
+    assert!(
+        edit_in(&home, &data, "Cafe", |m| m.name = Some("cafe".into())).is_ok(),
+        "an ASCII case-only rename without a collision works"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn deleted_instances_go_to_the_trash_and_are_forgotten() {
     let root = scratch("delete");
@@ -880,7 +1100,8 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
     let survival = create_in(&home, &data, "Survival", None, None).unwrap();
     put(&survival.home.join("saves/Base/level.dat"), "base");
     edit_in(&home, &data, "Survival", |m| m.group = Some("Mine".into())).unwrap();
-    let gone = delete_in(&home, &data, "Survival", &to_trash).unwrap();
+    let (gone, saved) = delete_in(&home, &data, "Survival", &to_trash).unwrap();
+    saved.unwrap();
     assert_eq!(gone.id, "survival");
     assert_eq!(
         fs::read(trash.join("survival/saves/Base/level.dat")).unwrap(),
@@ -896,7 +1117,10 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
         .unwrap_err()
         .contains("can't be deleted"));
     assert!(home.join("saves/World/level.dat").is_file());
-    delete_in(&home, &data, "small-pack", &to_trash).unwrap();
+    delete_in(&home, &data, "small-pack", &to_trash)
+        .unwrap()
+        .1
+        .unwrap();
     assert!(trash
         .join("small-pack/home/saves/Modded/level.dat")
         .is_file());
@@ -911,6 +1135,37 @@ fn deleted_instances_go_to_the_trash_and_are_forgotten() {
         .contains_key("skyblock"));
     let again = create_in(&home, &data, "Skyblock", None, None).unwrap();
     assert_eq!(again.group, None);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The folder goes to the Trash before the store save runs: when that save
+/// fails, the deletion still stands and the failure rides along separately
+/// for the caller to report (the GUI reloads instead of keeping a stale row).
+#[test]
+fn a_deletion_whose_store_save_fails_still_stands() {
+    let root = scratch("delete-save-fails");
+    let (home, data, trash) = (root.join("home"), root.join("data"), root.join("trash"));
+    player_home(&home);
+    create_in(&home, &data, "Survival", None, None).unwrap();
+    edit_in(&home, &data, "Survival", |m| m.group = Some("Mine".into())).unwrap();
+    let data_file = data.join("instances.json");
+    let trash_dir = trash.clone();
+    let sabotage = move |p: &Path| {
+        let moved = crate::desktop_seams::to_folder(p, &trash_dir);
+        let _ = fs::remove_file(&data_file);
+        let _ = fs::create_dir(&data_file);
+        moved
+    };
+    let (gone, saved) = delete_in(&home, &data, "Survival", &sabotage).unwrap();
+    assert_eq!(gone.id, "survival");
+    assert!(
+        saved.is_err(),
+        "the store save failure is reported separately"
+    );
+    assert!(
+        trash.join("survival").is_dir(),
+        "the folder is in the Trash"
+    );
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1280,4 +1535,84 @@ fn component_prefix_matching_is_componentwise_and_folds_case_only_on_windows() {
             None
         );
     }
+}
+
+/// A manually created `instances/horizon` folder lists beside the default
+/// instance under the same id: both entries show the one saved meta.
+#[test]
+fn a_manual_horizon_folder_shares_the_defaults_saved_meta() {
+    let root = scratch("manual-horizon");
+    let (home, data) = (root.join("home"), root.join("data"));
+    fs::create_dir_all(home.join(OWN).join(DEFAULT)).unwrap();
+    let mut store = Store::default();
+    store.instances.insert(
+        DEFAULT.into(),
+        Meta {
+            name: Some("Main".into()),
+            group: Some("Mine".into()),
+            version: Some("v0.1.0".into()),
+            ..Default::default()
+        },
+    );
+    store.save(&data).unwrap();
+    let all = list_in(&home, &data);
+    let shared: Vec<&Instance> = all.iter().filter(|i| i.id == DEFAULT).collect();
+    assert_eq!(shared.len(), 2, "the default and the manual folder");
+    for instance in shared {
+        assert_eq!(instance.name, "Main");
+        assert_eq!(instance.group.as_deref(), Some("Mine"));
+        assert_eq!(instance.version.as_deref(), Some("v0.1.0"));
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Only JSON whitespace may precede the store object: a form feed is not
+/// JSON whitespace, so a store starting with one stays refused.
+#[test]
+fn a_store_starting_with_a_form_feed_is_refused() {
+    let root = scratch("form-feed-store");
+    let data = root.join("data");
+    put(&data.join(FILE), "\x0c{\"instances\":{}}");
+    assert!(Store::load(&data)
+        .unwrap_err()
+        .contains("expected a JSON object"));
+    put(&data.join(FILE), " \t\r\n{\"instances\":{}}");
+    assert!(Store::load(&data).unwrap().instances.is_empty());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn copied_registry_packs_and_a_manual_port_keep_their_pins() {
+    let root = scratch("shared-pack-ids");
+    player_home(&root);
+    let packs = root.join("horizon-packs");
+    fs::create_dir_all(packs.join("cozy-copy")).unwrap();
+    fs::copy(
+        packs.join("cozy/pack.json"),
+        packs.join("cozy-copy/pack.json"),
+    )
+    .unwrap();
+    let mut store = Store::default();
+    for id in ["port:small-pack", "pack:cozy"] {
+        store.instances.insert(
+            id.into(),
+            Meta {
+                group: Some("Mine".into()),
+                version: Some("v0.1.0".into()),
+                ..Default::default()
+            },
+        );
+    }
+    // Supply the manual folder directly: Windows forbids ':' in file names.
+    let all = list_with_store(&root, vec!["port:small-pack".into()], &mut store, true);
+    for id in ["port:small-pack", "pack:cozy"] {
+        let shared: Vec<_> = all.iter().filter(|i| i.id == id).collect();
+        assert_eq!(shared.len(), 2);
+        for instance in shared {
+            assert_eq!(instance.group.as_deref(), Some("Mine"));
+            assert_eq!(instance.version.as_deref(), Some("v0.1.0"));
+        }
+    }
+    assert!(store.instances.is_empty());
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -1,6 +1,6 @@
 use super::*;
 use mod_api::prelude::*;
-use mod_api::{BlockPos, EditorOverlayView, ScreenIdentity, SignEditView, Text};
+use mod_api::{BlockPos, ClientFolder, EditorOverlayView, ScreenIdentity, SignEditView, Text};
 use std::cell::RefCell;
 
 /// A client whose screen of its own opens and closes, whose inventory opens,
@@ -13,7 +13,10 @@ struct Client {
     sign: RefCell<Option<SignEditView>>,
     editor: RefCell<Option<EditorOverlayView>>,
     screen: Option<ScreenIdentity>,
+    reload_overlay: std::cell::Cell<bool>,
     toasts_held: RefCell<bool>,
+    opened_urls: RefCell<Vec<String>>,
+    opened_folders: RefCell<Vec<ClientFolder>>,
 }
 impl mod_api::Host for Client {}
 mod_api::impl_host_areas!(Client);
@@ -39,8 +42,22 @@ impl ScreensClientHost for Client {
     fn current_screen(&self) -> Option<ScreenIdentity> {
         self.screen.clone()
     }
+    fn reload_overlay_visible(&self) -> bool {
+        self.reload_overlay.get()
+    }
     fn set_toasts_held(&self, held: bool) -> bool {
         self.toasts_held.replace(held);
+        true
+    }
+    fn open_url(&self, url: &str) -> bool {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return false;
+        }
+        self.opened_urls.borrow_mut().push(url.to_owned());
+        true
+    }
+    fn open_folder(&self, folder: ClientFolder) -> bool {
+        self.opened_folders.borrow_mut().push(folder);
         true
     }
 }
@@ -140,10 +157,34 @@ fn a_wasm_mod_reads_the_current_screen_through_a_read_only_client_host() {
             out.into_bytes()
         })));
         assert_eq!(guest::Guest.current_screen(), client.screen);
+        assert!(!guest::Guest.reload_overlay_visible());
+        client.reload_overlay.set(true);
+        assert!(guest::Guest.reload_overlay_visible());
         assert!(guest::Guest.set_toasts_held(true));
         assert!(*client.toasts_held.borrow());
         assert!(guest::Guest.set_toasts_held(false));
         assert!(!*client.toasts_held.borrow());
+        assert!(guest::Guest.open_url("https://example.com/wiki"));
+        assert!(!guest::Guest.open_url("file:///etc/passwd"));
+        assert_eq!(
+            *client.opened_urls.borrow(),
+            vec!["https://example.com/wiki".to_owned()]
+        );
+        for folder in [
+            ClientFolder::Config,
+            ClientFolder::Data,
+            ClientFolder::Screenshots,
+        ] {
+            assert!(guest::Guest.open_folder(folder));
+        }
+        assert_eq!(
+            *client.opened_folders.borrow(),
+            vec![
+                ClientFolder::Config,
+                ClientFolder::Data,
+                ClientFolder::Screenshots,
+            ]
+        );
         guest::set_transport(None);
     }
 }

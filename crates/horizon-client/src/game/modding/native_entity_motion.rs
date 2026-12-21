@@ -36,6 +36,10 @@ fn ray_end(from: [f64; 3], look: [f64; 3], distance: f64) -> [f64; 3] {
     std::array::from_fn(|i| from[i] + look[i] * distance)
 }
 
+fn pick_vector([yaw, pitch]: [f32; 2], head_yaw: Option<f32>) -> [f64; 3] {
+    turned_view_vector(head_yaw.unwrap_or(yaw), pitch, 0.0)
+}
+
 fn corners(b: Aabb) -> [[f64; 3]; 2] {
     let axes = [Axis::X, Axis::Y, Axis::Z];
     [axes.map(|a| b.min(a)), axes.map(|a| b.max(a))]
@@ -132,6 +136,12 @@ impl Game<'_> {
     /// zero. On a client, another entity's is the motion the server last
     /// sent it (`Entity.lerpMotion`). API 379.
     pub(super) fn entity_velocity(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some([write.velocity.x, write.velocity.y, write.velocity.z]);
+        }
         let t = self.native_entity_read_target(entity)?;
         if !self.is_logical_server() {
             // The client's copy: its own player's motion, and the motion the
@@ -312,6 +322,12 @@ impl Game<'_> {
     /// Whether the entity stands on a block (`Entity.onGround`). API
     /// 379.
     pub(super) fn entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some(write.on_ground);
+        }
         let t = self.native_entity_target(entity)?;
         if let Some(p) = self.native_client_player(t) {
             return Some(p.ground.on_ground);
@@ -324,18 +340,115 @@ impl Game<'_> {
                 .is_some_and(|h| with_entity!(self, h, e => e.on_ground())),
         )
     }
+    /// Whether the living entity collided horizontally on its last move
+    /// (`Entity.horizontalCollision`).
+    pub(super) fn entity_horizontal_collision(&self, entity: EntityRef) -> Option<bool> {
+        let t = self.native_entity_target(entity)?;
+        if let Some(g) = self.native_target_guest(t) {
+            return Some(if t == Target::Player {
+                self.player.as_ref()?.collision.horizontal
+            } else {
+                g.horizontal_collision
+            });
+        }
+        match t {
+            Target::Player => Some(self.player.as_ref()?.collision.horizontal),
+            Target::Mob(id) => Some(
+                self.mobs
+                    .iter()
+                    .find(|m| m.id == id && !m.removed)?
+                    .horizontal_collision,
+            ),
+            _ => None,
+        }
+    }
+    /// Whether the living entity collided vertically on its last move
+    /// (`Entity.verticalCollision`).
+    pub(super) fn entity_vertical_collision(&self, entity: EntityRef) -> Option<bool> {
+        let t = self.native_entity_target(entity)?;
+        if let Some(g) = self.native_target_guest(t) {
+            return Some(if t == Target::Player {
+                self.player.as_ref()?.collision.vertical
+            } else {
+                g.vertical_collision
+            });
+        }
+        match t {
+            Target::Player => Some(self.player.as_ref()?.collision.vertical),
+            Target::Mob(id) => Some(
+                self.mobs
+                    .iter()
+                    .find(|m| m.id == id && !m.removed)?
+                    .vertical_collision,
+            ),
+            _ => None,
+        }
+    }
+    /// Whether the living entity collided vertically from above a surface on
+    /// its last move (`Entity.verticalCollisionBelow`).
+    pub(super) fn entity_vertical_collision_below(&self, entity: EntityRef) -> Option<bool> {
+        let t = self.native_entity_target(entity)?;
+        if let Some(g) = self.native_target_guest(t) {
+            return Some(if t == Target::Player {
+                self.player.as_ref()?.collision.below
+            } else {
+                g.vertical_collision_below
+            });
+        }
+        match t {
+            Target::Player => Some(self.player.as_ref()?.collision.below),
+            Target::Mob(id) => Some(
+                self.mobs
+                    .iter()
+                    .find(|m| m.id == id && !m.removed)?
+                    .vertical_collision_below,
+            ),
+            _ => None,
+        }
+    }
+    /// How many blocks the living entity has fallen (`Entity.fallDistance`).
+    pub(super) fn entity_fall_distance(&self, entity: EntityRef) -> Option<f64> {
+        let t = self.native_entity_target(entity)?;
+        match t {
+            Target::Player => Some(self.player.as_ref()?.fall_distance),
+            Target::Guest(conn) => {
+                let g = self.command_guest(conn)?;
+                Some(
+                    g.motion
+                        .as_deref()
+                        .map(|m| m.fall_distance)
+                        .or_else(|| g.loaded_body.map(|b| b.fall_distance))
+                        .unwrap_or(0.0),
+                )
+            }
+            Target::Mob(id) => Some(
+                self.mobs
+                    .iter()
+                    .find(|m| m.id == id && !m.removed)?
+                    .fall_distance,
+            ),
+            _ => None,
+        }
+    }
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
-    /// corner. A display's corners both equal its position. None for the kinds
-    /// whose box Horizon doesn't keep (markers, End crystals, the dragon); a
-    /// dragon part's is its own. API 379.
+    /// corner. Tracked client copies include End crystals and resized displays.
+    /// A dragon part has its own box. None if no box is available. API 379.
     pub(super) fn entity_bounding_box(&self, entity: EntityRef) -> Option<[[f64; 3]; 2]> {
-        if !self.is_logical_server()
-            && let Some(bounds) = self.native_client_display_bounds(entity)
-        {
-            return Some(corners(bounds));
+        if !self.is_logical_server() {
+            if let Some(bounds) = self.native_client_display_bounds(entity) {
+                return Some(corners(bounds));
+            }
+            if let Some(bounds) = self.native_client_tracked_bounds(entity) {
+                return Some(corners(bounds));
+            }
         }
         let t = self.native_entity_read_target(entity)?;
-        if let Some(p) = self.native_client_player(t) {
+        // The player in place: a client's own, or on the server the player whose turn runs. That
+        // player's body is in `self.player` for the turn, so its guest record holds none and would
+        // give a standing box at scale 1 whatever its pose and scale.
+        if t == Target::Player
+            && let Some(p) = &self.player
+        {
             return Some(corners(p.bounds()));
         }
         if let Some(g) = self.native_target_guest(t) {
@@ -362,6 +475,11 @@ impl Game<'_> {
     /// The height of the entity's eyes above its feet (`Entity.getEyeHeight`).
     /// API 379.
     pub(super) fn entity_eye_height(&self, entity: EntityRef) -> Option<f64> {
+        if !self.is_logical_server()
+            && let Some(eye) = self.native_client_tracked_eye_height(entity)
+        {
+            return Some(eye);
+        }
         Some(self.target_eye_height(self.native_entity_read_target(entity)?))
     }
     /// Where the entity's eyes are (`Entity.getEyePosition`). API
@@ -383,53 +501,103 @@ impl Game<'_> {
         let [yaw, pitch] = self.entity_rotation(entity)?;
         Some(turned_view_vector(yaw, pitch, -90.0))
     }
-    /// `Entity.mainSupportingBlockPos` of an entity on the ground: the player's own, kept
-    /// as it moved, or the one `Entity.checkSupportingBlock` finds under the box of any
-    /// other that stands.
+    /// `Entity.mainSupportingBlockPos` of an entity on the ground: a player's, guest's, or
+    /// nonliving body's retained support (never rescanning collisions), or the one
+    /// `Entity.checkSupportingBlock` finds under the box of a standing mob or armor stand.
     fn native_supporting_block(&self, entity: EntityRef, t: Target) -> Option<BlockPos> {
         if t == Target::Player
             && let Some(player) = &self.player
         {
             return player.ground.supporting_block;
         }
+        if let Some(g) = self.native_target_guest(t) {
+            return g.motion.as_deref().and_then(|m| m.ground.supporting_block);
+        }
         if !self.entity_on_ground(entity)? {
             return None;
         }
-        let (position, bounds) = match self.native_target_guest(t) {
-            Some(g) => (
-                Vec3::new(g.position[0], g.position[1], g.position[2]),
-                g.bounds(),
-            ),
-            None => {
-                with_entity!(self, self.native_walk_entity(entity.id())?, e => (e.position(), e.bounds()))
-            }
-        };
+        let handle = self.native_walk_entity(entity.id())?;
+        if !matches!(handle, EntityHandle::Mob(_) | EntityHandle::ArmorStand(_)) {
+            return with_entity!(self, handle, e => e.move_support());
+        }
+        let (position, bounds) = with_entity!(self, handle, e => (e.position(), e.bounds()));
         self.supporting_block(position, bounds)
     }
     /// The block the entity stands on (`Entity.getOnPos`). API 379.
     pub(super) fn entity_on_block(&self, entity: EntityRef) -> Option<[i32; 3]> {
-        let t = self.native_entity_target(entity)?;
-        let [x, y, z] = self.entity_position(entity)?;
-        Some(on_block_position(
-            self.native_supporting_block(entity, t),
-            Vec3::new(x, y, z),
-        ))
+        if let Some(t) = self.native_entity_target(entity) {
+            let [x, y, z] = self.entity_position(entity)?;
+            return Some(on_block_position(
+                self.native_supporting_block(entity, t),
+                Vec3::new(x, y, z),
+            ));
+        }
+        // A player body (the integrated host, or the acting guest swapped into
+        // it) and hub guests also answer through their retained motion, as
+        // `PlayerRef::on_block` reads them, when no resident row names the
+        // handle. The epoch and entity id must name that body.
+        if self.native_lifecycle.epoch() == Some(entity.epoch()) {
+            if let Some(p) = &self.player
+                && u32::try_from(p.entity_id).ok() == Some(entity.id())
+            {
+                return Some(on_block_position(p.ground.supporting_block, p.position));
+            }
+            if let Some(host) = &self.lan
+                && let Ok(id) = i32::try_from(entity.id())
+                && let Some(g) = host.hub.guests.iter().find(|g| g.entity_id == id)
+            {
+                return Some(on_block_position(
+                    g.motion.as_deref().and_then(|m| m.ground.supporting_block),
+                    Vec3::new(g.position[0], g.position[1], g.position[2]),
+                ));
+            }
+        }
+        None
     }
-    /// What the entity looks at within `distance` blocks of its eyes: `Entity.pick`'s block
-    /// ray along the view vector, outlines and no fluids.
     pub(super) fn entity_pick(&self, entity: EntityRef, distance: f64) -> Option<ClipHit> {
-        if !(distance.is_finite() && distance >= 0.0) {
+        self.entity_pick_with_fluids(entity, distance, false)
+    }
+    /// View vector used by `Entity.pick`: living entities use head yaw
+    /// (`LivingEntity.getViewYRot(1.0F)`), non-living entities use entity yaw.
+    fn entity_pick_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        let target = self.native_entity_read_target(entity)?;
+        let rotation = self.target_rotation(target);
+        let head = match target {
+            Target::Mob(id) => self.mob_by_id(id).map(|mob| mob.head_yaw),
+            Target::Player | Target::Guest(_) => {
+                self.native_target_guest(target).map(|guest| guest.head_yaw)
+            }
+            _ => None,
+        };
+        Some(pick_vector(rotation, head))
+    }
+    /// What the entity looks at within `distance` blocks of its eyes: `Entity.pick(distance,
+    /// 1.0F, includeFluids)` along its view vector, outlines and optional fluids.
+    pub(super) fn entity_pick_with_fluids(
+        &self,
+        entity: EntityRef,
+        distance: f64,
+        include_fluids: bool,
+    ) -> Option<ClipHit> {
+        if !distance.is_finite() {
             return None;
         }
         let from = self.entity_eye_position(entity)?;
-        let to = ray_end(from, self.entity_view_vector(entity)?, distance);
-        self.level_clip(
+        let to = ray_end(from, self.entity_pick_view_vector(entity)?, distance);
+        let fluids = if include_fluids {
+            ClipFluid::Any
+        } else {
+            ClipFluid::None
+        };
+        let outcome = self.level_clip_typed(
             self.entity_level(entity)?,
             from,
             to,
             ClipBlock::Outline,
-            ClipFluid::None,
-        )
+            fluids,
+            mod_api::CollisionContext::Entity(entity),
+        );
+        Self::clip_outcome_to_legacy_hit(outcome, from, to)
     }
     /// The square of the distance from the entity's feet to `pos`
     /// (`Entity.distanceToSqr`). API 379.
@@ -501,6 +669,15 @@ mod tests {
 
     #[test]
     fn a_pick_ray_ends_a_distance_along_the_look() {
+        let look = super::pick_vector([90.0, 0.0], Some(0.0));
+        assert_near(look, [0.0, 0.0, 1.0]);
+        if let Ok(expected) = std::env::var("HORIZON_PICK_VECTOR") {
+            let mut xyz = expected.split_whitespace();
+            assert_near(
+                look,
+                std::array::from_fn(|_| xyz.next().unwrap().parse().unwrap()),
+            );
+        }
         assert_eq!(
             super::ray_end([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], 4.5),
             [1.0, -2.5, 3.0]
@@ -508,6 +685,11 @@ mod tests {
         assert_eq!(
             super::ray_end([1.0, 2.0, 3.0], [0.6, 0.0, 0.8], 0.0),
             [1.0, 2.0, 3.0]
+        );
+        // Negative finite distances cast along `-view_vector`.
+        assert_eq!(
+            super::ray_end([1.0, 2.0, 3.0], [0.0, -1.0, 0.0], -2.5),
+            [1.0, 4.5, 3.0]
         );
     }
 
@@ -581,7 +763,19 @@ mod tests {
             let down = game.entity_pick(entity, 3.0).unwrap();
             assert_eq!((down.block, down.face), ([1, 64, 0], BlockFace::Up));
             assert_near(down.location, [1.5, 65.0, 0.5]);
+            // Negative finite distance casts along -view_vector (upward when looking down).
+            let up = game.entity_pick(entity, -1.0).unwrap();
+            assert!(up.miss);
+            // Head yaw drives living entity pick even when body yaw differs.
+            game.mobs[0].position = Vec3::new(0.5, 65.0, 0.5);
+            game.mobs[0].yaw = 90.0;
+            game.mobs[0].head_yaw = 0.0;
+            game.mobs[0].head_pitch = 0.0;
+            let head_hit = game.entity_pick(entity, 3.0).unwrap();
+            assert!(!head_hit.miss);
+            assert_eq!(head_hit.block, wall);
             // Looking down 45 degrees tilts the up vector forward.
+            game.mobs[0].yaw = 0.0;
             game.mobs[0].head_pitch = 45.0;
             assert_near(
                 game.entity_up_vector(entity).unwrap(),
@@ -591,9 +785,9 @@ mod tests {
                     std::f64::consts::FRAC_1_SQRT_2,
                 ],
             );
-            // A ray without a length, or with none, or from a stale handle: nothing.
-            assert!(game.entity_pick(entity, -1.0).is_none());
+            // A non-finite distance or stale handle returns nothing.
             assert!(game.entity_pick(entity, f64::NAN).is_none());
+            assert!(game.entity_pick(entity, f64::INFINITY).is_none());
             let stale = EntityRef::new(mod_api::WorldEpoch::new(entity.epoch().get() + 1), 40);
             assert!(game.entity_pick(stale, 3.0).is_none());
             assert!(game.entity_on_block(stale).is_none());
@@ -605,6 +799,43 @@ mod tests {
     fn corners_are_lowest_then_highest() {
         let b = Aabb::new(Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0));
         assert_eq!(super::corners(b), [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    }
+
+    /// `/attribute @s minecraft:scale base set 2` makes a player's box 1.2 wide and 3.6 high
+    /// (`Avatar.POSES` standing, 0.6 x 1.8, times the scale). The server reads that box
+    /// during the player's own turn too, when the body is out of the guest record.
+    #[test]
+    #[ignore = "daily"]
+    fn the_server_reads_the_acting_players_own_box() {
+        use horizon_client::motion::PlayerMotion;
+        fn size(game: &super::super::Game<'_>, player: EntityRef) -> [f64; 3] {
+            let [lo, hi] = game.entity_bounding_box(player).unwrap();
+            std::array::from_fn(|i| hi[i] - lo[i])
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let mut motion = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+            let k = motion.attributes.key("minecraft:scale").unwrap();
+            let h = motion.attributes.get_instance(Some(k)).unwrap().unwrap();
+            motion
+                .attributes
+                .edit(&h, |a, o| a.set_base_value(2.0, o))
+                .unwrap();
+            motion.refresh_dimensions().unwrap();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(1, |g| g.motion = Some(Box::new(motion)))
+                .unwrap();
+
+            assert_near(size(game, player), [1.2, 3.6, 1.2]);
+            game.as_guest(1, |game| {
+                assert_eq!(
+                    game.native_entity_target(player),
+                    Some(super::super::commands::Target::Player)
+                );
+                assert_near(size(game, player), [1.2, 3.6, 1.2]);
+            })
+            .unwrap();
+        });
     }
 
     #[test]
@@ -730,6 +961,65 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn player_set_sneaking_sets_a_guests_shift_key() {
+        fn fake_shift<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut bool {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .shift_key_down
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            // A fake guest crouches, then stands.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap();
+            let guest_sneaking = |game: &mut super::super::Game<'_>| {
+                let host = game.lan.as_mut().unwrap();
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == 2)
+                    .unwrap()
+                    .sneaking
+            };
+            assert!(game.player_set_sneaking(fake, true));
+            assert!(*fake_shift(game));
+            assert!(guest_sneaking(game));
+            assert!(game.player_set_sneaking(fake, false));
+            assert!(!*fake_shift(game));
+            assert!(!guest_sneaking(game));
+            // The acting guest (swapped in) moves its record too, not only the body.
+            let conn = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 2)
+                .unwrap()
+                .conn;
+            assert!(
+                game.as_guest(conn, |g| {
+                    assert!(g.player_set_sneaking(fake, true));
+                    guest_sneaking(g)
+                })
+                .unwrap()
+            );
+            assert!(
+                guest_sneaking(game),
+                "the record keeps the acting guest's sneak"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn only_a_mount_its_rider_controls_takes_the_riders_speed() {
         use super::super::commands::Target;
         use horizon_client::mobs::{Mob, equine::Rider};
@@ -749,6 +1039,402 @@ mod tests {
             assert!(!game.native_steered(Target::Mob(31)));
             game.mobs[1].rider.as_mut().unwrap().steer = true;
             assert!(game.native_steered(Target::Mob(31)));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_collision_flags_and_fall_distance_follow_a_mobs_last_move() {
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::{
+            chunk::Chunk,
+            health::{DamageHooks, DamageLevel, LentLevel},
+            mobs::Mob,
+        };
+        use horizon_world::move_gate::MoveGate;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            if !game.world.chunks.contains_key(&(0, 0)) {
+                game.world
+                    .chunks
+                    .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            }
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in 0..=3 {
+                for z in 0..=2 {
+                    game.world.set(x, 63, z, stone).unwrap();
+                }
+            }
+            for y in 64..=66 {
+                for z in 0..=2 {
+                    game.world.set(2, y, z, stone).unwrap();
+                }
+            }
+            for x in 0..=1 {
+                for z in 0..=2 {
+                    game.world.set(x, 67, z, stone).unwrap();
+                }
+            }
+
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs
+                .push(Mob::new(40, kind, Vec3::new(1.5, 64.0, 1.5), 0.0));
+            let zombie = game.entity(40).unwrap();
+            assert_eq!(zombie.horizontal_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision_below(game), Some(false));
+            assert_eq!(zombie.fall_distance(game), Some(0.0));
+
+            let step_mob =
+                |game: &mut super::super::Game<'_>, pos: Vec3, vel: Vec3, on_ground: bool| {
+                    game.mobs[0].position = pos;
+                    game.mobs[0].velocity = vel;
+                    game.mobs[0].on_ground = on_ground;
+                    let mut mobs = std::mem::take(&mut game.mobs);
+                    let mut lent = LentLevel::take(&mut game.world);
+                    let mut gate = MoveGate::new();
+                    {
+                        let w = game.mob_world_base(&[]);
+                        let mut level = DamageLevel::lent(
+                            &game.world,
+                            game.pack.assets.registry,
+                            &mut lent,
+                            None,
+                            None,
+                            &DamageHooks::NONE,
+                        );
+                        mobs[0].do_move(&w, &mut level, &mut Vec::new(), &mut gate);
+                    }
+                    lent.give_back(&mut game.world);
+                    game.mobs = mobs;
+                };
+
+            // Horizontal move into wall at x = 2: horizontalCollision without vertical collision.
+            step_mob(
+                game,
+                Vec3::new(1.5, 64.0, 1.5),
+                Vec3::new(0.5, 0.0, 0.0),
+                true,
+            );
+            assert_eq!(zombie.horizontal_collision(game), Some(true));
+            assert_eq!(zombie.vertical_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision_below(game), Some(false));
+            assert_eq!(
+                game.entity_horizontal_collision(zombie),
+                zombie.horizontal_collision(game)
+            );
+            assert_eq!(
+                game.entity_vertical_collision(zombie),
+                zombie.vertical_collision(game)
+            );
+            assert_eq!(
+                game.entity_vertical_collision_below(zombie),
+                zombie.vertical_collision_below(game)
+            );
+            assert_eq!(
+                game.entity_fall_distance(zombie),
+                zombie.fall_distance(game)
+            );
+
+            // Upward move into ceiling at y = 67: verticalCollision = true, verticalCollisionBelow = false.
+            step_mob(
+                game,
+                Vec3::new(0.5, 64.8, 1.5),
+                Vec3::new(0.0, 0.5, 0.0),
+                false,
+            );
+            assert_eq!(zombie.horizontal_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision(game), Some(true));
+            assert_eq!(zombie.vertical_collision_below(game), Some(false));
+
+            // Open-air fall accumulates fallDistance and clears collision flags.
+            step_mob(
+                game,
+                Vec3::new(0.5, 75.0, 0.5),
+                Vec3::new(0.0, -0.5, 0.0),
+                false,
+            );
+            assert_eq!(zombie.horizontal_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision_below(game), Some(false));
+            let fell = zombie.fall_distance(game).unwrap();
+            assert!((fell - 0.5).abs() < 1e-6, "got {fell}");
+
+            // Landing on floor sets verticalCollisionBelow and resets fallDistance to 0.
+            step_mob(
+                game,
+                Vec3::new(0.5, 64.2, 1.5),
+                Vec3::new(0.0, -0.5, 0.0),
+                false,
+            );
+            assert_eq!(zombie.vertical_collision(game), Some(true));
+            assert_eq!(zombie.vertical_collision_below(game), Some(true));
+            assert_eq!(zombie.fall_distance(game), Some(0.0));
+
+            // `noPhysics` clears all three collision flags (`Entity.move`).
+            assert!(zombie.set_no_physics(game, true));
+            step_mob(
+                game,
+                Vec3::new(1.5, 64.0, 1.5),
+                Vec3::new(0.5, -0.5, 0.0),
+                false,
+            );
+            assert_eq!(zombie.horizontal_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision(game), Some(false));
+            assert_eq!(zombie.vertical_collision_below(game), Some(false));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_collision_flags_and_fall_distance_follow_a_players_last_accepted_move() {
+        use super::super::native_guest_turn_tests::with_guests;
+        use horizon_client::{chunk::Chunk, lan::guest::InboxItem};
+        use horizon_protocol::packets::play::{self, Serverbound as S};
+        use mod_api::{Flow, Hooks, PlayerMoveEvent, ServerHost};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        struct VetoHook(Arc<AtomicBool>);
+        #[mod_api::__subscriptions]
+        impl Hooks for VetoHook {
+            fn player_move(&self, _: &mut dyn ServerHost, _: &mut PlayerMoveEvent) -> Flow {
+                if self.0.load(Ordering::Relaxed) {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+        }
+
+        let cancel_moves = Arc::new(AtomicBool::new(false));
+        let mods = vec![mod_api::ModEntry::new(
+            "veto_coll",
+            Box::new(VetoHook(cancel_moves.clone())),
+        )]
+        .into();
+
+        mod_platform::testing::with_mods(mods, || {
+            with_guests(|game| {
+                if !game.world.chunks.contains_key(&(0, 0)) {
+                    game.world
+                        .chunks
+                        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+                }
+                let stone = game
+                    .pack
+                    .assets
+                    .registry
+                    .default_state("minecraft:stone")
+                    .unwrap();
+                for x in 2..=6 {
+                    for z in 4..=6 {
+                        game.world.set(x, 63, z, stone).unwrap();
+                    }
+                }
+
+                let start = [3.0, 66.0, 5.0];
+                let hub = &mut game.lan.as_mut().unwrap().hub;
+                hub.ticks = 10;
+                hub.update_guest(13, |g| {
+                    g.position = start;
+                    g.first_good = start;
+                    g.on_ground = false;
+                    g.load_timeout = 0;
+                    g.level_entered = 0;
+                    g.last_reported = (start, [0.0, 0.0]);
+                    g.loaded = true;
+                });
+
+                let player = game.entity(13).unwrap();
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(false));
+                assert_eq!(player.vertical_collision_below(game), Some(false));
+                assert_eq!(player.fall_distance(game), Some(0.0));
+
+                let send_move = |game: &mut super::super::Game<'_>, pos: [f64; 3], flags: u8| {
+                    game.lan.as_mut().unwrap().hub.ticks += 1;
+                    game.lan.as_mut().unwrap().hub.update_guest(13, |g| {
+                        g.inbox.push_back(InboxItem::Packet(
+                            S::MovePlayerPos(play::MovePlayerPos {
+                                x: pos[0],
+                                y: pos[1],
+                                z: pos[2],
+                                flags,
+                            }),
+                            None,
+                        ));
+                        g.inbox.push_back(InboxItem::Packet(
+                            S::ClientTickEnd(horizon_protocol::packets::Empty),
+                            None,
+                        ));
+                    });
+                    game.level_pass.packets_drained = false;
+                    game.tick_lan_packets();
+                    game.tick_guests();
+                };
+
+                // Open-air fall accumulates `fall_distance` and clears collision flags.
+                send_move(game, [3.0, 65.2, 5.0], 0);
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(false));
+                assert_eq!(player.vertical_collision_below(game), Some(false));
+                assert!((player.fall_distance(game).unwrap() - 0.8).abs() < 1e-6);
+
+                // Landing onto y = 64 with a colliding downward delta within `1e-7` sets
+                // `verticalCollision` + `verticalCollisionBelow` and resets `fall_distance`
+                // (`ServerGamePacketListenerImpl` + `Entity.move`).
+                send_move(game, [3.0, 64.6, 5.0], 0);
+                send_move(game, [3.0, 64.0 - 5.0e-8, 5.0], 1);
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(true));
+                assert_eq!(player.vertical_collision_below(game), Some(true));
+                assert_eq!(player.fall_distance(game), Some(0.0));
+
+                // Horizontal-only move with packet `horizontalCollision` bit (flags = 1 | 2):
+                // `horizontal_collision` becomes true and `vertical_collision*` stay preserved
+                // (`ServerPlayer.isLocalInstanceAuthoritative() == false`).
+                send_move(game, [3.2, 64.0 - 5.0e-8, 5.0], 3);
+                assert_eq!(player.horizontal_collision(game), Some(true));
+                assert_eq!(player.vertical_collision(game), Some(true));
+                assert_eq!(player.vertical_collision_below(game), Some(true));
+
+                // Vetoed move (`Flow::Cancel`) does not alter the last accepted flags.
+                cancel_moves.store(true, Ordering::Relaxed);
+                send_move(game, [3.2, 64.4, 5.0], 0);
+                cancel_moves.store(false, Ordering::Relaxed);
+                assert_eq!(player.horizontal_collision(game), Some(true));
+                assert_eq!(player.vertical_collision(game), Some(true));
+                assert_eq!(player.vertical_collision_below(game), Some(true));
+
+                // While swapped in as the acting guest, the same values are read live from `PlayerMotion`.
+                assert!(game.entity_set_fall_distance(player, 4.25));
+                let during_turn = game
+                    .as_guest(13, |g| {
+                        (
+                            player.horizontal_collision(g),
+                            player.vertical_collision(g),
+                            player.vertical_collision_below(g),
+                            player.fall_distance(g),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(
+                    during_turn,
+                    (Some(true), Some(true), Some(true), Some(4.25))
+                );
+
+                // Spectator mode (`noPhysics`) moves freely through stone and clears
+                // `vertical_collision*` (`Entity.move`), while `horizontal_collision` follows
+                // `packet.horizontalCollision()` (`setOnGroundWithMovement`).
+                game.lan.as_mut().unwrap().hub.update_guest(13, |g| {
+                    g.awaiting_teleport = None;
+                    g.game_mode = 3;
+                });
+                send_move(game, [3.4, 63.5, 5.0], 0);
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(false));
+                assert_eq!(player.vertical_collision_below(game), Some(false));
+
+                // Respawn clears stale collision flags (`PlayerList.respawn`).
+                game.lan.as_mut().unwrap().hub.update_guest(13, |g| {
+                    g.dead = true;
+                    g.health = 0.0;
+                    g.horizontal_collision = true;
+                    g.vertical_collision = true;
+                    g.vertical_collision_below = true;
+                });
+                game.guest_respawn(13);
+                assert_eq!(player.horizontal_collision(game), Some(false));
+                assert_eq!(player.vertical_collision(game), Some(false));
+                assert_eq!(player.vertical_collision_below(game), Some(false));
+            });
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_collision_flags_and_fall_distance_return_none_for_missing_non_living_and_client() {
+        use super::super::dragon::Dragon;
+        use super::super::execution_role::ExecutionRole;
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::{
+            entities::{ArmorStand, ItemEntity},
+            items::ItemStack,
+            mobs::Mob,
+            motion::PlayerMotion,
+        };
+        use horizon_protocol::connection::Pipe;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+
+            // Non-living and non-Mob/non-Player entities return `None`.
+            game.dropped.push(ItemEntity::new(
+                111,
+                ItemStack::new("minecraft:stone", 1),
+                Vec3::ZERO,
+                Vec3::ZERO,
+                0.0,
+            ));
+            game.armor_stands
+                .push(ArmorStand::new(112, Vec3::ZERO, 0.0));
+            let mut dragon = Dragon::new(Vec3::new(0.0, 80.0, 0.0), 0.0, 0);
+            dragon.id = 200;
+            game.dragon.replace(dragon);
+
+            for id in [111, 112, 200] {
+                let handle = game.entity(id).unwrap();
+                assert_eq!(handle.horizontal_collision(game), None);
+                assert_eq!(handle.vertical_collision(game), None);
+                assert_eq!(handle.vertical_collision_below(game), None);
+                assert_eq!(handle.fall_distance(game), None);
+            }
+
+            // Stale / removed mob handles return `None`.
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs.push(Mob::new(40, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(40).unwrap();
+            assert_eq!(zombie.horizontal_collision(game), Some(false));
+            game.mobs.clear();
+            assert_eq!(zombie.horizontal_collision(game), None);
+            assert_eq!(zombie.vertical_collision(game), None);
+            assert_eq!(zombie.vertical_collision_below(game), None);
+            assert_eq!(zombie.fall_distance(game), None);
+
+            // Client side: server-only reads return `None`.
+            game.options.execution_role = ExecutionRole::Client;
+            game.options.dedicated = None;
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "CollisionClient").unwrap();
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            remote.profile = 42;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local = game.entity(7).unwrap();
+            assert_eq!(local.horizontal_collision(game), None);
+            assert_eq!(local.vertical_collision(game), None);
+            assert_eq!(local.vertical_collision_below(game), None);
+            assert_eq!(local.fall_distance(game), None);
         });
     }
 }

@@ -45,7 +45,7 @@ Every part of an API has one level, shown in its reference and its surface page.
 
 - **Promotion.** Experimental → preview when it has what the table asks. Preview → stable when real users (a published
   mod, a host's script, an agent's tool) used it for a whole line and nothing broke. The maintainers' orchestrator
-  proposes the promotion with the evidence (the compatibility tests, the complete docs, that line of use) and Ludovic
+  proposes the promotion with the evidence (the compatibility tests, the complete docs, that line of use) and the council
   approves it.
 - **Horizon-only by design.** An API is stable only for what Horizon itself does; a vanilla concept it exposes (a block
   id, a command, a `server.properties` key) changes when vanilla changes it, with a version port
@@ -73,7 +73,7 @@ Every preview and stable API has tests that run old users against the current co
 | Server | `api::ROUTES` against `route()` (generated reference); a `server.toml` from each release line parses to the same settings; golden replies per endpoint |
 | Launcher | the generated reference; golden `--json` output per command |
 | Launch | the generated reference, which holds `--launch-api`'s reply; every listed option is accepted; `horizon-prepare`'s `--progress json` lines (`progress_json_lines_keep_their_shape`), its `--launch-api` reply and options (`launch_api::tests`, `launch_api_options_are_in_the_help`) |
-| Shader API | the generated reference (`shaders-reference-0.2.md`); the example pack, every template and the fixture packs pass `horizon-shader check` (`the_example_pack_passes`, `every_template_makes_a_pack_that_passes`, the fixture tests in `tests/it/check.rs`) |
+| Shader API | the generated reference (`shaders-reference-0.2.md`); the example pack, every template and the fixture packs pass `horizon-shader check` (`the_example_pack_passes`, `every_template_makes_a_pack_that_passes`, the fixture tests in `crates/horizon-shader-api/tests/it/check.rs`) |
 | Data formats | a sample file of every version a reader accepts, read by today's reader |
 
 The generated references are the API's own diff: a pull request that changes an API changes its reference, and the

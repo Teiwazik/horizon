@@ -23,6 +23,7 @@ use horizon_core::{
 use horizon_mod_package::content::{
     Block, BlockEntityType, BlockShapes, Content, CreativeTab, EntityType, FluidLook, MenuType,
     MobEffect, Rarity, StateProperty, StateValues, VanillaBlockShapes, VanillaShape,
+    sort_creative_tabs,
 };
 use horizon_mod_package::manifest::{
     JarInputsError, JarRef, collect_jar_requirements, missing_jars,
@@ -131,8 +132,16 @@ pub fn block_menus(mods: &[ContentMod]) -> Vec<(String, String)> {
         .collect()
 }
 
-static FLUID_LOOKS: std::sync::RwLock<BTreeMap<String, FluidLook>> =
-    std::sync::RwLock::new(BTreeMap::new());
+struct FluidLooks {
+    by_id: BTreeMap<String, FluidLook>,
+    // Ambiguous declarations cannot safely drain back to either source.
+    by_bucket: BTreeMap<String, Option<String>>,
+}
+
+static FLUID_LOOKS: std::sync::RwLock<FluidLooks> = std::sync::RwLock::new(FluidLooks {
+    by_id: BTreeMap::new(),
+    by_bucket: BTreeMap::new(),
+});
 
 /// Remembers how the mods' fluids look (`data/<id>/horizon/fluid/`), for what the client draws.
 pub fn set_fluid_looks(mods: &[ContentMod]) {
@@ -142,7 +151,27 @@ pub fn set_fluid_looks(mods: &[ContentMod]) {
         .map(|f| (f.id.clone(), f.clone()))
         .collect();
     crate::fluid_models::set_world_looks(looks.values());
-    *FLUID_LOOKS.write().unwrap_or_else(|e| e.into_inner()) = looks;
+    let mut by_bucket = BTreeMap::new();
+    for look in looks.values() {
+        if let Some(item) = &look.bucket_item
+            && !look.world.as_ref().is_some_and(|world| world.bucket)
+        {
+            by_bucket
+                .entry(item.clone())
+                .and_modify(|fluid| *fluid = None)
+                .or_insert_with(|| Some(look.id.clone()));
+        }
+    }
+    *FLUID_LOOKS.write().unwrap_or_else(|e| e.into_inner()) = FluidLooks {
+        by_id: looks,
+        by_bucket,
+    };
+}
+
+/// Resolve a non-generated filled container to its unique declared source.
+pub fn declared_bucket_fluid<T>(item: &str, resolve: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+    let looks = FLUID_LOOKS.read().unwrap_or_else(|e| e.into_inner());
+    resolve(looks.by_bucket.get(item)?.as_deref()?)
 }
 
 /// Registers the world fluids the mods declare, before any block table is read from the root.
@@ -152,7 +181,7 @@ pub fn register_world_fluids(
 ) -> std::result::Result<Vec<String>, horizon_world::fluid::ModFluidRegistrationError> {
     let mut names = Vec::new();
     for look in mods.iter().flat_map(|m| &m.content.fluids) {
-        let Some(world) = look.world else { continue };
+        let Some(world) = &look.world else { continue };
         let flowing_id = look.flowing_id();
         names.push(look.id.clone());
         names.push(flowing_id.clone());
@@ -173,15 +202,28 @@ pub fn register_world_fluids(
 
 #[path = "mod_content_fluid_declarations.rs"]
 mod fluid_declarations;
-pub use fluid_declarations::accept_world_fluids;
+pub use fluid_declarations::{accept_world_fluids, native_world_bucket};
 
 /// How the fluid `id` looks, when a mod declares it.
 pub fn fluid_look(id: &str) -> Option<FluidLook> {
     FLUID_LOOKS
         .read()
         .unwrap_or_else(|e| e.into_inner())
+        .by_id
         .get(id)
         .cloned()
+}
+
+/// A snapshot of every declared fluid look, for a published resource generation: the
+/// geometry built for a pack keeps this copy, so a later reload's staging (which rewrites
+/// [`FLUID_LOOKS`] before the new pack is published, and is not rolled back when a reload
+/// listener fails) cannot pair staged appearances with the still-active atlas.
+pub fn fluid_looks_snapshot() -> BTreeMap<String, FluidLook> {
+    FLUID_LOOKS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_id
+        .clone()
 }
 
 /// JSON with its object keys in file order, so a rewritten table differs
@@ -917,6 +959,26 @@ impl std::fmt::Display for UnknownBaseBlock {
 }
 impl std::error::Error for UnknownBaseBlock {}
 
+/// One content mod's declarations refused the content root (an unknown
+/// template or sound block, ...): the root can load without that mod.
+#[derive(Debug)]
+pub struct ContentModRefused {
+    /// The mod whose declarations were refused.
+    pub id: String,
+    /// Why, as the declaration's check said it.
+    pub error: Box<dyn std::error::Error>,
+}
+impl std::fmt::Display for ContentModRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+impl std::error::Error for ContentModRefused {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.error)
+    }
+}
+
 /// A native block entity declaration uses vanilla's reserved namespace.
 #[derive(Debug)]
 pub struct ReservedBlockEntityNamespace {
@@ -1006,8 +1068,15 @@ struct NewItem {
     arm_pose: Option<horizon_mod_package::content::ArmPose>,
     /// Explicit standing/wall placement: wall block, attachment direction, hanging sign.
     wall_pair: Option<(String, &'static str, bool)>,
+    /// Own mod block id for a generated `BlockItem`, so `block-behaviours.json`
+    /// points `fields.block` at the mod block even when cloning a template with
+    /// a shared item.
+    generated_block: Option<String>,
     template: Option<String>,
 }
+
+#[path = "mod_content_lang.rs"]
+mod lang_names;
 
 struct Plan<'a> {
     blocks: Vec<NewBlock<'a>>,
@@ -1030,11 +1099,27 @@ struct Plan<'a> {
     defaults: BTreeMap<String, u32>,
     /// The gameplay rows' sound objects, by block, for `sounds` overrides.
     sounds: BTreeMap<String, J>,
-    /// The mods' creative tabs, in mod order.
+    /// The mods' creative tabs, in display order.
     tabs: Vec<&'a CreativeTab>,
     /// The mods' English names of their items and blocks (`item.<ns>.<path>`,
     /// `block.<ns>.<path>`), for the search tab.
     names: BTreeMap<String, String>,
+    /// Resolved `suspicious_stew_effects` declared by mod blocks, keyed by block id.
+    stew_effects: BTreeMap<String, Vec<(String, i32)>>,
+}
+
+/// Freeze the component types native mods register, from network id `first`, for the wire
+/// codec and for the item patch decoder alike. Recipes decode component patches as their
+/// content loads, so both must know the names before any content is read.
+pub fn install_components(
+    first: i32,
+    names: Vec<String>,
+) -> std::result::Result<(), horizon_protocol::item::custom::InstallError> {
+    horizon_protocol::item::custom::install(first, names)?;
+    horizon_items::item_data::component_values::register_native_component_types(
+        horizon_protocol::item::custom::entries().map(|(_, name)| name),
+    );
+    Ok(())
 }
 
 /// Component types present in the vanilla item table.
@@ -1308,7 +1393,27 @@ mod light_rows;
 use entity_sounds::mod_entity_row;
 
 impl<'a> Plan<'a> {
+    #[cfg(test)]
     fn new(base: &Path, mods: &'a [ContentMod]) -> Result<Self> {
+        Self::new_owned(base, mods, &mut None)
+    }
+
+    /// [`Plan::new`], with an error in one mod's declarations wrapped in a
+    /// [`ContentModRefused`] naming that mod.
+    fn of_mods(base: &Path, mods: &'a [ContentMod]) -> Result<Self> {
+        let mut owner = None;
+        Self::new_owned(base, mods, &mut owner).map_err(|error| match owner {
+            Some(id) => ContentModRefused {
+                id: id.to_owned(),
+                error,
+            }
+            .into(),
+            None => error,
+        })
+    }
+
+    /// `owner` is the mod whose declarations are being read when an error returns.
+    fn new_owned(base: &Path, mods: &'a [ContentMod], owner: &mut Option<&'a str>) -> Result<Self> {
         let vanilla_items = match base.join("items.json").exists() {
             true => match read_json(&base.join("items.json"))? {
                 J::Obj(entries) => entries.into_iter().map(|(id, _)| id).collect(),
@@ -1370,6 +1475,7 @@ impl<'a> Plan<'a> {
             };
             let mut ids: BTreeSet<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
             for (mod_id, kind) in &block_entity_types {
+                *owner = Some(mod_id);
                 if kind.id.starts_with("minecraft:") {
                     return Err(ReservedBlockEntityNamespace {
                         kind: kind.id.clone(),
@@ -1409,6 +1515,7 @@ impl<'a> Plan<'a> {
                     }
                 }
             }
+            *owner = None;
         }
         let mut blocks = Vec::new();
         let mut next = names.len() as u32;
@@ -1416,6 +1523,7 @@ impl<'a> Plan<'a> {
         sorted.sort_by(|a, b| a.id.cmp(&b.id));
         let mut wanted_sounds = Vec::new();
         for m in &sorted {
+            *owner = Some(&m.id);
             let mut declared: Vec<&Block> = m.content.blocks.iter().collect();
             declared.sort_by(|a, b| a.id.cmp(&b.id));
             for decl in declared {
@@ -1474,6 +1582,18 @@ impl<'a> Plan<'a> {
                     Some(file) => format!("{file}: {}", decl.id),
                     None => decl.id.clone(),
                 };
+                // Its block entity publishes its shapes, so one must stand there: a block entity
+                // type's, or the one a block with a menu gets.
+                if decl.shapes_from_block_entity
+                    && !block_entity_factories.contains_key(decl.id.as_str())
+                    && decl.menu.is_none()
+                {
+                    return Err(format!(
+                        "{decl_label}: shapes_from_block_entity needs a block entity type that \
+                         owns the block"
+                    )
+                    .into());
+                }
                 for key in decl.state_properties.keys() {
                     if properties(default).is_some_and(|p| p.get(key).is_some()) {
                         return Err(format!(
@@ -1650,6 +1770,7 @@ impl<'a> Plan<'a> {
                 });
             }
         }
+        *owner = None;
         // Wall forms inherit the paired block's item, even when their template has no item.
         // `Content` already checked that the blocks belong to the same mod.
         let pairs: Vec<_> = blocks
@@ -1719,11 +1840,13 @@ impl<'a> Plan<'a> {
                         };
                         (wall.clone(), attachment, hanging_sign)
                     }),
+                    generated_block: Some(b.decl.id.clone()),
                     template: None,
                 });
             }
         }
         for m in &sorted {
+            *owner = Some(&m.id);
             for i in &m.content.items {
                 if let Some(block) = &i.block
                     && !defaults.contains_key(block)
@@ -1741,32 +1864,67 @@ impl<'a> Plan<'a> {
                     block: i.block.clone(),
                     arm_pose: i.arm_pose,
                     wall_pair: None,
+                    generated_block: None,
                     template: i.block.is_none().then(|| i.template.clone()),
                 });
             }
         }
+        *owner = None;
         // Block items and standalone items share the same registry. Sort
         // them together by mod ID and entry name before assigning IDs.
         items.sort_by(|a, b| a.rename.to.cmp(&b.rename.to));
-        let mut tabs = Vec::new();
-        let mut lang = BTreeMap::new();
-        for m in &sorted {
-            tabs.extend(m.content.creative_tabs.iter());
-            for ns in &m.content.namespaces {
-                let Ok(bytes) = m.content.file(&format!("assets/{ns}/lang/en_us.json")) else {
-                    continue;
-                };
-                if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-                    lang.extend(map);
+        let mut tabs: Vec<_> = sorted
+            .iter()
+            .flat_map(|m| &m.content.creative_tabs)
+            .collect();
+        sort_creative_tabs(&mut tabs)?;
+        let effects = mob_effects(mods);
+        let mut stew_effects = BTreeMap::new();
+        if blocks
+            .iter()
+            .any(|b| !b.decl.suspicious_stew_effects.is_empty())
+        {
+            let mut known_effects: BTreeSet<String> =
+                effects.iter().map(|e| e.id.clone()).collect();
+            if base.join("registries.json").exists() {
+                let registry = read_json(&base.join("registries.json"))?;
+                if let Some(J::Obj(entries)) = registry
+                    .get("minecraft:mob_effect")
+                    .and_then(|r| r.get("entries"))
+                {
+                    known_effects.extend(entries.iter().map(|(id, _)| id.clone()));
                 }
             }
+            for b in &blocks {
+                if b.decl.suspicious_stew_effects.is_empty() {
+                    continue;
+                }
+                let mut resolved = Vec::with_capacity(b.decl.suspicious_stew_effects.len());
+                for entry in &b.decl.suspicious_stew_effects {
+                    let id = if entry.id.contains(':') {
+                        entry.id.clone()
+                    } else {
+                        format!("minecraft:{}", entry.id)
+                    };
+                    if !known_effects.contains(&id) {
+                        return Err(format!(
+                            "{}: suspicious_stew_effects references unknown mob effect {:?}",
+                            b.decl.id, entry.id
+                        )
+                        .into());
+                    }
+                    resolved.push((id, entry.duration));
+                }
+                stew_effects.insert(b.decl.id.clone(), resolved);
+            }
         }
+        let lang = lang_names::for_mods(&sorted);
         let (vanilla_contexts, warnings) = vanilla_contexts(base, &sorted, &facts, &range)?;
         Ok(Plan {
             blocks,
             items,
             vanilla_items,
-            effects: mob_effects(mods),
+            effects,
             fluids: fluids(mods),
             entity_types: entity_types(mods),
             block_entity_types: block_entity_types
@@ -1782,6 +1940,7 @@ impl<'a> Plan<'a> {
             sounds,
             tabs,
             names: lang,
+            stew_effects,
         })
     }
 
@@ -1885,7 +2044,7 @@ impl<'a> Plan<'a> {
                         row.set("outline", J::Arr(boxes));
                         row.set("outline_edges", J::Arr(shape_edges(shape)));
                     }
-                    if b.decl.scaffolding_collision {
+                    if b.decl.collides_as_scaffolding() {
                         row.set("full_collision", J::Bool(false));
                     } else if let Some(shapes) = b.collision_shapes.as_ref().or(b.shapes.as_ref()) {
                         let shape = &shapes[state_index];
@@ -1915,6 +2074,12 @@ impl<'a> Plan<'a> {
         }
         if p.destroy_overlay == Some(false) {
             row.set("no_destroy_overlay", J::Bool(true));
+        }
+        if let Some(v) = p.ignited_by_lava {
+            row.set("ignited_by_lava", J::Bool(v));
+        }
+        if let Some(v) = p.replaceable {
+            row.set("replaceable", J::Bool(v));
         }
         if let Some(shape) = p.render_shape {
             row.set("render_shape", J::Str(shape.name().into()));
@@ -2032,6 +2197,19 @@ impl<'a> Plan<'a> {
             };
             let mut v = v.clone();
             v.rename(&i.rename, false);
+            // A generated `BlockItem` points at its own mod block in `block-behaviours.json`,
+            // even when its template shares an item whose `fields.block` named another block.
+            if !components
+                && let Some(block) = &i.generated_block
+                && matches!(v.get("class"), Some(J::Arr(classes)) if classes.iter().any(|c| matches!(c, J::Str(name) if name == "BlockItem")))
+            {
+                let mut fields = v
+                    .get("fields")
+                    .cloned()
+                    .unwrap_or(J::Obj(Default::default()));
+                fields.set("block", J::Str(block.clone()));
+                v.set("fields", fields);
+            }
             if components {
                 if i.own_item_name {
                     let key = i.rename.to.replacen(':', ".", 1).replace('/', ".");
@@ -2109,6 +2287,23 @@ impl<'a> Plan<'a> {
             "block-behaviours.json" => {
                 states(doc, "states", false, false)?;
                 block_rules::patch_behaviours_states(&self.blocks, doc);
+                if let Some(J::Arr(state_rows)) = doc.at("states") {
+                    for b in &self.blocks {
+                        let Some(instrument) = b.decl.properties.instrument else {
+                            continue;
+                        };
+                        let first = b.rename.first as usize;
+                        for row in &mut state_rows[first..first + b.order.len()] {
+                            let J::Arr(cols) = row else {
+                                return Err("behaviour state row is not an array".into());
+                            };
+                            if cols.len() <= 8 {
+                                cols.resize(9, J::Null);
+                            }
+                            cols[8] = J::Str(instrument.name().into());
+                        }
+                    }
+                }
                 let Some(J::Arr(blocks)) = doc.at("blocks") else {
                     return Err("no blocks".into());
                 };
@@ -2214,8 +2409,16 @@ impl<'a> Plan<'a> {
                         continue;
                     };
                     // Faces beside a block that occludes nothing are drawn (`Block.shouldRenderFace`).
-                    if !model && b.decl.properties.occludes == Some(false) {
-                        entry.set("can_occlude", J::Bool(false));
+                    if !model {
+                        if b.decl.properties.occludes == Some(false) {
+                            entry.set("can_occlude", J::Bool(false));
+                        }
+                        if let Some(skip) = b.decl.properties.skip_same_block_faces {
+                            entry.set(
+                                "rule",
+                                J::Str(if skip { "same_block" } else { "never" }.into()),
+                            );
+                        }
                     }
                     if model && let Some(schema) = entry.get_mut("schema") {
                         for (property_name, property) in &b.decl.state_properties {
@@ -2499,7 +2702,7 @@ impl<'a> Plan<'a> {
         if collision {
             let mut scaffolding = Vec::new();
             for block in &self.blocks {
-                if block.decl.scaffolding_collision {
+                if block.decl.collides_as_scaffolding() {
                     for offset in 0..block.order.len() {
                         scaffolding.push((block.rename.first as usize + offset) as i32);
                     }
@@ -2507,6 +2710,17 @@ impl<'a> Plan<'a> {
             }
             if !scaffolding.is_empty() {
                 root.insert("scaffolding_collision".into(), Tag::IntArray(scaffolding));
+            }
+            let mut published = Vec::new();
+            for block in &self.blocks {
+                if block.decl.shapes_from_block_entity {
+                    for offset in 0..block.order.len() {
+                        published.push((block.rename.first as usize + offset) as i32);
+                    }
+                }
+            }
+            if !published.is_empty() {
+                root.insert("block_entity_shapes".into(), Tag::IntArray(published));
             }
         }
         let Some(Tag::IntArray(mapping)) = root.get_mut(&JavaString::from("cached_shapes")) else {
@@ -2545,7 +2759,17 @@ impl<'a> Plan<'a> {
             row.set("column", J::Num((slot % 5).into()));
             row.set("page", J::Num((1 + i / 10).into()));
             row.set("title", J::Str(tab.title.clone()));
-            row.set("icon", stack(&tab.icon));
+            let icon = tab.icon_components.as_ref().map_or_else(
+                || stack(&tab.icon),
+                |components| {
+                    J::Str(format!(
+                        "{{count:1,id:\"{}\",components:{}}}",
+                        tab.icon,
+                        horizon_world::snbt_text::to_snbt(components)
+                    ))
+                },
+            );
+            row.set("icon", icon);
             row.set("visible", J::Bool(true));
             let items = tab
                 .items
@@ -2630,10 +2854,17 @@ impl<'a> Plan<'a> {
                         else {
                             continue;
                         };
-                        if b.decl.properties.occludes == Some(false)
-                            && let Tag::Byte(flags) = &mut v
-                        {
-                            *flags &= !16;
+                        if let Tag::Byte(flags) = &mut v {
+                            if b.decl.properties.occludes == Some(false) {
+                                *flags &= !16;
+                            }
+                            if let Some(replaceable) = b.decl.properties.replaceable {
+                                if replaceable {
+                                    *flags |= 4;
+                                } else {
+                                    *flags &= !4;
+                                }
+                            }
                         }
                         if let (Some(f), Some(slot)) =
                             (b.decl.properties.friction, v.get_mut("friction"))
@@ -3263,7 +3494,7 @@ struct Known {
     /// The worldgen loader's biomes and biome tags.
     biomes: std::collections::BTreeSet<String>,
     biome_tags: std::collections::BTreeSet<String>,
-    /// `data/<ns>/tags/<kind>/<path>.json` files the mods add.
+    /// The mods' tag paths and the virtual files in the convention layer.
     tag_files: std::collections::BTreeSet<String>,
     /// Vanilla's block and item tags, by kind (their paths in the base's
     /// `data/minecraft/tags/<kind>/`); a kind whose folder the base lacks is
@@ -3290,7 +3521,12 @@ impl Known {
             })
         };
         let mut vanilla_tags = BTreeMap::new();
+        let mut tag_files: std::collections::BTreeSet<_> = tags.keys().cloned().collect();
         for kind in ["block", "item"] {
+            for (id, _) in horizon_core::convention_tags::defaults(kind) {
+                let (ns, path) = id.split_once(':').unwrap();
+                tag_files.insert(format!("data/{ns}/tags/{kind}/{path}.json"));
+            }
             let dir = base.join("data/minecraft/tags").join(kind);
             if dir.is_dir() {
                 let mut paths = std::collections::BTreeSet::new();
@@ -3303,7 +3539,7 @@ impl Known {
             items,
             biomes: keys("worldgen/biomes.json")?,
             biome_tags: keys(BIOME_TAGS)?,
-            tag_files: tags.keys().cloned().collect(),
+            tag_files,
             vanilla_tags,
         })
     }

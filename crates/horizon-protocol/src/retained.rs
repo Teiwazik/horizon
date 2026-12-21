@@ -31,6 +31,11 @@ impl OwnedHeap for String {
         self.capacity()
     }
 }
+impl OwnedHeap for str {
+    fn owned_heap_bytes(&self) -> usize {
+        0 // A Box/Arc already charges all of the inline string bytes.
+    }
+}
 impl<T: OwnedHeap> OwnedHeap for [T] {
     fn owned_heap_bytes(&self) -> usize {
         self.iter()
@@ -72,6 +77,11 @@ tuple!(A:0,B:1);
 tuple!(A:0,B:1,C:2);
 tuple!(A:0,B:1,C:2,D:3);
 tuple!(A:0,B:1,C:2,D:3,E:4);
+impl OwnedHeap for horizon_core::identifier::Identifier {
+    fn owned_heap_bytes(&self) -> usize {
+        self.heap_bytes()
+    }
+}
 impl OwnedHeap for horizon_core::nbt::JavaString {
     fn owned_heap_bytes(&self) -> usize {
         self.0.owned_heap_bytes()

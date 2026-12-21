@@ -14,7 +14,7 @@ Leashable.angularFriction	inline	crates/horizon-client/src/mobs/leash.rs::tick	g
 Leashable.checkElasticInteractions	port	crates/horizon-client/src/mobs/leash.rs::tick	live mob dispatch selects shared quad physics only when both holder and leashee support it; llama remains single
 Leashable.getHolderMovement	port	crates/horizon-client/src/mobs/leash.rs::holder_state	gap: minor: the holder's velocity is always used; a NoAI mob holder should count as standing still
 Leashable.computeElasticInteraction	port	crates/horizon-client/src/mobs/leash.rs::spring	gap: minor: single attachment pair (0, 0.5, 0.5 of the mob and 0, 0.5, 0 of the holder); the four-point version is missing
-Leashable.createQuadLeashOffsets	port	crates/horizon-client/src/mobs/leash.rs::Holder::create_quad_leash_offsets	four attachment points around an entity, front-left first, clockwise from above
+Leashable.createQuadLeashOffsets	port	crates/horizon-client/src/mobs/leash.rs::create_quad_leash_offsets	four attachment points around an entity, front-left first, clockwise from above
 Leashable.leashableLeashedTo	port	crates/horizon-client/src/game/entities/leads.rs::Game::player_leashed	only the player as holder (box of 32); mob and knot holders are filtered inline in interact_leash and interact_knot
 Leashable.leashableInArea	port	crates/horizon-client/src/game/entities/leads.rs::Game::player_leashed	the 32 block box around a point, for the player's lead only
 Leashable.Wrench.torqueFromForce	inline	crates/horizon-client/src/mobs/leash.rs::spring	lever.z * force.x - lever.x * force.z
@@ -30,8 +30,8 @@ LinearInterpolationHandler.create	inline	crates/horizon-client/src/game/network/
 LinearInterpolationHandler.startInterpolating	inline	crates/horizon-client/src/game/network/remote/entities.rs::Game::move_entity_body	target kept as Lerp with steps 3
 LinearInterpolationHandler.doInterpolate	inline	crates/horizon-client/src/game/network/remote/tick_entities.rs::Game::tick_remote_entities_body	gap: minor: position eased by 1/steps; a boat's or minecart's yaw is set at once, not eased
 LivingEntity.<init>	port	crates/horizon-client/src/mobs.rs::Mob::new	box, health, random yaw
-LivingEntity.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	the freeze_immune_entity_types tag and the freeze_immune_wearables on every armour slot, with the class answers below
-Skeleton.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton and are not affected, the stray is immune through the freeze_immune_entity_types tag
+LivingEntity.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	the immune_to_freezing tag and the freeze_immune_wearables on every armour slot, with the class answers below
+Skeleton.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	false: a skeleton never freezes; the bogged, parched and wither skeleton extend AbstractSkeleton, and all are immune through the immune_to_freezing tag (#undead)
 SulfurCube.canFreeze	port	crates/horizon-client/src/mobs/ai/freezing.rs::can_freeze	`!hasBodyItem() && super`: a cube carrying a block never freezes
 LivingEntity.canBreatheUnderwater	port	crates/horizon-client/src/mobs/ai.rs::can_breathe_under_water	the can_breathe_under_water tag, then the baby happy ghast and the sulfur cube with a block in its body
 LivingEntity.canBeAffected	port	crates/horizon-client/src/mobs.rs::Mob::can_be_affected	the three tags (immune_to_infested, immune_to_oozing, ignores_poison_and_regen which is #minecraft:undead) then the class overrides below; asked by addEffect before anything is stored
@@ -73,7 +73,7 @@ LivingEntity.getDamageAfterArmorAbsorb	inline	crates/horizon-client/src/mobs.rs:
 LivingEntity.getKillCredit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_died	the last player to hit it, else the last mob
 LivingEntity.getTicksSinceLastKineticHitFeedback	port	crates/horizon-client/src/game/items/spear.rs::Game::kinetic_hit_ticks
 LivingEntity.swapHandItems	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	entity event 55 swaps another player's hands; the arm is in `handle_packet`
-LivingEntity.getAttackRangeWith	inline	crates/horizon-client/src/game.rs::Game::reach	gap: minor: only the spear's range is item specific (spear.rs REACH); other items use the default reach
+LivingEntity.getAttackRangeWith	inline	crates/horizon-client/src/game.rs::Game::reach	gap: minor: the spear's stabs read the held stack's attack_range (spear.rs stab_targets, over hand.rs attack_range_component, spear REACH when unpatched); other items use the default reach
 LivingEntity.SwingState.getAnimation	port	crates/horizon-client/src/first_person.rs::SwingState::animation	partial-tick interpolation wraps a restarted animation forward through one
 LivingEntity.getActiveItem	inline	crates/horizon-client/src/game/items/held_items.rs::Game::held	the selected slot; the item in use is the `using` slot
 LivingEntity.getItemInHand	inline	crates/horizon-client/src/game/items/held_items.rs::Game::held	main hand; the off hand is the `offhand` field
@@ -122,7 +122,7 @@ Mob.spawnAnim	port	crates/horizon-client/src/game/mobs/spawner.rs::Game::poof_pa
 Mob.updateControlFlags	inline	crates/horizon-client/src/mobs/riders.rs::drive	a controlled rider disables MOVE, JUMP and LOOK (and TARGET for a ravager) through the goal flags `drive` sets
 Mob.addAdditionalSaveData	port	crates/horizon-client/src/entity_nbt.rs::mob_to_nbt	drop_chances writes only the non-default chances; DeathLootTable and DeathLootTableSeed are written from the mob's fields
 Mob.burnUndead	inline	crates/horizon-client/src/mobs/ai.rs::ai_step	burn_undead sends SunProtectionWear for an undead with its sun-protection item, and Game::wear_sun_protection does hurtAndBreak(nextInt(2)) on a damageable one, emptying the slot with the break event when it breaks; an unprotected undead is ignited for 160 ticks
-Mob.pickUpItem	port	crates/horizon-client/src/mobs/equip.rs::Slot::wants_to_pick_up	ticked in #3514; `Mob.pickUpItem` is cited at crates/horizon-client/src/mobs/equip.rs:211
+Mob.pickUpItem	port	crates/horizon-client/src/mobs/equip.rs::wants_to_pick_up	ticked in #3514; `Mob.pickUpItem` is cited at crates/horizon-client/src/mobs/equip.rs:211
 Mob.attemptToShearEquipment	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::shear_saddle	first shearable slot in EquipmentSlot order (horse/nautilus BODY armour before the saddle), an occupied mount excluded, shearing via shear_equipment with the item's sound; generalized beyond the old pig-only adapter, happy-ghast harness and llama carpet remain separate shear_equipment callers
 Mob.shearItem	inline	crates/horizon-client/src/game/mobs/mounts.rs::Game::shear_equipment	shears wear damage, the BODY/SADDLE slot empties, SHEAR event, the stack drops at the passenger attachment and player_sheared_equipment triggers, with the shearing sound on the mob's source
 Mob.canReplaceCurrentItem	port	crates/horizon-client/src/mobs/equip.rs::can_replace_current_item	armour slots compare armour, the main hand weapons and the off hand is never replaced; Mob.pickUpItem's candidate check (game/mobs/mob_looting.rs)

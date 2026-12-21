@@ -394,16 +394,17 @@ fn channel(samples: Vec<f32>, linear: Option<f32>, at: [f32; 3], looping: bool) 
         unmuffled: false,
         played: None,
         rising: false,
+        effects: mod_api::SoundEffects::NONE,
+        fx: fx::VoiceFx::default(),
+        binaural: None,
     }
 }
-
 /// A channel whose buffer is interleaved stereo.
 fn stereo_channel(samples: Vec<f32>, linear: Option<f32>, at: [f32; 3], looping: bool) -> Channel {
     let mut c = channel(Vec::new(), linear, at, looping);
     c.samples = Some((Arc::new(samples), 48_000, 2));
     c
 }
-
 #[test]
 fn decoded_sounds_stay_within_the_budget_least_recently_used_out() {
     let mut cache = SoundCache::default();
@@ -588,6 +589,116 @@ fn stereo_panning_matches_openal_soft() {
             assert!((g - e).abs() < 1e-4, "{right} {up} {forward}: {gains:?}");
         }
     }
+}
+
+/// Peak frame and signed amplitude from OpenAL Soft 1.25.2's stereo
+/// ALC_SOFT_loopback, float mono unit impulse, HRTF on, limiter off.
+#[test]
+fn directional_audio_matches_openal_loopback() {
+    for (rate, at, expected) in [
+        (48_000, [-1., 0., 0.], [(41, 0.0897553), (1, 0.5347016)]),
+        (44_100, [-1., 0., 0.], [(37, 0.0916212), (1, 0.5072676)]),
+        (96_000, [-1., 0., 0.], [(54, 0.0918561), (2, 0.5347109)]),
+        (48_000, [0., 0., 1.], [(27, 0.2986616); 2]),
+        (48_000, [0., 0., -1.], [(19, 0.2096281); 2]),
+        (48_000, [0., 1., 0.], [(8, 0.2767663); 2]),
+        (48_000, [0., -1., 0.], [(8, 0.3461636); 2]),
+        (48_000, [-1., 0.5, 2.], [(31, 0.1608168), (17, 0.4221221)]),
+    ] {
+        let mut m = Mixer::default();
+        let mut impulse = channel(vec![1.0], None, at, false);
+        impulse.samples.as_mut().unwrap().1 = rate;
+        m.channels.insert(1, impulse);
+        m.hrtf.enabled = true;
+        m.prepare_hrtf(2, rate);
+        let mut output = [0.0; 512];
+        // The source is already over when the far ear receives the impulse.
+        for buffer in output.chunks_mut(14) {
+            mix(&mut m, buffer, 2, rate);
+        }
+        for (ear, (index, level)) in expected.into_iter().enumerate() {
+            let (i, &v) = output[ear..]
+                .iter()
+                .step_by(2)
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .unwrap();
+            assert_eq!(i, index, "{rate} Hz, {at:?}, ear {ear}");
+            assert!(
+                (v - level).abs() < 1e-5,
+                "{rate} Hz, {at:?}, ear {ear}: {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn directional_audio_uses_the_nearest_camera_and_keeps_stereo_direct() {
+    let mut m = Mixer::default();
+    m.listeners.insert(1, ([9., 0., 0.], 180., 0.));
+    // Put the positional impulse one frame after the direct stereo sample.
+    m.channels
+        .insert(1, channel(vec![0., 1.], Some(2.), [10., 0., 0.], false));
+    m.channels.insert(
+        2,
+        stereo_channel(vec![0.4, -0.3, 0., 0.], None, [0.; 3], false),
+    );
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    let mut output = [0.0; 256];
+    mix(&mut m, &mut output, 2, 48_000);
+    assert_eq!(&output[..2], &[0.4, -0.3]);
+    // The guest faces north and the source is east (right), at half gain.
+    assert!((output[5] - 0.5347016 * 0.5).abs() < 1e-5);
+    assert!((output[84] - 0.0897553 * 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn directional_audio_switches_a_playing_channel_back_to_plain_panning() {
+    let mut audio = Audio::silent(&ResourceSource::indexed(Default::default()));
+    let mut samples = vec![0.0; 384];
+    for i in [0, 128, 256] {
+        samples[i] = 1.0;
+    }
+    audio
+        .backend
+        .mixer
+        .lock()
+        .unwrap()
+        .channels
+        .insert(1, channel(samples, None, [0., 0., 1.], false));
+    let mut plain = [0.; 256];
+    audio.mix_buffer(&mut plain, 2, 48_000);
+    assert_eq!(&plain[..2], &[0.5956608; 2]);
+    let mut out = [0.; 256];
+    audio.set_directional_audio(true);
+    audio.mix_buffer(&mut out, 2, 48_000);
+    assert!((out[54] - 0.2986616).abs() < 1e-5);
+    audio.set_directional_audio(false);
+    audio.mix_buffer(&mut out, 2, 48_000);
+    assert_eq!(out, plain);
+}
+
+#[test]
+fn directional_audio_a_turn_crossfades_without_losing_the_delayed_ear() {
+    let mut m = Mixer::default();
+    let mut samples = vec![0.; 400];
+    samples[0] = 1.;
+    samples[1] = 0.5;
+    samples[200] = 1.;
+    m.channels
+        .insert(1, channel(samples, None, [-1., 0., 0.], false));
+    m.hrtf.enabled = true;
+    m.prepare_hrtf(2, 48_000);
+    let mut output = [0.0; 640];
+    mix(&mut m, &mut output[..2], 2, 48_000);
+    m.listener_yaw = 180.;
+    mix(&mut m, &mut output[2..], 2, 48_000);
+    // Two adjacent impulses still reach the old far ear, not the new near ear.
+    assert_eq!(output[2], 0.);
+    assert!(output[82].abs() > 0.01);
+    assert!((output[400 + 2] - 0.5347016).abs() < 1e-5);
+    assert!((output[400 + 83] - 0.0897553).abs() < 1e-5);
 }
 
 #[test]
@@ -1091,66 +1202,6 @@ fn a_mods_muffle_fades_with_the_game_ticks_and_spares_its_exempt_sounds() {
 }
 
 #[test]
-fn each_mod_audio_source_plays_its_own_chunks_in_order() {
-    let mut m = Mixer::default();
-    // Two speakers of one mod, each queuing two chunks, interleaved.
-    for (source, level) in [(1, 0.1), (2, 0.4), (1, 0.2), (2, 0.3)] {
-        assert!(m.push_mod_audio("voice", source, &[level; 4], 48_000, None));
-    }
-    let mut data = vec![0.0f32; 8 * 2];
-    mix(&mut m, &mut data, 2, 48_000);
-    // Each speaker's first chunk, then its second: never both of one speaker at once.
-    let left: Vec<f32> = data.chunks(2).map(|f| f[0]).collect();
-    let expected = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
-    assert!(
-        left.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6),
-        "{left:?}"
-    );
-    assert!(m.mod_audio.is_empty(), "both sources played out");
-    // Order within a source: its second chunk follows its first.
-    assert!(m.push_mod_audio("voice", 1, &[0.25; 2], 48_000, None));
-    assert!(m.push_mod_audio("voice", 1, &[0.5; 2], 48_000, None));
-    let mut data = vec![0.0f32; 4 * 2];
-    mix(&mut m, &mut data, 2, 48_000);
-    let left: Vec<f32> = data.chunks(2).map(|f| f[0]).collect();
-    assert_eq!(left, [0.25, 0.25, 0.5, 0.5]);
-}
-
-#[test]
-fn mod_audio_sources_are_kept_apart_by_mod_and_capped() {
-    let mut m = Mixer::default();
-    assert!(m.push_mod_audio("a", 1, &[0.1; 48_000], 48_000, None));
-    assert!(m.push_mod_audio("b", 1, &[0.1; 48_000], 48_000, None));
-    assert_eq!(
-        m.mod_audio.len(),
-        2,
-        "the same id in two mods is two sources"
-    );
-    // Two seconds wait at most per source; a burst past that is refused, not delayed.
-    assert!(m.push_mod_audio("a", 1, &[0.1; 48_000], 48_000, None));
-    assert!(!m.push_mod_audio("a", 1, &[0.1; 1], 48_000, None));
-    assert!(!m.push_mod_audio("a", 2, &[], 48_000, None));
-    assert!(!m.push_mod_audio("a", 2, &[0.1], 0, None));
-}
-
-#[test]
-fn mod_audio_is_panned_and_faded_by_where_it_was_spoken() {
-    let mut m = Mixer::default();
-    // Facing south (yaw 0), -X is the listener's right.
-    assert!(m.push_mod_audio("voice", 1, &[0.5; 16], 48_000, Some([-4.0, 0.0, 0.0])));
-    let mut data = vec![0.0f32; 16 * 2];
-    mix(&mut m, &mut data, 2, 48_000);
-    let left: f32 = data.chunks(2).map(|f| f[0]).sum();
-    let right: f32 = data.chunks(2).map(|f| f[1]).sum();
-    assert!(right > left, "right {right} should beat left {left}");
-    // Past the range it is silent.
-    assert!(m.push_mod_audio("voice", 1, &[0.5; 16], 48_000, Some([0.0, 0.0, 60.0])));
-    let mut data = vec![0.0f32; 16 * 2];
-    mix(&mut m, &mut data, 2, 48_000);
-    assert!(data.iter().all(|s| *s == 0.0));
-}
-
-#[test]
 fn output_devices_are_looked_at_again_only_when_the_cards_change() {
     // No fingerprint (not Linux, or the cards could not be read): the list
     // has to be looked at as before.
@@ -1246,6 +1297,48 @@ fn a_mod_sound_fades_to_its_volume_and_a_fade_to_zero_stops_it() {
         audio.tick(false, &ctx);
     }
     assert_eq!(audio.mod_sound_state(other), Stopped);
+}
+
+#[test]
+fn a_mod_sound_moves_and_changes_pitch_on_the_same_instance() {
+    use mod_api::SoundState::*;
+    let mut audio = live_audio();
+    let ctx = TickContext::default();
+    let play = mod_api::SoundPlay::at(
+        "minecraft:ui.button.click",
+        mod_api::SoundSource::Blocks,
+        [1.0, 64.0, 2.0],
+    )
+    .looping(0);
+    let sound = audio.play_mod_sound(&play, 0);
+    assert_eq!(audio.mod_sound_state(sound), Playing);
+    let channel_id = *audio
+        .backend
+        .mixer
+        .lock()
+        .unwrap()
+        .channels
+        .keys()
+        .next()
+        .unwrap();
+
+    audio.move_mod_sound(sound, [8.0, 70.0, -4.0]);
+    audio.pitch_mod_sound(sound, 1.5);
+    audio.tick(false, &ctx);
+
+    let instance = audio.engine.instance(sound).expect("still playing");
+    assert_eq!(instance.position, [8.0, 70.0, -4.0]);
+    assert_eq!(instance.pitch, 1.5);
+    let mixer = audio.backend.mixer.lock().unwrap();
+    assert_eq!(mixer.channels.len(), 1, "same channel, not restarted");
+    let channel = &mixer.channels[&channel_id];
+    assert_eq!(channel.at, [8.0, 70.0, -4.0]);
+    assert_eq!(channel.pitch, 1.5);
+    drop(mixer);
+
+    audio.stop_mod_sound(sound);
+    audio.tick(false, &ctx);
+    assert_eq!(audio.mod_sound_state(sound), Stopped);
 }
 
 /// A sound that repeats after a gap (`looping` with a delay) keeps its handle across the
@@ -1562,8 +1655,8 @@ fn a_new_volume_glides_and_a_stopped_channel_fades_out() {
     }
     assert!((last - 0.25).abs() < 1e-3, "arrived at {last}");
     // Stopped: it fades from where it played, and is gone once silent.
-    let c = mixer.channels.remove(&1).expect("playing");
-    mixer.released.extend(Released::from(&c));
+    let mut c = mixer.channels.remove(&1).expect("playing");
+    mixer.released.extend(Released::from(&mut c));
     mix(&mut mixer, &mut out, 2, 48_000);
     let (end, most) = jumps(&out, last);
     assert!(most < 0.005, "a step of {most} as it stopped");
@@ -1840,8 +1933,14 @@ fn bounded_stream_workers_are_shared_and_cancelled_jobs_keep_their_slot_until_ex
 
     let refused = guest.backend.create(true).unwrap();
     let sound = Sound {
+        location: "minecraft:empty".to_owned(),
+        volume: crate::sound_events::Sampled::Constant(1.0),
+        pitch: crate::sound_events::Sampled::Constant(1.0),
+        weight: 1,
+        event: false,
         stream: true,
-        ..Sound::empty()
+        preload: false,
+        attenuation_distance: 16,
     };
     guest.backend.start(refused, &sound, true);
     let mut stopped = Vec::new();

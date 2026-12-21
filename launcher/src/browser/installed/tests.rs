@@ -66,6 +66,7 @@ fn project(id: &str, kind: Kind) -> Project {
         kind,
         game_versions: vec![GAME.into()],
         loaders: vec!["minecraft".into()],
+        built_for: None,
         blocked: None,
     }
 }
@@ -100,6 +101,7 @@ impl Fake {
             files: vec![file],
             required: needs.iter().map(|s| s.to_string()).collect(),
             optional: Vec::new(),
+            dependencies: Vec::new(),
             blocked: None,
         };
         let mut served = body.to_vec();
@@ -142,6 +144,30 @@ fn manifest_save_does_not_write_through_predictable_part_names() {
 
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
 
+/// A recorded version whose file was deleted is installed again instead of
+/// being reported as already there.
+#[test]
+fn a_missing_file_is_installed_again_at_the_same_version() {
+    let home = home("missing-file");
+    let mut fake = Fake::default();
+    fake.add(project("pack", Kind::ResourcePack));
+    fake.release("pack", "1", &[], b"pack body", false);
+    let pack = fake.project("pack").unwrap();
+    let done = install(&fake, &pack, false, &home, NONE).unwrap();
+    let file = home.join(&done[0].file);
+    assert!(file.is_file());
+    fs::remove_file(&file).unwrap();
+    let again = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert!(file.is_file(), "the deleted file comes back");
+    assert_eq!(again[0].version, done[0].version);
+    // Still there: the second call keeps the file as it is.
+    fs::write(&file, b"the player's own bytes").unwrap();
+    let kept = install(&fake, &pack, false, &home, NONE).unwrap();
+    assert_eq!(kept[0].file, done[0].file);
+    assert_eq!(fs::read(&file).unwrap(), b"the player's own bytes");
+    fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn installs_with_dependencies_then_updates_and_removes() {
     let home = home("cycle");
@@ -166,10 +192,11 @@ fn installs_with_dependencies_then_updates_and_removes() {
     );
     assert_eq!(Installed::load(&home).unwrap().entries.len(), 2);
 
-    // Installing again with nothing new downloads nothing.
+    // A dependency whose file went missing is fetched again; one still there
+    // is left alone (checked by the test above).
     fs::remove_file(home.join("resourcepacks/base-1.zip")).unwrap();
     install(&fake, &addon, false, &home, NONE).unwrap();
-    assert!(!home.join("resourcepacks/base-1.zip").exists());
+    assert!(home.join("resourcepacks/base-1.zip").is_file());
 
     // An update replaces the old file.
     fake.release("addon", "2", &["base"], b"addon pack v2", false);
@@ -824,11 +851,48 @@ fn data_packs_go_into_a_world_when_something_in_them_runs() {
     fake.release("bad", "1", &[], &runs, true);
     let bad = fake.project("bad").unwrap();
     assert!(install_datapack(&fake, &bad, false, &world, off).is_err());
+    // A combined version (mod jar primary, data-pack zip beside it)
+    // installs the zip, not the jar.
+    let mut combined = project("combined", Kind::Mod);
+    combined.loaders = vec!["datapack".into(), "fabric".into()];
+    fake.add(combined);
+    fake.release("combined", "1", &[], &runs, false);
+    let jar_url = "https://cdn.modrinth.com/data/combined/versions/1/combined-1.jar";
+    let jar_bytes = b"jar-bytes".to_vec();
+    fake.bytes
+        .lock()
+        .unwrap()
+        .insert(jar_url.into(), jar_bytes.clone());
+    {
+        use sha2::Digest;
+        let mut versions = fake.versions.lock().unwrap();
+        let files = &mut versions.get_mut("combined").unwrap()[0].files;
+        files[0].primary = false;
+        files.push(FileRef {
+            url: jar_url.into(),
+            name: "combined-1.jar".into(),
+            size: jar_bytes.len() as u64,
+            sha512: Some(
+                sha2::Sha512::digest(&jar_bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            ),
+            sha256: None,
+            sha1: None,
+            primary: true,
+        });
+    }
+    let combined = fake.project("combined").unwrap();
+    let done = install_datapack(&fake, &combined, false, &world, off).unwrap();
+    assert_eq!(done.pack.file, "combined-1.zip");
+    assert!(world.join("datapacks/combined-1.zip").is_file());
+    assert!(!world.join("datapacks/combined-1.jar").exists());
     let names: Vec<String> = fs::read_dir(world.join("datapacks"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(names.len(), 5, "{names:?}");
     fs::remove_dir_all(world.parent().unwrap().parent().unwrap()).unwrap();
 }
 
@@ -1177,5 +1241,164 @@ fn tampered_or_oversized_journal_is_refused_without_touching_outside_files() {
     assert_eq!(
         fs::read(home.join("resourcepacks/pack-1.zip")).unwrap(),
         b"existing"
+    );
+}
+
+#[test]
+fn computes_required_by_and_missing_deps_including_disabled_mods() {
+    let mods = vec![
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["core".into(), "core-slug".into()],
+            title: "Core".into(),
+            active: true,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["disabled_lib".into()],
+            title: "Disabled Lib".into(),
+            active: false,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["app".into()],
+            title: "App".into(),
+            active: true,
+            requires: vec!["core".into(), "disabled_lib".into(), "absent_lib".into()],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["plugin".into()],
+            title: "Plugin".into(),
+            active: true,
+            requires: vec!["core-slug".into()],
+        },
+    ];
+    let statuses = compute_dependency_status(&mods, &|source, id| {
+        (source == SourceId::Horizon && id == "absent_lib").then(|| "Absent Lib".into())
+    });
+    assert_eq!(statuses[0].required_by, ["App", "Plugin"]);
+    assert!(statuses[0].missing_deps.is_empty());
+    assert_eq!(statuses[1].required_by, ["App"]);
+    assert!(statuses[1].missing_deps.is_empty());
+    assert!(statuses[2].required_by.is_empty());
+    assert_eq!(statuses[2].missing_deps, ["Absent Lib", "Disabled Lib"]);
+    assert!(statuses[3].required_by.is_empty());
+    assert!(statuses[3].missing_deps.is_empty());
+}
+
+#[test]
+fn compute_dependency_status_scopes_ids_by_source() {
+    let mods = vec![
+        InstalledModDeps {
+            source: SourceId::Modrinth,
+            ids: vec!["mr-zoom".into(), "zoom".into()],
+            title: "Modrinth Zoom".into(),
+            active: true,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["zoom".into()],
+            title: "Horizon Zoom".into(),
+            active: false,
+            requires: vec![],
+        },
+        InstalledModDeps {
+            source: SourceId::Horizon,
+            ids: vec!["app".into()],
+            title: "Horizon App".into(),
+            active: true,
+            requires: vec!["zoom".into()],
+        },
+    ];
+    let statuses = compute_dependency_status(&mods, &|_, _| None);
+    assert!(statuses[0].required_by.is_empty());
+    assert_eq!(statuses[1].required_by, ["Horizon App"]);
+    assert_eq!(statuses[2].missing_deps, ["Horizon Zoom"]);
+}
+
+#[test]
+fn removing_last_jar_owner_deletes_cached_jar_while_shared_owner_keeps_it() {
+    use horizon_platform::mod_package::{manifest::JarRef, Package};
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join("horizon-mods")).unwrap();
+    let cache = home.join("jars");
+    fs::create_dir_all(&cache).unwrap();
+
+    let shared = JarRef::new("shared_orig".into(), "1.0".into(), "a".repeat(128)).unwrap();
+    let only_alpha = JarRef::new("alpha_orig".into(), "1.0".into(), "b".repeat(128)).unwrap();
+    let unrelated = JarRef::new("other_orig".into(), "1.0".into(), "c".repeat(128)).unwrap();
+    for jar in [&shared, &only_alpha, &unrelated] {
+        fs::write(jar.cache_path(&cache), b"cached-jar").unwrap();
+    }
+
+    let write_mod = |id: &str, jars: &[&JarRef]| {
+        let mut manifest = format!(
+            "id = '{id}'\nname = '{id}'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n"
+        );
+        for jar in jars {
+            manifest.push_str(&format!(
+                "[[jar]]\nid = '{}'\nversion = '{}'\nsha512 = '{}'\n",
+                jar.id(),
+                jar.version(),
+                jar.sha512()
+            ));
+        }
+        let bytes = Package::write_files(&manifest, &[]).unwrap();
+        fs::write(home.join(format!("horizon-mods/{id}.hmod")), bytes).unwrap();
+    };
+    write_mod("alpha", &[&shared, &only_alpha]);
+    write_mod("beta", &[&shared]);
+
+    let entry = |id: &str| Entry {
+        source: SourceId::Horizon,
+        project: id.into(),
+        slug: id.into(),
+        title: id.into(),
+        kind: Kind::Mod,
+        version: "1.0.0".into(),
+        number: "1.0.0".into(),
+        file: format!("horizon-mods/{id}.hmod"),
+        checksum: String::new(),
+        page: String::new(),
+        dependency: false,
+        verdict: None,
+        skipped: Vec::new(),
+        namespaces: Vec::new(),
+        required_deps: Vec::new(),
+    };
+    Installed {
+        entries: vec![entry("alpha"), entry("beta")],
+    }
+    .save(home)
+    .unwrap();
+
+    remove(home, "alpha").unwrap();
+    assert!(
+        !only_alpha.cache_path(&cache).exists(),
+        "jar owned only by removed mod must be deleted"
+    );
+    assert!(
+        shared.cache_path(&cache).exists(),
+        "jar still listed by beta must be kept"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must not be touched"
+    );
+
+    remove(home, "beta").unwrap();
+    assert!(
+        !shared.cache_path(&cache).exists(),
+        "jar must be deleted once its last owner is removed"
+    );
+    assert!(
+        unrelated.cache_path(&cache).exists(),
+        "unrelated cached jar must still be untouched"
     );
 }

@@ -23,7 +23,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.pickItem", "key.mouse.middle", "gameplay"),
     ("key.command", "key.keyboard.slash", "multiplayer"),
     ("key.friends", "key.keyboard.o", "multiplayer"),
-    ("key.socialInteractions", "key.keyboard.p", "multiplayer"),
+    ("key.otherPlayers", "key.keyboard.p", "multiplayer"),
     ("key.toggleGui", "key.keyboard.f1", "misc"),
     (
         "key.toggleSpectatorShaderEffects",
@@ -37,6 +37,7 @@ pub const MAPPINGS: &[(&str, &str, &str)] = &[
     ("key.spectatorOutlines", "key.keyboard.unknown", "spectator"),
     ("key.spectatorHotbar", "key.mouse.middle", "spectator"),
     ("key.swapOffhand", "key.keyboard.f", "inventory"),
+    ("key.repeatRecipeOrTrade", "key.keyboard.r", "inventory"),
     ("key.saveToolbarActivator", "key.keyboard.c", "creative"),
     ("key.loadToolbarActivator", "key.keyboard.x", "creative"),
     ("key.advancements", "key.keyboard.l", "misc"),
@@ -314,7 +315,14 @@ pub fn mouse_button(name: &str) -> Option<MouseButton> {
         "key.mouse.middle" => MouseButton::Middle,
         "key.mouse.4" => MouseButton::Back,
         "key.mouse.5" => MouseButton::Forward,
-        _ => return None,
+        other => {
+            let n: u16 = other.strip_prefix("key.mouse.")?.parse().ok()?;
+            if n >= 6 {
+                MouseButton::Other(n - 1)
+            } else {
+                return None;
+            }
+        }
     })
 }
 pub use horizon_client_core::key_display::{

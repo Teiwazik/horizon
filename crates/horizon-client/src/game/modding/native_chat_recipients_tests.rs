@@ -109,6 +109,28 @@ fn lines(rx: &mpsc::Receiver<Out>) -> usize {
         .count()
 }
 
+/// The system lines sent to a guest (a command's output among them), as plain text.
+fn system_texts(rx: &mpsc::Receiver<Out>) -> Vec<String> {
+    rx.try_iter()
+        .flat_map(|out| match out {
+            Out::Packet(body) => vec![body],
+            Out::Packets(bodies) => bodies,
+            Out::Disconnect(_) => Vec::new(),
+        })
+        .filter_map(|body| {
+            let mut reader = horizon_protocol::buf::Reader::new(&body);
+            let id = reader.varint().ok()?;
+            match play::Clientbound::decode(id, reader.rest()) {
+                Ok(play::Clientbound::SystemChat(chat)) => {
+                    let json = horizon_client::scoreboard::tag_to_json(&chat.content);
+                    Some(horizon_client::component::to_text(&json, &mut |s| Text::literal(s)).plain())
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn signed(content: &str) -> ChatMessage {
     ChatMessage {
         sender: 12,
@@ -195,6 +217,184 @@ fn say_and_me_are_asked_per_receiver_and_a_whisper_is_not() {
             assert!(game.guest_message_command(12, "msg guest13 a secret", None));
             assert!(asked.lock().unwrap().is_empty(), "a whisper is not public");
             assert_eq!(lines(&other), 1, "and it reaches its target");
+        });
+    });
+}
+
+/// `execute ... run say`, `me` and `msg` are the dispatcher's, with the source and the condition
+/// `execute` set up: a failing condition says nothing, a holding one reaches the other players, a
+/// `say` is still the player's public line that mods may keep from a receiver (the one who typed it
+/// included, whoever `execute as` names), a `me` reaches every player as `say` does, and a `msg`
+/// gives the sender the outgoing line and its target the incoming one.
+#[test]
+#[ignore = "daily"]
+fn execute_runs_say_me_and_msg_only_when_their_condition_holds() {
+    let asked = Asked::default();
+    let mods = vec![mod_api::ModEntry::new(
+        "ignorer",
+        Box::new(Ignorer(asked.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let (sender, other) = two_guests(game);
+            lines(&sender);
+            lines(&other);
+            // The dispatcher queues a guest's command and runs it with the guests' others: the chat
+            // lines the sender and the other guest were sent.
+            let run = |game: &mut super::Game<'_>, command: &str| {
+                game.guest_command(12, command, None);
+                game.run_guest_commands();
+                (lines(&sender), lines(&other))
+            };
+            // A holding condition first, so the failing ones below aren't a refused command.
+            assert_eq!(
+                run(game, "execute if dimension minecraft:overworld run say shown").1,
+                1,
+                "the condition holds"
+            );
+            asked.lock().unwrap().clear();
+            assert_eq!(
+                run(game, "execute if entity @e[type=minecraft:pig,distance=..0] run say hidden").1,
+                0,
+                "no pig there: nothing is said"
+            );
+            assert_eq!(run(game, "execute if dimension minecraft:the_end run say hidden").1, 0);
+            assert!(asked.lock().unwrap().is_empty(), "nothing said, nobody asked");
+            assert_eq!(
+                run(game, "execute if dimension minecraft:overworld run say a secret").1,
+                0,
+                "the mod keeps it from guest 13"
+            );
+            {
+                let asked = asked.lock().unwrap();
+                assert!(
+                    asked
+                        .iter()
+                        .any(|(sender, name, message, to)| (*sender, name.as_str(), message.as_str(), *to)
+                            == (12, "guest12", "a secret", 13)),
+                    "asked about the guest's line: {asked:?}"
+                );
+            }
+            assert_eq!(
+                run(game, "execute if dimension minecraft:overworld run msg guest13 hello"),
+                (1, 1),
+                "the sender's outgoing line and guest 13's incoming one"
+            );
+            assert_eq!(
+                run(game, "execute if dimension minecraft:the_end run msg guest13 hidden"),
+                (0, 0)
+            );
+            assert_eq!(
+                run(game, "execute if dimension minecraft:overworld run me waves").1,
+                1,
+                "the emote reaches guest 13"
+            );
+            assert_eq!(run(game, "execute if dimension minecraft:the_end run me waves").1, 0);
+            // Run as guest 13, the line is kept from guest 13 only: guest 12, who typed it, still
+            // gets its copy with the command's output.
+            game.guest_command(12, "execute as guest13 run say a secret", None);
+            game.run_guest_commands();
+            let output = system_texts(&sender);
+            assert!(
+                output.iter().any(|line| line.contains("a secret")),
+                "guest 12's copy: {output:?}"
+            );
+            assert_eq!(lines(&other), 0, "kept from guest 13");
+        });
+    });
+}
+
+/// `/say` and `/me` from a non-player source (console, command block) ask `chat_recipient` with
+/// sender `0` and skip any guest the hook hides while still delivering to the rest.
+#[test]
+#[ignore = "daily"]
+fn non_player_say_and_me_ask_recipient_hook_with_nil_sender() {
+    let asked = Asked::default();
+    let mods = vec![mod_api::ModEntry::new(
+        "ignorer",
+        Box::new(Ignorer(asked.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let (first, second) = two_guests(game);
+            lines(&first);
+            lines(&second);
+            game.build_registries();
+            let outer = game.command_source.replace(game.server_source());
+            assert!(game.as_console(|g| g.run_command("say a secret")));
+            assert_eq!(lines(&first), 1, "unhidden guest still receives /say");
+            assert_eq!(lines(&second), 0, "hidden guest receives nothing");
+            assert_eq!(
+                std::mem::take(&mut *asked.lock().unwrap()),
+                [
+                    (0, "Server".to_owned(), "a secret".to_owned(), 12),
+                    (0, "Server".to_owned(), "a secret".to_owned(), 13),
+                ],
+                "non-player /say asks with nil sender 0"
+            );
+            assert!(game.as_console(|g| g.run_command("me a secret")));
+            assert_eq!(lines(&first), 1, "unhidden guest still receives /me");
+            assert_eq!(lines(&second), 0, "hidden guest receives nothing");
+            assert_eq!(
+                std::mem::take(&mut *asked.lock().unwrap()),
+                [
+                    (0, "Server".to_owned(), "a secret".to_owned(), 12),
+                    (0, "Server".to_owned(), "a secret".to_owned(), 13),
+                ],
+                "non-player /me asks with nil sender 0"
+            );
+            assert!(game.as_console(|g| g.run_command("say hello")));
+            assert_eq!(lines(&first), 1);
+            assert_eq!(lines(&second), 1, "unhidden line reaches both guests");
+            game.command_source = outer;
+        });
+    });
+}
+
+/// A captured announcement (a guest running a function containing `/say`) is
+/// guest 13's only copy, so hiding it from 13 must suppress the capture too;
+/// an unhidden line still arrives with the captured output.
+#[test]
+#[ignore = "daily"]
+fn captured_say_hidden_from_the_acting_guest_is_not_replayed_to_them() {
+    let asked = Asked::default();
+    let mods = vec![mod_api::ModEntry::new(
+        "ignorer",
+        Box::new(Ignorer(asked.clone())),
+    )]
+    .into();
+    mod_platform::testing::with_mods(mods, || {
+        with_game(|game| {
+            let (first, second) = two_guests(game);
+            lines(&first);
+            lines(&second);
+            game.build_registries();
+            let outer = game.command_source.replace(game.server_source());
+            game.lan_acting = Some(13);
+            game.lan_acting_uuid = Some(13);
+            game.chat_capture = Some(Vec::new());
+            assert!(game.as_console(|g| g.run_command("say a secret")));
+            assert_eq!(lines(&first), 1, "unhidden guest still receives /say");
+            assert_eq!(lines(&second), 0, "hidden guest receives nothing");
+            assert_eq!(
+                game.chat_capture.take().unwrap().len(),
+                0,
+                "the captured copy is not replayed to the hidden acting guest"
+            );
+            game.chat_capture = Some(Vec::new());
+            assert!(game.as_console(|g| g.run_command("say hello")));
+            assert_eq!(lines(&first), 1);
+            assert_eq!(lines(&second), 0, "the acting guest is skipped by the broadcast");
+            assert_eq!(
+                game.chat_capture.take().unwrap().len(),
+                1,
+                "an unhidden line still arrives with the captured output"
+            );
+            game.lan_acting = None;
+            game.lan_acting_uuid = None;
+            game.command_source = outer;
         });
     });
 }

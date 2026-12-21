@@ -37,12 +37,17 @@ mob itself through the engine's own paths: `move_to(pos, speed)` and `stop_navig
 It returns `Result<(), MoveToPathError>`: `NotFinite` for a non-finite speed or coordinate,
 `Unavailable` when no navigable mob is available, and `Empty` when no node remains after trimming.
 `NotFinite` and `Unavailable` preserve navigation; `Empty` leaves no path in progress.
-The engine classifies and trims every supplied node, follows the path as given, and drops it on a
-block change or the stuck check instead of searching again. Unloaded and out-of-world positions
+The engine classifies and trims every supplied node, follows the path as given, and handles block
+changes like vanilla `PathNavigation.moveTo(Path, speed)`: with no earlier search the supplied path
+is kept, and after an earlier search a block change re-searches to that last searched target. The
+stuck check and per-node timeout still drop it as for any path. Unloaded and out-of-world positions
 are classified using void air without loading chunks; finite positions are not refused for their
 size. Submission, classification and trimming take linear work and allocate per-node storage.
 Optional per-node type overrides are not supported: the engine supplies every classification.
-Other writes include `look_at(pos)` (`LookControl`), `jump()`, and `set_target(Option<LivingRef>)`
+Other writes include `look_at(pos)` (`LookControl`), `jump()`,
+`delta_movement()`, `set_delta_movement([x, y, z])`, and `add_delta_movement([dx, dy, dz])`
+(`Entity.getDeltaMovement`, `setDeltaMovement`, and `addDeltaMovement` on the ticking mob,
+refusing non-finite inputs or sums unchanged), and `set_target(Option<LivingRef>)`
 (`Mob.setTarget`, with the write handle's rules: a fox, an enderman or a zombified piglin stores it
 with its setter's side effects, and a brain-backed species refuses, since its target is a brain
 memory that `MobRef::set_brain_target` writes from a server host). Writes to other entities

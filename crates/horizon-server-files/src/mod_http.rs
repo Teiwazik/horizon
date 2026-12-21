@@ -129,11 +129,10 @@ impl std::str::FromStr for HostEntry {
                 "" => None,
                 _ => Some(after.strip_prefix(':').ok_or("text after ]")?),
             };
-            let valid = !inside.is_empty() && inside.parse::<std::net::Ipv6Addr>().is_ok();
-            if !valid {
-                return Err("not an IPv6 address");
-            }
-            (format!("[{}]", inside.to_ascii_lowercase()), port)
+            let ip = inside
+                .parse::<Ipv6Addr>()
+                .map_err(|_| "not an IPv6 address")?;
+            (format!("[{ip}]"), port)
         } else {
             let (host, port) = match text.rsplit_once(':') {
                 Some((host, port)) => (host, Some(port)),
@@ -196,6 +195,42 @@ impl Allowed {
     }
 }
 
+/// A client mod's HTTP URL: any public `http`/`https` host, no local address.
+pub fn allow_public(url: &str) -> Result<Allowed, UrlRefusal> {
+    allow_public_scheme(url, &["http", "https"])
+}
+
+/// A client mod's WebSocket URL: any public `ws`/`wss` host, no local address.
+pub fn allow_public_websocket(url: &str) -> Result<Allowed, UrlRefusal> {
+    allow_public_scheme(url, &["ws", "wss"])
+}
+
+fn allow_public_scheme(url: &str, schemes: &[&str]) -> Result<Allowed, UrlRefusal> {
+    let url = url::Url::parse(url).map_err(|_| UrlRefusal::Invalid)?;
+    if !schemes.contains(&url.scheme()) || !url.username().is_empty() || url.password().is_some() {
+        return Err(UrlRefusal::Invalid);
+    }
+    let host = match url.host().ok_or(UrlRefusal::Invalid)? {
+        url::Host::Domain(name) => Target::Name(name.to_ascii_lowercase()),
+        url::Host::Ipv4(ip) => Target::Address(ip.into()),
+        url::Host::Ipv6(ip) => Target::Address(ip.into()),
+    };
+    let port = url
+        .port()
+        .or_else(|| match url.scheme() {
+            "http" | "ws" => Some(80),
+            "https" | "wss" => Some(443),
+            _ => None,
+        })
+        .ok_or(UrlRefusal::Invalid)?;
+    Ok(Allowed {
+        url: url.into(),
+        host,
+        port,
+        local: false,
+    })
+}
+
 impl ModHttpRule {
     /// The URL and where it may connect when it is an `http` or `https` URL to a listed host. Only the mod's own
     /// `hosts` and `local_hosts` count; a URL with a user name or password, another scheme or no host is `Invalid`.
@@ -222,7 +257,16 @@ impl ModHttpRule {
                 .iter()
                 .filter_map(|entry| entry.parse::<HostEntry>().ok())
                 .any(|entry| {
-                    entry.host == name
+                    let host_matches = match &host {
+                        Target::Address(IpAddr::V6(url_ip)) => entry
+                            .host
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .and_then(|s| s.parse::<Ipv6Addr>().ok())
+                            .is_some_and(|entry_ip| entry_ip == *url_ip),
+                        _ => entry.host == name,
+                    };
+                    host_matches
                         && match entry.port {
                             // The URL's own port, which the url crate drops when it is the scheme's default.
                             None => url.port().is_none(),
@@ -551,5 +595,49 @@ mod tests {
         r.timeout_seconds = u32::MAX;
         assert_eq!(r.max_body_bytes(), 8 << 20);
         assert_eq!(r.timeout().as_secs(), 30);
+    }
+
+    #[test]
+    fn client_urls_reach_public_hosts_only_by_scheme() {
+        assert!(allow_public("https://example.com/path").is_ok());
+        assert!(allow_public("http://example.com").is_ok());
+        assert!(allow_public_websocket("wss://example.com/socket").is_ok());
+        assert!(allow_public_websocket("ws://example.com/socket").is_ok());
+        assert_eq!(allow_public("wss://example.com/"), Err(UrlRefusal::Invalid));
+        assert_eq!(
+            allow_public_websocket("https://example.com/"),
+            Err(UrlRefusal::Invalid)
+        );
+        assert_eq!(allow_public("ftp://example.com/"), Err(UrlRefusal::Invalid));
+        assert_eq!(
+            allow_public("https://user:pw@example.com/"),
+            Err(UrlRefusal::Invalid)
+        );
+        assert_eq!(
+            allow_public("https://[::1]/"),
+            Ok(Allowed {
+                url: "https://[::1]/".into(),
+                host: Target::Address("::1".parse().unwrap()),
+                port: 443,
+                local: false,
+            })
+        );
+    }
+
+    #[test]
+    fn non_canonical_ipv6_entries_match_normalised_urls() {
+        let toml = "[my_mod]\nhosts = [\"[0:0:0:0:0:0:0:1]:8080\", \"[2606:4700:4700:0000:0000:0000:0000:1111]\", \"[::ffff:102:304]:8080\"]\n";
+        let table: ModHttp = toml::from_str(toml).unwrap();
+        assert!(table.check().is_ok());
+        let rule = table.rule("my_mod").unwrap();
+        assert!(rule.allow("http://[0:0:0:0:0:0:0:1]:8080/ping").is_ok());
+        assert!(rule.allow("http://[::1]:8080/ping").is_ok());
+        assert!(rule.allow("https://[2606:4700:4700::1111]/v1").is_ok());
+        assert!(rule.allow("http://[::ffff:102:304]:8080/mapped").is_ok());
+        assert!(rule.allow("http://[::ffff:1.2.3.4]:8080/mapped").is_ok());
+        assert_eq!(
+            rule.allow("http://[::1]:9090/ping").unwrap_err(),
+            UrlRefusal::HostNotAllowed
+        );
     }
 }
