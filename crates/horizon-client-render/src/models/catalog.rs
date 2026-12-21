@@ -28,21 +28,24 @@ use std::{
     sync::OnceLock,
 };
 
-/// `prepareQuadShape`: the quad's bounds, whether it is partial (smaller than
-/// the block face) and whether it is cubic (flush with the block boundary, or
-/// flat on a full collision shape). A function of the quad's positions and the
-/// block's `isCollisionShapeFullBlock` only, so it is baked per face, once for
-/// each.
+/// The geometry-only part of `prepareQuadShape`, shared by every block state
+/// that uses this face, regardless of its collision shape.
 #[derive(Clone, Copy)]
 pub struct QuadShape {
     /// The quad's bounds by face index (`mesher::lighting`'s `SizeInfo`
     /// order: down, up, north, south, west, east), and `1.0 - the bound`.
     pub bounds: [f32; 12],
     pub partial: bool,
-    pub cubic: bool,
+    /// Only this decision depends on `isCollisionShapeFullBlock`.
+    cubic: [bool; 2],
 }
 impl QuadShape {
-    pub fn new(positions: &[[f32; 3]; 4], face: Direction, full: bool) -> Self {
+    /// An inset plane also samples the neighbour on a full collision shape.
+    pub fn cubic(&self, full: bool) -> bool {
+        self.cubic[usize::from(full)]
+    }
+
+    pub fn new(positions: &[[f32; 3]; 4], face: Direction) -> Self {
         // `SizeInfo` indices into the face shape.
         const DOWN: usize = 0;
         const UP: usize = 1;
@@ -72,18 +75,19 @@ impl QuadShape {
         let (lo, hi) = (1.0e-4f32, 0.9999f32);
         let partial =
             |a: usize, b: usize| min[a] >= lo || min[b] >= lo || max[a] <= hi || max[b] <= hi;
-        let (partial, cubic) = match face {
-            Direction::Down => (partial(0, 2), min[1] == max[1] && (min[1] < lo || full)),
-            Direction::Up => (partial(0, 2), min[1] == max[1] && (max[1] > hi || full)),
-            Direction::North => (partial(0, 1), min[2] == max[2] && (min[2] < lo || full)),
-            Direction::South => (partial(0, 1), min[2] == max[2] && (max[2] > hi || full)),
-            Direction::West => (partial(1, 2), min[0] == max[0] && (min[0] < lo || full)),
-            Direction::East => (partial(1, 2), min[0] == max[0] && (max[0] > hi || full)),
+        let (partial, axis, at_boundary) = match face {
+            Direction::Down => (partial(0, 2), 1, min[1] < lo),
+            Direction::Up => (partial(0, 2), 1, max[1] > hi),
+            Direction::North => (partial(0, 1), 2, min[2] < lo),
+            Direction::South => (partial(0, 1), 2, max[2] > hi),
+            Direction::West => (partial(1, 2), 0, min[0] < lo),
+            Direction::East => (partial(1, 2), 0, max[0] > hi),
         };
+        let flat = min[axis] == max[axis];
         QuadShape {
             bounds,
             partial,
-            cubic,
+            cubic: [flat && at_boundary, flat],
         }
     }
 }
@@ -98,9 +102,7 @@ pub struct BakedFace {
     /// The Fusion connecting texture rule its sprite joins by ([`crate::fusion`]), plus one:
     /// two bytes, within the padding every face already has.
     pub fusion: Option<std::num::NonZeroU16>,
-    /// `prepareQuadShape` of the quad, indexed by the block's `full` flag: the
-    /// mesher would otherwise recompute it for every face of every block.
-    pub shapes: [QuadShape; 2],
+    pub shape: QuadShape,
     /// The quad's own UVs in `TerrainVertex` fixed point, which the mesh
     /// otherwise recomputes for every face of every block.
     pub uv_fixed: [[u16; 2]; 4],
@@ -113,7 +115,7 @@ impl BakedFace {
         translucent: bool,
         fusion: Option<std::num::NonZeroU16>,
     ) -> Self {
-        let shapes = [false, true].map(|full| QuadShape::new(&quad.positions, quad.facing, full));
+        let shape = QuadShape::new(&quad.positions, quad.facing);
         let uv_fixed = crate::mesher::baked_uv(quad.uv);
         Self {
             quad,
@@ -121,7 +123,7 @@ impl BakedFace {
             opaque,
             translucent,
             fusion,
-            shapes,
+            shape,
             uv_fixed,
         }
     }
@@ -511,41 +513,40 @@ impl StateModels {
                 choices.push(CompiledChoices::new(&definition)?);
             }
         }
-        let names: Vec<String> = variants.iter().map(|(name, _, _)| name.clone()).collect();
+        let mut names: Vec<String> = variants.iter().map(|(name, _, _)| name.clone()).collect();
+        names.dedup();
         let library = match models.block_library(root, names.clone()) {
             Ok(library) => library,
             Err(e) => {
                 log::warn!("Horizon: block models incomplete ({e}); using the missing model");
-                models.block_library_or_missing(root, names)?
+                models.block_library_or_missing(root, names.clone())?
             }
         };
         // A model that reads but does not resolve (a cycle, a composite past its budget) is the
         // missing model for its variants only, as an item's is; the other blocks still bake.
-        let resolved: Vec<_> = variants
-            .iter()
-            .map(|(name, ..)| {
-                library.resolve(name).or_else(|e| {
-                    log::warn!(
-                        "Horizon: block model {name} not resolved ({e}); using the missing model"
-                    );
-                    library.resolve(horizon_assets::resolve::MISSING_MODEL)
-                })
-            })
-            .collect();
+        let mut resolved_by_name = std::collections::HashMap::with_capacity(names.len());
+        for name in &names {
+            let model = library.resolve(name).or_else(|e| {
+                log::warn!(
+                    "Horizon: block model {name} not resolved ({e}); using the missing model"
+                );
+                library.resolve(horizon_assets::resolve::MISSING_MODEL)
+            })?;
+            resolved_by_name.insert(name.as_str(), model);
+        }
         // Every texture the models name, decoded side by side before the bake adds them one
         // by one in its own order, as many as the renderer's arrays hold.
-        let named: Vec<&str> = resolved
+        let named: Vec<&str> = names
             .iter()
-            .flatten()
-            .flat_map(|model| model.textures.values())
+            .flat_map(|name| resolved_by_name[name.as_str()].textures.values())
             .map(|material| material.sprite.as_str())
             .collect();
         sprites.plan_within_capacity(named.iter().copied());
         sprites.prefetch(named);
         let mut baked = Vec::with_capacity(variants.len());
         let mut index = BTreeMap::new();
-        for ((name, turns, lock), model) in variants.into_iter().zip(resolved) {
-            let model = bake_resolved(sprites, &model?, turns, lock)?;
+        for (name, turns, lock) in variants {
+            let model = bake_resolved(sprites, &resolved_by_name[name.as_str()], turns, lock)?;
             index.insert((name.clone(), turns, lock), baked.len() as u32);
             let variant = Variant {
                 model: name,

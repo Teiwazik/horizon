@@ -8,6 +8,13 @@ use std::sync::{Arc, Mutex};
 const FACE_ORDER: [u8; 6] = [1, 3, 5, 4, 0, 2];
 /// Where the cube's faces live in a resource root.
 const BACKGROUND: &str = "assets/minecraft/textures/gui/title/background";
+/// Upper bound per panorama face side before assembling all 6 faces in memory
+/// (6 * 4096 * 4096 * 4 = 384 MiB max).
+const MAX_PANORAMA_FACE_SIDE: u32 = 4096;
+
+fn cube_extent_within_limit(face_size: u32, max_2d: u32) -> bool {
+    face_size > 0 && face_size <= max_2d
+}
 
 /// The title screen's six faces. The cube is on the GPU only while the title
 /// screen shows, and its texels are decoded from the faces' files each time it
@@ -55,7 +62,13 @@ impl Faces {
         let mut files = Vec::with_capacity(FACE_ORDER.len());
         let mut texels = Vec::new();
         for face in FACE_ORDER {
-            let (path, file, (w, h, data)) = load_face(root, defaults, face)?;
+            let (path, file, (w, h, data)) = load_face(root, defaults, face, size)?;
+            if w == 0 || w > MAX_PANORAMA_FACE_SIDE {
+                return Err(format!(
+                    "{path}: panorama face {w}x{h} exceeds {MAX_PANORAMA_FACE_SIDE}px limit"
+                )
+                .into());
+            }
             if w != h || (size != 0 && w != size) {
                 return Err(
                     format!("{}: panorama faces must be equally sized squares", path).into(),
@@ -117,8 +130,18 @@ fn decode_faces(files: &[Vec<u8>]) -> Result<(u32, Vec<u8>)> {
             .into());
         }
         if size == 0 {
+            if w == 0 || w > MAX_PANORAMA_FACE_SIDE {
+                return Err(format!(
+                    "panorama_{face}.png: panorama face {w}x{h} exceeds {MAX_PANORAMA_FACE_SIDE}px limit"
+                )
+                .into());
+            }
             size = w;
-            texels.reserve_exact((w * w * 4) as usize * files.len());
+            let bytes = usize::try_from(u64::from(w) * u64::from(w) * 4)
+                .ok()
+                .and_then(|face_bytes| face_bytes.checked_mul(files.len()))
+                .ok_or("panorama cube size overflows memory")?;
+            texels.reserve_exact(bytes);
         }
         // CubeMapTexture copies each original image with flipY=true. Keep every texel.
         for row in data.chunks_exact((w * 4) as usize).rev() {
@@ -130,11 +153,11 @@ fn decode_faces(files: &[Vec<u8>]) -> Result<(u32, Vec<u8>)> {
 
 /// The first readable panorama face, its resource name, bytes and decoded image.
 /// A missing face reports the resource name and every layer tried.
-#[allow(clippy::type_complexity)]
 fn load_face(
     root: &ResourceSource,
     defaults: &ResourceSource,
     face: u8,
+    expected_size: u32,
 ) -> Result<(String, Vec<u8>, (u32, u32, Vec<u8>))> {
     let name = format!("{BACKGROUND}/panorama_{face}.png");
     let mut tried = Vec::new();
@@ -143,6 +166,16 @@ fn load_face(
             .read(&name)
             .map_err(|e| e.to_string())
             .and_then(|file| {
+                if let Some((w, h)) = crate::hud::png_bytes_size(&file) {
+                    if w == 0 || w > MAX_PANORAMA_FACE_SIDE {
+                        return Err(format!(
+                            "panorama face {w}x{h} exceeds {MAX_PANORAMA_FACE_SIDE}px limit"
+                        ));
+                    }
+                    if w != h || (expected_size != 0 && w != expected_size) {
+                        return Err("panorama faces must be equally sized squares".into());
+                    }
+                }
                 let image = decode_cached(&file).map_err(|e| e.to_string())?;
                 Ok((file, image))
             });
@@ -312,14 +345,33 @@ impl Panorama {
     }
 
     fn cube(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::BindGroup {
+        let max_2d = device.limits().max_texture_dimension_2d;
+        let (cube_size, fallback_texels);
+        let texels = if cube_extent_within_limit(self.faces.size, max_2d) {
+            cube_size = self.faces.size;
+            fallback_texels = None;
+            self.faces.texels()
+        } else {
+            log::warn!(
+                "Horizon: panorama face {}px exceeds device limit {max_2d}px; using 1x1 fallback",
+                self.faces.size
+            );
+            if let Ok(mut decoded) = self.faces.decoded.lock() {
+                *decoded = None;
+            }
+            cube_size = 1;
+            fallback_texels = Some([96u8, 110, 111, 255].repeat(6));
+            Vec::new()
+        };
+        let data = fallback_texels.as_deref().unwrap_or(&texels);
         let texture = super::upload::create_texture_with_data(
             device,
             queue,
             &wgpu::TextureDescriptor {
                 label: Some("Title panorama cube"),
                 size: wgpu::Extent3d {
-                    width: self.faces.size,
-                    height: self.faces.size,
+                    width: cube_size,
+                    height: cube_size,
                     depth_or_array_layers: 6,
                 },
                 mip_level_count: 1,
@@ -328,8 +380,9 @@ impl Panorama {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: Some(wgpu::TextureViewDimension::Cube),
             },
-            &self.faces.texels(),
+            data,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::Cube),
@@ -640,5 +693,30 @@ mod tests {
         let pitched = projection(1920, 1080, 0.0, 10.0) * glam::Vec4::new(0.0, 0.0, 1.0, 1.0);
         let expected_y = 10.0f32.to_radians().tan() / 42.5f32.to_radians().tan();
         assert!((pitched.y / pitched.w - expected_y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cube_extent_respects_device_limit() {
+        assert!(!cube_extent_within_limit(0, 8192));
+        assert!(cube_extent_within_limit(1024, 8192));
+        assert!(cube_extent_within_limit(2048, 2048));
+        assert!(!cube_extent_within_limit(4096, 2048));
+    }
+
+    #[test]
+    fn oversized_panorama_header_is_rejected_before_decoding() {
+        let f = Fixture::new(1);
+        fs::write(
+            f.background().join("panorama_1.png"),
+            crate::hud::claimed_size_png(MAX_PANORAMA_FACE_SIDE + 1, MAX_PANORAMA_FACE_SIDE + 1),
+        )
+        .unwrap();
+        let error = Faces::try_load(
+            &ResourceSource::directory(f.0.clone()),
+            &ResourceSource::directory(f.0.clone()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("exceeds"), "{error}");
     }
 }

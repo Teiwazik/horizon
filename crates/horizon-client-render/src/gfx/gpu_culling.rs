@@ -342,27 +342,76 @@ const TEST_READ: wgpu::BufferUsages = if cfg!(test) {
 };
 
 /// What a frame's pass works from.
+#[derive(Clone, Copy)]
 pub(super) struct FrameInputs<'a> {
-    pub camera: DVec3,
+    pub(super) camera: DVec3,
     /// The level's lowest block y and its height in sections.
-    pub min_y: i32,
-    pub sections: i32,
+    pub(super) min_y: i32,
+    pub(super) sections: i32,
     /// The render distance in columns, as the walk takes it.
-    pub radius: i32,
+    pub(super) radius: i32,
     /// The frustum the walk culls with (a GPU frame has no water mirror).
-    pub frustum: &'a Frustum,
+    pub(super) frustum: &'a Frustum,
     /// The cave-culling graph, while cave culling runs and has one
     /// (`Occlusion::reach`); `None`: every section counts as reached.
-    pub reach: Option<Reach<'a>>,
+    pub(super) reach: Option<Reach<'a>>,
     /// The eye (`view::projection_center`), while solid quads facing away
     /// from it are left out (`sides_on`); `None`: every solid quad is drawn. A
     /// GPU frame has no water mirror, whose eye below would see more of them.
-    pub eye: Option<Vec3>,
+    pub(super) eye: Option<Vec3>,
     /// The world pass's view projection (gfx.rs `globals.view_proj`), and
     /// whether occlusion culling is on: frames that can run its test then
     /// do, by its gate (`GpuCulling::occluding`).
-    pub view_proj: Mat4,
-    pub occlude: bool,
+    pub(super) view_proj: Mat4,
+    pub(super) occlude: bool,
+}
+
+impl<'a> FrameInputs<'a> {
+    pub(super) fn new(
+        camera: DVec3,
+        min_y: i32,
+        sections: i32,
+        radius: i32,
+        frustum: &'a Frustum,
+    ) -> Self {
+        Self {
+            camera,
+            min_y,
+            sections,
+            radius,
+            frustum,
+            reach: None,
+            eye: None,
+            view_proj: Mat4::IDENTITY,
+            occlude: false,
+        }
+    }
+
+    pub(super) fn with_reach(mut self, reach: Option<Reach<'a>>) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    pub(super) fn with_eye(mut self, eye: Option<Vec3>) -> Self {
+        self.eye = eye;
+        self
+    }
+
+    pub(super) fn with_view_proj(mut self, view_proj: Mat4) -> Self {
+        self.view_proj = view_proj;
+        self
+    }
+
+    pub(super) fn with_occlude(mut self, occlude: bool) -> Self {
+        self.occlude = occlude;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_camera(mut self, camera: DVec3) -> Self {
+        self.camera = camera;
+        self
+    }
 }
 
 /// What `GpuCulling::prepare` made of a frame.
@@ -443,7 +492,7 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
             .map(|&o| f64::from(f32::from_bits(o)).abs());
         sizes.fold(0.0, f64::max) + 24.0
     });
-    let planes = input.frustum.planes.map(|p| {
+    let planes = input.frustum.planes().map(|p| {
         if p.is_finite() {
             p.as_dvec4()
         } else {
@@ -778,9 +827,16 @@ impl Records {
     /// world grew give their room back (#19332).
     pub fn release(&mut self) {
         self.clear();
+        self.shrink_to_fit();
+    }
+    /// Gives back the capacity a larger view grew the tables to but the
+    /// records that left no longer use (`Renderer::release_settled_memory`,
+    /// #19332): live records keep their ids.
+    pub fn shrink_to_fit(&mut self) {
         self.records.shrink_to_fit();
         self.free.shrink_to_fit();
         self.page_sections.shrink_to_fit();
+        self.dirty.shrink_to_fit();
     }
     /// The sections with a record.
     #[cfg(any(test, debug_assertions))]
@@ -918,6 +974,99 @@ struct BoxTest {
     phase2: [wgpu::ComputePipeline; 3],
 }
 
+fn with_subgroups(source: &str, subgroups: bool) -> String {
+    if !subgroups {
+        return source.to_owned();
+    }
+    const SUBGROUP_SCAN: &str = r#"fn wg_reduce_sum(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> vec4<u32> {
+    let sg_id = lane / sg_size;
+    let num_sg = (256u + sg_size - 1u) / sg_size;
+    let sg_sum = subgroupAdd(vals);
+    if sg_lane == 0u {
+        partial[sg_id] = sg_sum;
+    }
+    workgroupBarrier();
+    if sg_id == 0u {
+        var acc = vec4<u32>(0u);
+        for (var base = 0u; base < num_sg; base += sg_size) {
+            let idx = base + sg_lane;
+            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
+            acc += subgroupAdd(v);
+        }
+        if sg_lane == 0u {
+            partial[0] = acc;
+        }
+    }
+    workgroupBarrier();
+    let res = partial[0];
+    workgroupBarrier();
+    return res;
+}
+
+fn wg_exclusive_scan(vals: vec4<u32>, lane: u32, sg_lane: u32, sg_size: u32) -> ScanOut {
+    let sg_id = lane / sg_size;
+    let num_sg = (256u + sg_size - 1u) / sg_size;
+    let excl_sub = subgroupExclusiveAdd(vals);
+    let sg_sum = subgroupAdd(vals);
+    if sg_lane == 0u {
+        partial[sg_id] = sg_sum;
+    }
+    workgroupBarrier();
+    if sg_id == 0u {
+        var acc = vec4<u32>(0u);
+        for (var base = 0u; base < num_sg; base += sg_size) {
+            let idx = base + sg_lane;
+            let v = select(vec4<u32>(0u), partial[idx], idx < num_sg);
+            let excl_v = subgroupExclusiveAdd(v);
+            if idx < num_sg {
+                partial[idx] = acc + excl_v;
+            }
+            acc += subgroupAdd(v);
+        }
+        if sg_lane == 0u {
+            partial[255] = acc;
+        }
+    }
+    workgroupBarrier();
+    let excl = partial[sg_id] + excl_sub;
+    let total = partial[255];
+    workgroupBarrier();
+    return ScanOut(excl, total);
+}"#;
+    let start = source
+        .find("// SUBGROUP_SCAN_START")
+        .expect("SUBGROUP_SCAN_START marker");
+    let end = source
+        .find("// SUBGROUP_SCAN_END")
+        .expect("SUBGROUP_SCAN_END marker")
+        + "// SUBGROUP_SCAN_END".len();
+    let mut out = String::with_capacity(source.len() + 256);
+    out.push_str(&source[..start]);
+    out.push_str(SUBGROUP_SCAN);
+    out.push_str(&source[end..]);
+    out
+        .replace(
+            "fn scan(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {\n    scan_page(group.x, lane, 0u, 0u, 1u);\n}",
+            "fn scan(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32, @builtin(subgroup_size) sg_size: u32) {\n    scan_page(group.x, lane, 0u, sg_lane, sg_size);\n}",
+        )
+        .replace(
+            "fn scan2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {\n    scan_page(group.x, lane, 1u, 0u, 1u);\n}",
+            "fn scan2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32, @builtin(subgroup_size) sg_size: u32) {\n    scan_page(group.x, lane, 1u, sg_lane, sg_size);\n}",
+        )
+        .replace(
+            "fn tally_add(quads: u32, hidden_one: u32, hidden_quads: u32, sg_lane: u32) {\n    if quads > 0u {\n        atomicAdd(&tally[0], quads);\n    }\n    if hidden_one > 0u {\n        atomicAdd(&tally[1], hidden_one);\n    }\n    if hidden_quads > 0u {\n        atomicAdd(&tally[2], hidden_quads);\n    }\n}",
+            "fn tally_add(quads: u32, hidden_one: u32, hidden_quads: u32, sg_lane: u32) {\n    let sq = subgroupAdd(quads);\n    let sh = subgroupAdd(hidden_one);\n    let shq = subgroupAdd(hidden_quads);\n    if sg_lane == 0u {\n        if sq > 0u { atomicAdd(&tally[0], sq); }\n        if sh > 0u { atomicAdd(&tally[1], sh); }\n        if shq > 0u { atomicAdd(&tally[2], shq); }\n    }\n}",
+        )
+        .replace(
+            "fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {",
+            "fn count2(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32, @builtin(subgroup_invocation_id) sg_lane: u32) {",
+        )
+        .replace(
+            "tally_add(quads, hidden_one, hidden_quads, 0u);",
+            "tally_add(quads, hidden_one, hidden_quads, sg_lane);",
+        )
+}
+
 impl BoxTest {
     /// `occlusion`: either the world pass's colour format (`Early` raster fallback)
     /// or `Cull`'s Hi-Z read layout (`Compute` Hi-Z). `None` when the device fails
@@ -960,11 +1109,14 @@ impl BoxTest {
                         entry(12, S::COMPUTE, storage(true)),
                     ],
                 });
-                let source = [
-                    include_str!("gpu_culling.wgsl"),
-                    include_str!("gpu_occlusion.wgsl"),
-                ]
-                .concat();
+                let source = with_subgroups(
+                    &[
+                        include_str!("gpu_culling.wgsl"),
+                        include_str!("gpu_occlusion.wgsl"),
+                    ]
+                    .concat(),
+                    device.features().contains(wgpu::Features::SUBGROUP),
+                );
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GPU culling Hi-Z test"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1003,12 +1155,20 @@ impl BoxTest {
                         entry(12, S::VERTEX, storage(true)),
                     ],
                 });
-                let source = [
+                let base_source = [
                     include_str!("gpu_culling.wgsl"),
                     include_str!("gpu_occlusion.wgsl"),
                     EARLY_FS_BOX,
                 ]
                 .concat();
+                let box_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("GPU culling occlusion test boxes"),
+                    source: wgpu::ShaderSource::Wgsl(base_source.as_str().into()),
+                });
+                let source = with_subgroups(
+                    &base_source,
+                    device.features().contains(wgpu::Features::SUBGROUP),
+                );
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("GPU culling occlusion test"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1025,7 +1185,7 @@ impl BoxTest {
                     label: Some("GPU culling occlusion test"),
                     layout: Some(&box_layout),
                     vertex: wgpu::VertexState {
-                        module: &module,
+                        module: &box_module,
                         entry_point: Some("vs_box"),
                         compilation_options: Default::default(),
                         buffers: &[],
@@ -1043,7 +1203,7 @@ impl BoxTest {
                     }),
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState {
-                        module: &module,
+                        module: &box_module,
                         entry_point: Some("fs_box"),
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
@@ -1218,9 +1378,13 @@ impl GpuCulling {
                 storage(8, true),
             ],
         });
+        let source = with_subgroups(
+            include_str!("gpu_culling.wgsl"),
+            device.features().contains(wgpu::Features::SUBGROUP),
+        );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("GPU culling"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gpu_culling.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("GPU culling"),
@@ -1953,17 +2117,7 @@ mod tests {
     /// A frame of the overworld's 24 sections, cave culling off, every solid
     /// quad drawn.
     fn inputs(camera: DVec3, radius: i32, frustum: &Frustum) -> FrameInputs<'_> {
-        FrameInputs {
-            camera,
-            min_y: crate::chunk::MIN_Y,
-            sections: 24,
-            radius,
-            frustum,
-            reach: None,
-            eye: None,
-            view_proj: Mat4::IDENTITY,
-            occlude: false,
-        }
+        FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, frustum)
     }
 
     /// The frustum `draw_frame` culls with for the view and projection `m`, and
@@ -1971,7 +2125,7 @@ mod tests {
     fn through(m: Mat4) -> (Frustum, Vec3) {
         let eye = super::super::view::projection_center(m).expect("a perspective");
         let planes = super::super::frustum(m);
-        (Frustum { planes, warp: None }, eye)
+        (Frustum::new(planes), eye)
     }
 
     /// A view as `draw_frame` builds one, looking `yaw` and `pitch` out to
@@ -2154,6 +2308,7 @@ mod tests {
                 &naga::back::hlsl::Options::default(),
                 &naga::back::hlsl::PipelineOptions {
                     entry_point: Some((stage, entry.to_owned())),
+                    multisampled: false,
                 },
             )
             .write(&module, &info, None)
@@ -2186,13 +2341,18 @@ mod tests {
             return;
         };
         if !crate::gfx::test_gpu::supports_depth_load(&adapter) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks depth textureLoad");
             return;
         }
-        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
         if !super::super::cull::compute_hiz_supported(&adapter, &device)
             || device.limits().max_storage_buffers_per_shader_stage < 8
         {
-            eprintln!("skipped: adapter lacks compute Hi-Z or 8 compute storage buffers");
+            super::super::test_gpu::skip_or_fail("lacks compute Hi-Z or 8 compute storage buffers");
             return;
         }
         let mut cull = super::super::cull::Cull::try_new(
@@ -2263,6 +2423,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
 
@@ -2287,17 +2448,9 @@ mod tests {
         let queue_wrap = Queue::new(queue, false);
         cull.bind_depth(&device, &depth);
         let mut encoder = device.create_command_encoder(&Default::default());
-        let input = FrameInputs {
-            camera: DVec3::new(0.0, 8.0, 0.0),
-            min_y: 0,
-            sections: 16,
-            radius: 8,
-            frustum: &frustum,
-            reach: None,
-            eye: None,
-            view_proj: proj,
-            occlude: true,
-        };
+        let input = FrameInputs::new(DVec3::new(0.0, 8.0, 0.0), 0, 16, 8, &frustum)
+            .with_view_proj(proj)
+            .with_occlude(true);
         let prepared = gpu.prepare(
             &device,
             &queue_wrap,
@@ -2937,10 +3090,14 @@ mod tests {
                 (Vec3::new(0.5, f32::NAN, -0.25), false),
                 (Vec3::NEG_INFINITY, true),
             ] {
-                let input = FrameInputs {
-                    eye: Some(eye),
-                    ..inputs(DVec3::new(x, 64.5, z), radius, &frustum)
-                };
+                let input = FrameInputs::new(
+                    DVec3::new(x, 64.5, z),
+                    crate::chunk::MIN_Y,
+                    24,
+                    radius,
+                    &frustum,
+                )
+                .with_eye(Some(eye));
                 assert_eq!(tables(&input, &mut words).is_some(), fits, "eye {eye}");
             }
         }
@@ -3003,7 +3160,9 @@ mod tests {
             };
             if case == 9 {
                 // Not finite: it rejects nothing, as in `intersects`.
-                frustum.planes[3] = Vec4::NAN;
+                let mut planes = frustum.planes();
+                planes[3] = Vec4::NAN;
+                frustum = Frustum::new(planes);
             }
             let rows = if ahead { 3..6 } else { 0..24 };
             // Each section's value is its record's box.
@@ -3030,10 +3189,8 @@ mod tests {
                     inside += usize::from(frustum.contains(min, top + Vec3::splat(16.0)));
                 }
             }
-            let input = FrameInputs {
-                eye: Some(eye),
-                ..inputs(camera, radius, &frustum)
-            };
+            let input = FrameInputs::new(camera, crate::chunk::MIN_Y, 24, radius, &frustum)
+                .with_eye(Some(eye));
             let mut params =
                 tables(&input, &mut words).unwrap_or_else(|| panic!("case {case}: the planes fit"));
             params.pages = 1;
@@ -3042,7 +3199,7 @@ mod tests {
             // Every term rounds up: at least the plane's component times its
             // origin or box end, which f64 holds exactly.
             let n = nx + ny + nz;
-            let planes = frustum.planes.iter().enumerate();
+            let planes = frustum.planes().into_iter().enumerate();
             for (j, p) in planes.filter(|(_, p)| p.is_finite()) {
                 for i in 0..n {
                     let axis = usize::from(i >= nx) + usize::from(i >= nx + ny);
@@ -3174,10 +3331,7 @@ mod tests {
                 }));
                 let plane = normal.extend(-normal.dot(corner)).as_vec4();
                 let plane = plane / plane.truncate().length();
-                let frustum = Frustum {
-                    planes: [plane, Vec4::W, Vec4::W, Vec4::W, Vec4::W, Vec4::W],
-                    warp: None,
-                };
+                let frustum = Frustum::new([plane, Vec4::W, Vec4::W, Vec4::W, Vec4::W, Vec4::W]);
                 let walk_keeps = |t: f64| {
                     let camera = base + normal * t;
                     let o = origin(camera, low).as_vec3();
@@ -3266,7 +3420,7 @@ mod tests {
 
     /// `test` on each device here that draws counts with first instances
     /// (`test_gpu::each_adapter`).
-    fn on_each_device(test: impl Fn(&wgpu::Device, &Queue)) {
+    fn on_each_device(mut test: impl FnMut(&wgpu::Device, &Queue)) {
         let mut tested = false;
         for (adapter, name) in crate::gfx::test_gpu::each_adapter() {
             if let Some((device, queue)) = device(&adapter, name) {
@@ -3275,7 +3429,7 @@ mod tests {
             }
         }
         if !tested {
-            eprintln!("no GPU with indirect count draws: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no GPU with indirect count draws");
         }
     }
 
@@ -3380,7 +3534,9 @@ mod tests {
             }
             let (mut frustum, center) = view(&mut rng);
             if case == 9 {
-                frustum.planes[rng.below(6) as usize] = Vec4::NAN;
+                let mut planes = frustum.planes();
+                planes[rng.below(6) as usize] = Vec4::NAN;
+                frustum = Frustum::new(planes);
             }
             // The eye in two cases of three, the view's own (`projection_center`).
             let eye = if at_edge {
@@ -3507,24 +3663,14 @@ mod tests {
                 t.begin(device, queue);
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: height,
-                radius,
-                frustum: &frustum,
-                reach,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, height, radius, &frustum)
+                .with_reach(reach)
+                .with_eye(eye)
+                .with_occlude(false);
             if case == 7 {
                 // Planes past the integers: the CPU draws that frame, nothing is
                 // written, and the records that changed wait for the next.
-                let up = FrameInputs {
-                    camera: camera + DVec3::Y * 2.0e7,
-                    ..input
-                };
+                let up = input.with_camera(camera + DVec3::Y * 2.0e7);
                 let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &up, None);
                 assert_eq!(prepared, Prepared::Cpu, "case 7");
                 assert!(gpu.records.all_dirty || !gpu.records.dirty.is_empty());
@@ -3700,6 +3846,7 @@ mod tests {
     #[test]
     fn detail_times_both_phases_and_leaves_the_draws_alone() {
         let _gpu = crate::gfx::test_gpu::lock();
+        let mut timed = false;
         on_each_device(|device, queue| {
             let mut rng = Rng(0x1F83_D9AB_FB41_BD6B);
             let (frustum, _) = view(&mut rng);
@@ -3723,6 +3870,7 @@ mod tests {
                 eprintln!("no timestamps or early depth test: skipped");
                 return;
             };
+            timed = true;
             t.set_detail(true);
             let run = |timing: &mut Option<PassTiming>| {
                 let mut gpu = GpuCulling::new(device, Some(wgpu::TextureFormat::Rgba8Unorm))
@@ -3737,17 +3885,8 @@ mod tests {
                         t.begin(device, queue);
                     }
                     let mut encoder = device.create_command_encoder(&Default::default());
-                    let input = FrameInputs {
-                        camera: DVec3::new(0.5, 70.0, 0.5),
-                        min_y: -64,
-                        sections: 24,
-                        radius: 5,
-                        frustum: &frustum,
-                        reach: None,
-                        eye: None,
-                        view_proj: Mat4::IDENTITY,
-                        occlude: true,
-                    };
+                    let input = FrameInputs::new(DVec3::new(0.5, 70.0, 0.5), -64, 24, 5, &frustum)
+                        .with_occlude(true);
                     let prepared = gpu.prepare(
                         device,
                         queue,
@@ -3802,6 +3941,10 @@ mod tests {
                 "{passes:?}"
             );
         });
+        crate::gfx::test_gpu::require_any_tested(
+            timed,
+            "no GPU with timestamps and early depth test",
+        );
     }
 
     /// The statistics come back with their frame, in place and from the submit
@@ -3999,6 +4142,7 @@ struct Quad {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {
@@ -4013,10 +4157,7 @@ struct Quad {
         // the distance, and draws all their quads. The second, from another
         // camera in the same column, keeps those in its view: fewer, and draws
         // those of their quads that can face its eye.
-        let all = Frustum {
-            planes: [Vec4::W; 6],
-            warp: None,
-        };
+        let all = Frustum::new([Vec4::W; 6]);
         let lens = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
         let (ahead, eye) = through(lens * crate::camera::view_matrix(0.0, 0.0));
         let frames = [
@@ -4037,17 +4178,7 @@ struct Quad {
                 }
             }
             let mut encoder = device.create_command_encoder(&Default::default());
-            let input = FrameInputs {
-                camera,
-                min_y,
-                sections: levels,
-                radius,
-                frustum,
-                reach: None,
-                eye,
-                view_proj: Mat4::IDENTITY,
-                occlude: false,
-            };
+            let input = FrameInputs::new(camera, min_y, levels, radius, frustum).with_eye(eye);
             let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &input, None);
             assert_eq!(prepared, Prepared::Gpu, "frame {frame}");
             let mut params = tables(&input, &mut words).expect("the planes fit");
@@ -4145,5 +4276,105 @@ struct Quad {
             // The next world's sections take ids from the start again.
             assert_eq!(gpu.records.insert(Record::new((0, 0, 0), 0, 0, 4, 0)), 0);
         });
+    }
+
+    #[test]
+    fn non_subgroup_fallback_shader_validates() {
+        for src in [
+            with_subgroups(include_str!("gpu_culling.wgsl"), false),
+            with_subgroups(
+                &[
+                    include_str!("gpu_culling.wgsl"),
+                    include_str!("gpu_occlusion.wgsl"),
+                ]
+                .concat(),
+                false,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+        }
+    }
+
+    #[test]
+    fn subgroup_shader_validates() {
+        for src in [
+            with_subgroups(include_str!("gpu_culling.wgsl"), true),
+            with_subgroups(
+                &[
+                    include_str!("gpu_culling.wgsl"),
+                    include_str!("gpu_occlusion.wgsl"),
+                ]
+                .concat(),
+                true,
+            ),
+        ] {
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+            let info = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::SUBGROUP,
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+
+            for ep in module
+                .entry_points
+                .iter()
+                .filter(|ep| ep.stage == naga::ShaderStage::Compute)
+            {
+                let stage = ep.stage;
+                let entry_name = &ep.name;
+
+                let mut hlsl = String::new();
+                naga::back::hlsl::Writer::new(
+                    &mut hlsl,
+                    &naga::back::hlsl::Options {
+                        shader_model: naga::back::hlsl::ShaderModel::V6_0,
+                        ..Default::default()
+                    },
+                    &naga::back::hlsl::PipelineOptions {
+                        entry_point: Some((stage, entry_name.clone())),
+                        multisampled: false,
+                    },
+                )
+                .write(&module, &info, None)
+                .unwrap_or_else(|e| panic!("{entry_name} HLSL: {e}"));
+                assert!(!hlsl.is_empty());
+
+                let (msl, _) = naga::back::msl::write_string(
+                    &module,
+                    &info,
+                    &naga::back::msl::Options {
+                        fake_missing_bindings: true,
+                        ..Default::default()
+                    },
+                    &naga::back::msl::PipelineOptions {
+                        entry_point: Some((stage, entry_name.clone())),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{entry_name} MSL: {e}"));
+                assert!(!msl.is_empty());
+
+                let spv = naga::back::spv::write_vec(
+                    &module,
+                    &info,
+                    &naga::back::spv::Options::default(),
+                    Some(&naga::back::spv::PipelineOptions {
+                        shader_stage: stage,
+                        entry_point: entry_name.clone(),
+                    }),
+                )
+                .unwrap_or_else(|e| panic!("{entry_name} SPIR-V: {e}"));
+                assert!(!spv.is_empty());
+            }
+        }
     }
 }

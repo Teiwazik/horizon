@@ -111,6 +111,8 @@ pub struct State {
     /// `ResultContainer.recipeUsed`: the recipe the last `recompute` made
     /// the result with, which the take awards (`awardUsedRecipes`).
     pub(super) recipe_used: Option<String>,
+    /// Present only when a server listener changed the result for this grid.
+    pub(super) prepared_craft: Option<Box<crafting_take::PreparedCraft>>,
     pub(super) container_limits: Vec<Option<u32>>,
     pub carried: Option<ItemStack>,
     pub data: Vec<i32>,
@@ -121,6 +123,9 @@ pub struct State {
     pub drops: Vec<String>,
     /// The dropped stacks themselves, for the caller to throw.
     pub dropped: Vec<ItemStack>,
+    /// Predicted THROW takes left before `LocalPlayer.canDropItems` fails.
+    /// None for a server player or a menu whose drops don't spend the budget.
+    pub throws_left: Option<u32>,
     pub(super) quick_status: i32,
     pub(super) quick_type: i32,
     pub(super) quick_slots: Vec<usize>,
@@ -161,6 +166,8 @@ pub struct State {
     /// Set by a server caller when a mod listens: every smithing result
     /// taken then goes to `item_smithed`.
     pub item_smithed_hook: bool,
+    /// A result refill must reach the server's listeners before another take.
+    pub prepare_result_hook: bool,
     /// Each smithing result taken (`SmithingMenu.onTake`, or `onQuickCraft`
     /// for a shift-click), for `ItemSmithedEvent`: the template, base and
     /// addition as they were before the take used them, and the stack taken.

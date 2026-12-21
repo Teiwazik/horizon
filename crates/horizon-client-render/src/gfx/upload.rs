@@ -279,7 +279,21 @@ impl Uploads {
         offset: u64,
         bytes: &[u8],
     ) {
-        let Some(size) = NonZeroU64::new(bytes.len() as u64) else {
+        self.write_buffer(encoder, target, offset, bytes.len() as u64, |mut view| {
+            view.slice(..).copy_from_slice(bytes);
+        });
+    }
+
+    /// Generate an upload directly in mapped staging memory.
+    pub(super) fn write_buffer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Buffer,
+        offset: u64,
+        size: u64,
+        write: impl FnOnce(wgpu::BufferViewMut),
+    ) {
+        let Some(size) = NonZeroU64::new(size) else {
             return;
         };
         assert!(
@@ -290,11 +304,11 @@ impl Uploads {
         let alignment = NonZeroU64::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("non-zero alignment");
         let slice = self.allocate(size, alignment);
         encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, size.get());
-        slice
-            .get_mapped_range_mut()
-            .expect("staging belt slices are mapped")
-            .slice(..)
-            .copy_from_slice(bytes);
+        write(
+            slice
+                .get_mapped_range_mut()
+                .expect("staging belt slices are mapped"),
+        );
     }
     /// Close this frame's staging buffers: they come back for reuse once the
     /// encoder's submission finishes on the GPU, and stale burst chunks are
@@ -424,8 +438,9 @@ fn create_banded(
                 );
                 (offset, staged, y) = (offset + bytes, staged + bytes, y + rows);
                 if staged >= band {
-                    let index = queue.submit([]);
-                    if let Some(earlier) = previous.replace(index) {
+                    if let Some(index) = queue.submit([])
+                        && let Some(earlier) = previous.replace(index)
+                    {
                         let _ = device.poll(wgpu::PollType::Wait {
                             submission_index: Some(earlier),
                             timeout: None,
@@ -444,9 +459,7 @@ mod tests {
     use super::*;
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        crate::gfx::test_gpu::optional_device().map(|(_, device, queue)| (device, queue))
     }
 
     /// Every mip level of one layer, read back as tightly packed RGBA8.
@@ -517,6 +530,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let (expected, actual) = (texture(), texture());
@@ -702,6 +716,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             };
             let len = (0..mips)
                 .map(|l| (edge >> l) * (edge >> l) * 4)
@@ -811,6 +826,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let (expected, actual) = (make(), make());

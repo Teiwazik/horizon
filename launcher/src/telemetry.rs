@@ -469,11 +469,15 @@ fn delete_my_data_in(
 /// Hides the player's account names and UUIDs and their worlds' folder names, besides what
 /// `Scrubber` finds on its own.
 pub fn scrubber() -> Scrubber {
+    scrubber_for_home(&home())
+}
+
+pub fn scrubber_for_home(game_home: &Path) -> Scrubber {
     let mut s = Scrubber::new();
     for account in Accounts::load().accounts {
         s = s.term(account.name).term(account.uuid);
     }
-    let saves = std::fs::read_dir(home().join("saves"))
+    let saves = std::fs::read_dir(game_home.join("saves"))
         .into_iter()
         .flatten()
         .flatten();
@@ -487,7 +491,7 @@ pub fn scrubber() -> Scrubber {
 const SERVER: &str = "<server>";
 
 /// The text around server addresses in game logs. An empty suffix hides through the end of the line.
-const ADDRESS_LINES: [(&str, &str); 7] = [
+const ADDRESS_LINES: [(&str, &str); 10] = [
     ("Connecting to ", ", "),
     ("Joining ", " as a "),
     ("reconnecting to ", " in "),
@@ -498,6 +502,18 @@ const ADDRESS_LINES: [(&str, &str); 7] = [
     // A resource-pack URL can carry access credentials, and the HTTP error can repeat the URL.
     ("Horizon: failed to download ", ""),
     ("Horizon: failed to log download of ", ""),
+    // The structured field written in a crash report's System Details.
+    ("\tServer: ", ""),
+    // The older-server adaptation's status ping names the typed address on failure.
+    ("older_server ping failed for ", ": "),
+    ("older_server ping for ", " returned"),
+];
+
+/// The older-server ping lines name the address too: harvested like
+/// [`ADDRESS_LINES`], though the lines themselves are hidden by the term.
+const PING_LINES: [(&str, &str); 2] = [
+    ("older_server ping failed for ", ": "),
+    ("older_server ping for ", " returned"),
 ];
 
 /// `text` with the server addresses of [`ADDRESS_LINES`] replaced; the lines stay.
@@ -531,13 +547,17 @@ pub fn scrub_crash_report(text: &str) -> String {
     scrub_crash_report_with(text, &scrubber())
 }
 
+/// [`scrub_crash_report`] with the crashed run's own home: a non-default
+/// instance's world names are hidden too, not only the default home's.
+pub fn scrub_crash_report_for_home(text: &str, game_home: &Path) -> String {
+    scrub_crash_report_with(text, &scrubber_for_home(game_home))
+}
+
 fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // Chat goes the way bug-report logs drop it: the tail is recent lines
     // verbatim, other players' chat included, and a clipboard copy is for
-    // sharing.
-    let kept: Vec<&str> = text.lines().filter(|l| !l.contains("[CHAT]")).collect();
-    let text = kept.join("\n");
-    let text = &text;
+    // sharing. The kept lines are masked straight into one output string.
+    //
     // The report's own `Server:` connection field names the address
     // plainly, with no address pattern around it to catch: harvest its
     // host first (the embedded log tail may repeat it long after the
@@ -545,7 +565,7 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
     // tail is then scrubbed as a bug report log is, hosts it names
     // included.
     let mut scrubber = scrubber.clone();
-    for line in text.lines() {
+    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
         if let Some(value) = line.trim_start().strip_prefix("Server: ") {
             let host = bare_host(value.trim());
             if !host.is_empty() {
@@ -553,21 +573,23 @@ fn scrub_crash_report_with(text: &str, scrubber: &Scrubber) -> String {
             }
         }
     }
-    let masked: Vec<String> = text
-        .lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            match trimmed.strip_prefix("Server: ") {
-                Some(_) => {
-                    let indent = line.len() - trimmed.len();
-                    format!("{}Server: {SERVER}", &line[..indent])
-                }
-                None => line.to_owned(),
-            }
-        })
-        .collect();
-    let joined = masked.join("\n");
-    named_hosts_scrubber(&joined, &scrubber).scrub(&hide_server_addresses(&joined))
+    let mut masked = String::with_capacity(text.len());
+    let mut first = true;
+    for line in text.lines().filter(|l| !l.contains("[CHAT]")) {
+        if !first {
+            masked.push('\n');
+        }
+        first = false;
+        let trimmed = line.trim_start();
+        if trimmed.strip_prefix("Server: ").is_some() {
+            masked.push_str(&line[..line.len() - trimmed.len()]);
+            masked.push_str("Server: ");
+            masked.push_str(SERVER);
+        } else {
+            masked.push_str(line);
+        }
+    }
+    named_hosts_scrubber(&masked, &scrubber).scrub(&hide_server_addresses(&masked))
 }
 
 /// A game log as a bug report carries it: without chat, the server addresses and everything
@@ -651,6 +673,21 @@ fn named_hosts_scrubber(text: &str, scrubber: &Scrubber) -> Scrubber {
             from = end;
         }
     }
+    for (before, after) in PING_LINES {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(before) {
+            let start = from + at + before.len();
+            let line_end = text[start..].find('\n').map_or(text.len(), |i| start + i);
+            let end = text[start..line_end]
+                .find(after)
+                .map_or(line_end, |i| start + i);
+            let host = bare_host(text[start..end].trim());
+            if !host.is_empty() {
+                scrubber = with_host(scrubber, host);
+            }
+            from = end;
+        }
+    }
     scrubber
 }
 
@@ -712,11 +749,40 @@ pub fn submit(item: &Item) -> Result<String, String> {
     })
 }
 
-/// A benchmark report file (`docs/benchmark-report.md`), scrubbed, as an upload.
+/// `value` with every string in it scrubbed: keys and values alike are what leaves;
+/// numbers and structure are not text to scrub.
+fn scrub_json(value: &mut serde_json::Value, scrubber: &Scrubber) {
+    match value {
+        serde_json::Value::String(s) => *s = scrubber.scrub(s),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_json(item, scrubber);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, mut value) in std::mem::take(map) {
+                scrub_json(&mut value, scrubber);
+                map.insert(scrubber.scrub(&key), value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A benchmark report file (`docs/benchmark-report.md`), scrubbed, as an upload. The file is
+/// parsed as it is read and only the parsed report is kept: the raw text and a second, scrubbed
+/// copy of it are never held alongside the value built from them, which matters for the
+/// oversized or malformed files this path is handed (a report that passes validation is at
+/// most the kind's 128 KiB).
 pub fn benchmark_report(path: &Path) -> Result<Item, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let report: serde_json::Value = serde_json::from_str(&scrubber().scrub(&text))
+    benchmark_report_with(path, &scrubber())
+}
+
+fn benchmark_report_with(path: &Path, scrubber: &Scrubber) -> Result<Item, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut report: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))
         .map_err(|e| format!("{}: not a JSON report ({e})", path.display()))?;
+    scrub_json(&mut report, scrubber);
     let item = Item::new(
         Source::Launcher,
         backend::VERSION,
@@ -872,6 +938,48 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_crash_report_keeps_diagnostics_and_hides_private_details() {
+        let report = "---- Horizon Crash Report ----\n\
+            Description: Render thread failed\n\
+            -- System Details --\n\
+            Details:\n\tServer: private.example.invalid:25565\n\tGraphics: Fixture GPU\n\tPlayer: FixturePlayer\n\
+            -- Last 2 log lines --\n\
+            [Render/INFO]: [CHAT] FixturePlayer wrote a message\n\
+            [Render/INFO]: Joining private.example.invalid:25565 as a 26.3 server";
+
+        assert_eq!(
+            report_log(report, &Scrubber::bare().term("FixturePlayer")),
+            "---- Horizon Crash Report ----\n\
+             Description: Render thread failed\n\
+             -- System Details --\n\
+             Details:\n\tServer: <server>\n\tGraphics: Fixture GPU\n\tPlayer: <private>\n\
+             -- Last 2 log lines --\n\
+             [Render/INFO]: Joining <server> as a 26.3 server"
+        );
+    }
+
+    #[test]
+    fn a_copied_report_hides_worlds_from_the_crashed_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let default = root.path().join("default");
+        let crashed = root.path().join("crashed");
+        std::fs::create_dir_all(default.join("saves/DefaultWorld")).unwrap();
+        std::fs::create_dir_all(crashed.join("saves/FixtureCastle")).unwrap();
+        let report = "Failed to load datapacks for FixtureCastle";
+
+        assert_eq!(report_log(report, &scrubber_for_home(&default)), report);
+        assert_eq!(
+            report_log(report, &scrubber_for_home(&crashed)),
+            "Failed to load datapacks for <private>"
+        );
+        assert_eq!(scrub_crash_report_for_home(report, &default), report);
+        assert_eq!(
+            scrub_crash_report_for_home(report, &crashed),
+            "Failed to load datapacks for <private>"
+        );
+    }
+
+    #[test]
     fn a_report_log_hides_resource_pack_download_details() {
         let log = "[10:00:00] [Download/ERROR]: Horizon: failed to download https://pack.example.invalid/pack.zip?fixture=one: request failed\n\
             [10:00:01] [Download/ERROR]: Horizon: failed to log download of https://pack.example.invalid/pack.zip?fixture=two: disk full\n\
@@ -968,7 +1076,9 @@ mod tests {
             [10:00:04] [Render thread/INFO]: [CHAT] <Ana> my-private-smp.example.com\n\
             [10:00:05] [Render thread/INFO]: Horizon: disconnected: Invalid server address: my-private-smp.example.com:99999\n\
             [10:00:06] [Render thread/INFO]: Horizon: disconnected: Connection to my-private-smp.example.com:25565 timed out\n\
-            [10:00:07] [Render thread/INFO]: Reloading resource packs\n";
+            [10:00:07] [Render thread/INFO]: Horizon: older_server ping failed for my-private-smp.example.com: timed out\n\
+            [10:00:08] [Render thread/INFO]: Horizon: older_server ping for my-private-smp.example.com returned no valid protocol number\n\
+            [10:00:09] [Render thread/INFO]: Reloading resource packs\n";
         let kept = report_log(log, &Scrubber::bare());
         assert!(!kept.contains("example.com"), "{kept}");
         assert!(!kept.contains("CHAT"), "{kept}");
@@ -979,10 +1089,48 @@ mod tests {
             "reconnecting to <server> in 5 s",
             "disconnected: Invalid server address: <server>",
             "disconnected: Connection to <private>:25565 timed out",
+            "older_server ping failed for <server>: timed out",
+            "older_server ping for <server> returned no valid protocol number",
             "Reloading resource packs",
         ] {
             assert!(kept.contains(line), "{line} missing from {kept}");
         }
+    }
+
+    /// A benchmark report is scrubbed in its strings — keys and values, paths, mail,
+    /// addresses, accounts — while its numbers and plain strings stay as written.
+    #[test]
+    fn a_benchmark_report_is_scrubbed_in_its_strings() {
+        let dir = temp_home("benchmark-report");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.json");
+        std::fs::write(
+            &path,
+            r#"{"note":"at /home/someuser999/save, mail ana.b@example.org from 192.168.1.20:25565 uuid 069a79f4-44e9-4726-a5be-fca90e38aaf5","seed":"12345","nested":{"k":[1,"vulkan"]},"/home/someuser999":1}"#,
+        )
+        .unwrap();
+        let item = benchmark_report_with(&path, &Scrubber::bare()).unwrap();
+        let Payload::Benchmark(report) = item.payload else {
+            panic!("a benchmark item");
+        };
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "note": "at /home/<user>/save, mail <email> from <ip> uuid <uuid>",
+                "seed": "12345",
+                "nested": {"k": [1, "vulkan"]},
+                "/home/<user>": 1,
+            })
+        );
+        std::fs::write(&path, "[1, 2]").unwrap();
+        assert!(benchmark_report_with(&path, &Scrubber::bare())
+            .unwrap_err()
+            .contains("a benchmark report is a JSON object"));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(benchmark_report_with(&path, &Scrubber::bare())
+            .unwrap_err()
+            .contains("not a JSON report"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

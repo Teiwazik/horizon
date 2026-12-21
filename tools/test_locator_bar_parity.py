@@ -10,9 +10,12 @@ records every ClientboundTrackedWaypointPacket each of them receives. Bob then:
 
 - teleports one block, three blocks, out of Alice's view, one chunk on, really far (an azimuth) and turns
   around her, and back;
-- turns invisible and visible, joins a red team (by the console), has it turned blue, leaves it;
+- turns invisible and visible, sets and resets a custom waypoint style, joins a red team (by the console),
+  has it turned blue, leaves it;
 - crouches and stands up, wears a carved pumpkin and takes it off;
 - turns spectator and moves, then creative again;
+- watches a summoned pig track (console `attribute` override), hide under invisibility, return, untrack at
+  range 0, track again, and untrack when killed;
 
 the console turns the `locator_bar` game rule off and on, and Bob leaves. The waypoint packets each player
 received in each step are compared exactly: operation, player, style, colour and the block, chunk or angle.
@@ -68,6 +71,8 @@ SCRIPT = [
     ('invisible', [], ['cmd Bob effect give @s minecraft:invisibility infinite 0 true']),
     ('visible', [], ['cmd Bob effect clear @s']),
     ('back-near', [], ['cmd Bob tp @s 3.5 100 0.5']),
+    ('custom-style', [], ['cmd Bob waypoint modify @s style set example:nested/flag']),
+    ('default-style', [], ['cmd Bob waypoint modify @s style reset']),
     ('red-team', ['team add red', 'team modify red color red', 'team join red Bob'], []),
     ('blue-team', ['team modify red color blue'], []),
     ('no-team', ['team leave Bob'], []),
@@ -111,6 +116,17 @@ SCRIPT = [
     ('rule-on', ['gamerule locator_bar true'], []),
     ('spectator', [], ['cmd Bob gamemode spectator', 'cmd Bob tp @s 5.5 100 0.5']),
     ('creative', [], ['cmd Bob gamemode creative', 'cmd Bob tp @s 6.5 100 0.5']),
+    # A mob transmitter (ServerLevel tracks every WaypointTransmitter, not only players): a NoAI pig on the
+    # ground under the flying players, its type default transmit range 0. The console gives it a range,
+    # invisibility (the effect's transmit modifier hides it, as it hides a player) and range 0 again, then
+    # kills it. The client's transcript names an unknown uuid `uuid?` on both servers.
+    ('mob-summoned', ['summon minecraft:pig 3.5 -60 0.5 {NoAI:1b}'], []),
+    ('mob-transmit', ['attribute @e[type=minecraft:pig] minecraft:waypoint_transmit_range base set 200'], []),
+    ('mob-invisible', ['effect give @e[type=minecraft:pig] minecraft:invisibility infinite 0 true'], []),
+    ('mob-visible', ['effect clear @e[type=minecraft:pig]'], []),
+    ('mob-range-zero', ['attribute @e[type=minecraft:pig] minecraft:waypoint_transmit_range base set 0'], []),
+    ('mob-range-back', ['attribute @e[type=minecraft:pig] minecraft:waypoint_transmit_range base set 200'], []),
+    ('mob-killed', ['kill @e[type=minecraft:pig]'], []),
     ('bob-leaves', [], ['quit Bob']),
 ]
 STEP_TICKS = 40
@@ -491,7 +507,8 @@ def main():
         packets=len(vanilla), output_sha256=lab.digest(build / 'horizon.txt', 'sha256'),
         scope='Locator bar waypoints (ClientboundTrackedWaypointPacket) two vanilla-codec players receive on a '
               'dedicated server: block, chunk and azimuth connections as one moves, invisibility, team colours, '
-              'crouching, a carved pumpkin, the locator_bar game rule, spectator mode and leaving.'))
+              'crouching, a carved pumpkin, the locator_bar game rule, spectator mode and leaving, and a mob '
+              'transmitter (attribute override, invisibility, range removal and being killed).'))
     print(f'locator bar: {len(vanilla)} normalized waypoint transcript entries identical (exact outside the settling steps)')
 
 

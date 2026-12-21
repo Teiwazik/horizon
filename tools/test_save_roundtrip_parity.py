@@ -15,8 +15,12 @@
    activity, and `data get` of every block entity and entity must print the same
    data as the server that loaded V0 (so vanilla reads Horizon's files as it reads its own).
 
-  test_save_roundtrip_parity.py [--keep] [--skip-horizon] [--bin-dir DIR] [--stage gen|resave|compare|all]
-                                [--world DIR] (compare an existing V0/H pair: --vanilla DIR --horizon DIR)
+  test_save_roundtrip_parity.py [--keep] [--bin-dir DIR] [--gen-only] [--skip-vanilla-load]
+                                [--vanilla DIR --horizon DIR] [--exact-entity-bytes]
+
+The optional byte check also reports changes invisible after NBT decoding. Unlike
+the normal parity check it counts even timer and compound field order changes.
+Use entity_save_bytes.py for a standalone comparison without scene assumptions.
 
 Run files stay under .local/save-roundtrip/run. On Linux the Horizon client runs on the
 virtual screen (`vscreen`), never on a real monitor, with a null ALSA device; on macOS it
@@ -35,10 +39,12 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anvil_dump  # noqa: E402
+import entity_save_bytes  # noqa: E402
 import save_roundtrip_scene as scene  # noqa: E402
 
 try:
@@ -455,8 +461,8 @@ def unpack(longs, bits, count):
 
 
 def decode_container(container, count, minimum, default):
-    palette = [state_text(e) for e in container.get('palette', [default])] if count == 4096 else \
-        list(container.get('palette', [default]))
+    # Block states are compounds; 26.4's block biomes (4096 per section) and the noise biomes (64) are names.
+    palette = [state_text(e) for e in container.get('palette', [default])]
     if len(palette) == 1:
         return [palette[0]] * count
     bits = max(minimum, (len(palette) - 1).bit_length())
@@ -509,10 +515,13 @@ def normalize_chunk(root):
     for s in root.get('sections', []):
         y = s['Y'][1] if isinstance(s['Y'], tuple) else s['Y']
         blocks = decode_container(s['block_states'], 4096, 4, 'minecraft:air') if 'block_states' in s else ['minecraft:air'] * 4096
-        biomes = decode_container(s['biomes'], 64, 1, 'minecraft:plains') if 'biomes' in s else None
+        # 26.4 saves one biome per block (16^3) in `biomes`; the 4^3 noise biomes only live on proto chunks.
+        biomes = decode_container(s['biomes'], 4096, 1, 'minecraft:plains') if 'biomes' in s else None
         sections[y] = {'blocks': blocks, 'biomes': biomes, 'BlockLight': s.get('BlockLight'),
                        'SkyLight': s.get('SkyLight'), 'has_terrain': 'block_states' in s or 'biomes' in s}
     out = {k: v for k, v in root.items() if k != 'sections'}
+    if 'status' in out:   # 26.4 renamed the chunk's `Status`
+        out['Status'] = out.pop('status')
     out['block_entities'] = {(e['x'], e['y'], e['z']): e for e in root.get('block_entities', [])}
     for key in ('block_ticks', 'fluid_ticks'):
         out[key] = sorted(root.get(key, []), key=lambda t: json.dumps(t, sort_keys=True, default=str))
@@ -521,7 +530,7 @@ def normalize_chunk(root):
 
 # ChunkStatus before NOISE: nothing has filled the chunk's blocks yet.
 BLANK_STATUSES = {'minecraft:empty', 'minecraft:structure_starts', 'minecraft:structure_references',
-                  'minecraft:biomes'}
+                  'minecraft:noise_biomes', 'minecraft:biomes'}
 # ChunkStatus LIGHT and later: the chunk's light is saved.
 LIT_STATUSES = {'minecraft:light', 'minecraft:spawn', 'minecraft:full'}
 
@@ -586,13 +595,23 @@ def chunk_of(entity):
     return int(x // 16), int(z // 16)
 
 
+def by_attribute_id(entity):
+    """A saved `attributes` list in id order. Vanilla writes `AttributeMap.pack()`, which walks an
+    `Object2ObjectOpenHashMap` keyed by `Holder.Reference`; that class keeps `Object.hashCode`, so the order changes
+    from one JVM run to the next and the game reads the list by id."""
+    attributes = entity.get('attributes')
+    if isinstance(attributes, list) and all(isinstance(a, dict) and 'id' in a for a in attributes):
+        entity = {**entity, 'attributes': sorted(attributes, key=lambda a: str(a['id']))}
+    return entity
+
+
 def compare_entities(vanilla, horizon, report, chunks=None):
     def collect(regions):
         out = {}
         for key, root in regions.items():
             for e in unwrap(root).get('Entities', []):
                 uuid = tuple(e['UUID'][1]) if 'UUID' in e else None
-                out[uuid] = e
+                out[uuid] = by_attribute_id(e)
         return out
     a, b = collect(vanilla), collect(horizon)
     # Vanilla drops a lead whose holder it cannot find, which would leave nothing to compare.
@@ -618,6 +637,7 @@ def compare_entities(vanilla, horizon, report, chunks=None):
             diff(a[uuid], b[uuid], 'entity', out)
             for path, p, q in out:
                 report.append((f'{path} @{a[uuid].get("id")}#{uuid[-1]}', p, q))
+    return set(extra)
 
 
 def load_regions(folder):
@@ -626,6 +646,18 @@ def load_regions(folder):
         for f in sorted(folder.glob('r.*.*.mca')):
             out.update({(f.name, *k): v for k, v in anvil_dump.region_chunks(str(f)).items()})
     return out
+
+
+def singleplayer_file(world):
+    """players/data/<uuid>.dat named by the world's level.dat `singleplayer_uuid`, or None."""
+    tag = unwrap(anvil_dump.read_dat(str(world / 'level.dat'))).get('Data', {}).get('singleplayer_uuid')
+    if not isinstance(tag, tuple) or len(tag) != 2 or tag[0] != "I":
+        return None
+    ints = tag[1]
+    if len(ints) != 4:
+        return None
+    n = int.from_bytes(b''.join((int(i) & 0xFFFFFFFF).to_bytes(4, 'big') for i in ints), 'big')
+    return f'players/data/{uuid.UUID(int=n)}.dat'
 
 
 def compare_dat(name, a, b, report):
@@ -639,12 +671,21 @@ def dimension(world):
     return d if d.is_dir() else world
 
 
-def compare_worlds(vanilla, horizon):
+def compare_worlds(vanilla, horizon, *, exact_entity_bytes=False):
     report = []
     va, ha = dimension(vanilla), dimension(horizon)
-    compare_chunks(load_regions(va / 'region'), load_regions(ha / 'region'), report)
-    chunks = {(k[1], k[2]) for k in load_regions(va / 'region')}
-    compare_entities(load_regions(va / 'entities'), load_regions(ha / 'entities'), report, chunks)
+    terrain = load_regions(va / 'region')
+    compare_chunks(terrain, load_regions(ha / 'region'), report)
+    chunks = {entity_save_bytes.chunk_position(name, x, z) for name, x, z in terrain}
+    del terrain
+    if exact_entity_bytes:
+        va_entities, ha_entities = {}, {}
+        before = entity_save_bytes.scan(vanilla, overworld=va_entities)
+        after = entity_save_bytes.scan(horizon, overworld=ha_entities)
+        extra = compare_entities(va_entities, ha_entities, report, chunks)
+        report.extend(entity_save_bytes.differences(before, after, extra))
+    else:
+        compare_entities(load_regions(va / 'entities'), load_regions(ha / 'entities'), report, chunks)
     # Enumerate both worlds: a .dat file Horizon writes that vanilla never saved
     # is a real difference, not something to skip just because the vanilla side
     # has no file to enumerate. Files present in both keep the NBT comparison
@@ -654,8 +695,13 @@ def compare_worlds(vanilla, horizon):
         dat_files.update(p.relative_to(world).as_posix()
                          for world in (vanilla, horizon)
                          for p in world.glob(pattern))
+    # The player Horizon runs as (the client's own profile, which level.dat names as
+    # `singleplayer_uuid`) is not in V0, which only its bot joined; its file is expected.
+    own = singleplayer_file(horizon)
     for rel in sorted(dat_files):
         a, b = vanilla / rel, horizon / rel
+        if not a.exists() and rel == own:
+            continue
         if not a.exists():
             report.append((rel, 'missing from vanilla', 'present'))
         elif not b.exists():
@@ -703,6 +749,8 @@ def main():
     parser.add_argument('--vanilla', help='an existing vanilla world folder (skips generation)')
     parser.add_argument('--horizon', help='an existing Horizon-saved world folder (skips the Horizon run)')
     parser.add_argument('--skip-vanilla-load', action='store_true')
+    parser.add_argument('--exact-entity-bytes', action='store_true',
+                        help='also fail on byte differences in saved entities across all dimensions')
     parser.add_argument('--gen-only', action='store_true', help='stop after building the vanilla world')
     args = parser.parse_args()
     RUN.mkdir(parents=True, exist_ok=True)
@@ -728,7 +776,10 @@ def main():
             bin_dir = ROOT / os.environ.get('CARGO_TARGET_DIR', 'target') / 'fast'
         h = horizon_resave(v0, RUN / 'h', bin_dir)
     print('comparing', v0, 'with', h)
-    report = compare_worlds(v0, h)
+    try:
+        report = compare_worlds(v0, h, exact_entity_bytes=args.exact_entity_bytes)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     failures += summarize(report)
     if not args.skip_vanilla_load:
         shutil.rmtree(RUN / 'v1', ignore_errors=True)

@@ -42,6 +42,9 @@ the game time and the entity's light. Every entity of a target shares the one la
 per-entity values out of it. A layer has no `Host`; one that needs the world reads it in a hook and
 keeps what it read.
 
+A wasm mod that draws a big tree of its own in each frame can keep it in the game once and draw it
+by handle, with the poses as overrides: see [Models the game keeps](model-drawing.md#models-the-game-keeps).
+
 ## 2. Add it
 
 ```rust,ignore
@@ -71,6 +74,8 @@ carry over, so add them each time. The event also tells what renderers this load
 | `is_living(type)` | whether the type's renderer is a living entity's, the only kind that takes layers |
 | `player_models()` | `Wide` and `Slim` |
 | `has_mod_renderer(type)` | whether a mod registered the type's renderer ([entity renderers](entity-renderers.md)) |
+| `stock_layers(&target)` | the built-in (`StockLayer`) layers that `target`'s vanilla renderer draws this load |
+| `hide(target, layer)` | hides a built-in stock layer on `target` for the duration of this resource load |
 
 - A layer attaches only to a living renderer, a mod's own included. `add` refuses a target that is no
   entity type, a type whose renderer isn't a living one (a boat, a display, a projectile),
@@ -87,6 +92,10 @@ carry over, so add them each time. The event also tells what renderers this load
   before the armour's models and `set_glint(false)` after: vanilla's `armorCutoutNoCullGlint`, the
   armour glint scrolling over the models' texture coordinates, as `EquipmentLayerRenderer` draws an
   enchanted piece. Items drawn with `item` keep their own foil.
+- A glowing layer (eyes, a lit visor) is drawn with `draw.unlit(true)` before its parts and
+  `unlit(false)` after: vanilla's `RenderTypes.eyes`, as `SpiderEyesLayer` and `EnderEyesLayer` draw,
+  full bright and with no directional shading, so every face shows its texture's own colour
+  ([unlit drawing](model-drawing.md#unlit-drawing)).
 - `submit` returns `Ok(())` to keep what it drew. A layer that returns an `Err`, panics, or (in a wasm
   mod) has its call refused or trapped is logged once and asked no more until the next resource load
   adds it again; what it drew that frame is dropped.
@@ -152,3 +161,18 @@ fn submit(
   returns true in a layer. In any other draw (a block entity, the render hook pair, an entity
   renderer) it returns false and changes nothing.
 - A layer that does not call it keeps the frame at the feet.
+
+## Hiding and conditionally redrawing stock layers
+
+Built-in vanilla layers are identified by `StockLayer` (`Armor(ArmorLayerSlot, ArmorLayerPass)`,
+`Wings`, `Cape`, `CustomHead`, `HeldItem(Hand)`, `SnowGolemHead`, `ParrotOnShoulder`, `Arrow`,
+`BeeStinger`, `SpinAttackEffect`, `Deadmau5Ears`). During `register_entity_layers`, call
+`event.layers.stock_layers(&target)` to inspect which stock layers a vanilla renderer supports and
+`event.layers.hide(target, layer)` to hide a stock layer for the current resource load.
+
+To hide a stock layer for some entities and keep it on others, hide it for the resource load and
+conditionally call `stock.draw_stock_layer(layer)` from a `StockEntityRenderLayer::submit` registered with
+`event.layers.add_with_stock(target, layer)`. It takes the usual arguments followed by
+`stock: &mut dyn StockLayerDraw`. Geometry emitted through `stock.draw_stock_layer` is submitted after everything the
+layer drew through `draw`, regardless of call order within one `submit`, and rolls back atomically
+with `draw` if `submit` returns `Err` or panics.

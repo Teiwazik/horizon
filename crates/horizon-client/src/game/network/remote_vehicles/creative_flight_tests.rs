@@ -108,6 +108,7 @@ fn lan_game<'a>(
     .unwrap();
     let (mut picker, rx) = guest(1, 1, "Picker", 21, [0.5, 100.0, 0.5]);
     picker.game_mode = CREATIVE;
+    picker.abilities.update_for_mode(picker.game_mode);
     picker.permission = 2;
     picker.abilities.flying_speed = 2.5;
     let (mut target, _) = guest(2, 2, "Target", 22, [1.5, 100.0, 0.5]);
@@ -323,6 +324,8 @@ fn fetchprofile_entity_prints_another_players_profile() {
             command: "fetchprofile entity Target".into(),
         }),
     );
+    // Packet handling queues the command for the guest phase of the tick.
+    game.run_guest_commands();
     let chats: Vec<_> = output(&rx)
         .into_iter()
         .filter_map(|packet| match packet {
@@ -473,10 +476,8 @@ fn a_rider_flight_toggle_sends_one_ability_packet_from_the_client_tick() {
             spawn: play::SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 1,
                 game_type: 0,
                 previous_game_type: None,
-                debug: false,
                 flat: false,
                 last_death: None,
                 portal_cooldown: 0,
@@ -502,13 +503,13 @@ fn a_rider_flight_toggle_sends_one_ability_packet_from_the_client_tick() {
                     .insert_remote(&mut game.world, Chunk::empty(x, z));
             }
         }
-        let remote = game.remote.as_mut().unwrap();
-        remote.joined = true;
-        remote.level_load.finish();
+        game.remote.as_mut().unwrap().joined = true;
         let mut player = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap();
         player.may_fly = true;
         player.flying = false;
         game.player = Some(player);
+        // LocalPlayer.tick requires PlayerLoaded, not just a closed load screen.
+        game.poll_stationary_client().unwrap();
         game.screen = Screen::Playing;
         let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
         let mut horse = Mob::new(7, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -538,6 +539,7 @@ fn a_rider_flight_toggle_sends_one_ability_packet_from_the_client_tick() {
             tick(game, &mut reader, true).is_empty(),
             "the first press only opens the double-tap window"
         );
+        assert!(game.player.as_ref().unwrap().was_jumping);
         assert!(tick(game, &mut reader, false).is_empty());
         assert_eq!(
             tick(game, &mut reader, true),

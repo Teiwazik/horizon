@@ -23,6 +23,7 @@ mod clip_corner;
 pub mod decode_cache;
 pub mod dynamic_textures;
 mod gui_sprite;
+pub use gui_sprite::gui_id;
 #[cfg(test)]
 mod material_name_tests;
 mod menu_pictures;
@@ -30,6 +31,8 @@ mod model_reducing;
 mod pack_text;
 pub mod pictures;
 pub(crate) mod sprite_modifiers;
+mod tint;
+pub use tint::{multiply_abgr, rgba};
 
 /// A sprite's atlas region, and its size in GUI pixels: the size of the
 /// default resources' texture of that name, whatever the resolution of the
@@ -124,6 +127,10 @@ pub struct HudAtlas {
     pub width: u32,
     pub height: u32,
     pub sprites: HashMap<String, Rect>,
+    /// GUI sprites published by `minecraft:gui` (`assets/minecraft/atlases/gui.json`, including
+    /// mod sprite sources), keyed by canonical GUI id (`container/slot`, `mymod:panel`): `Some`
+    /// for a live sprite, `None` for one removed by a filter/`Remove` or whose origin failed.
+    pub gui_sprites: HashMap<String, Option<Rect>>,
     /// The controller art filtered to the size a view at GUI scale 1 shows it, by the
     /// sprite it belongs to: the packed art is twice the
     /// drawn size, so scale 2 samples it whole while scale 1 would halve it again and
@@ -179,9 +186,8 @@ pub struct HudAtlas {
     pub material_maps: std::sync::Arc<[Option<crate::paged_maps::PagedMap>; 2]>,
     /// The white texel flat fills sample (also `hud_kit::shapes`).
     pub(crate) white: Rect,
-    /// Where client mods' dynamic textures go (`dynamic_textures`): packed only with a client
-    /// mod loaded, and out of `sprites`, which name each image instead.
-    pub dynamic_texture_page: Option<dynamic_textures::Page>,
+    /// Standalone sprite handles for inline text objects, separate from atlas UVs.
+    pub dynamic_sprites: HashMap<String, u32>,
     /// Sampled palette of vanilla 26.3's `gui/title/edition` when Horizon
     /// rebuilt it as "RUST EDITION"; `None` when a resource pack supplied its own.
     pub edition_palette: Option<crate::title_edition::Palette>,
@@ -407,6 +413,63 @@ fn budgeted<'a>(
     let mut files: Vec<&String> = files.collect();
     files.sort_by_key(|p| (overlays.contains(*p), cem.contains(*p), *p));
     within_budget(source, shadow, named, &files, budget)
+}
+/// The CEM folder textures that budget as model textures: every one of `cem` except the
+/// companions paired beside them (`companions`, the blink frames and emissive overlays the
+/// scans found), which budget with the overlays instead and so never push a model's own
+/// texture out. A texture whose name ends in the emissive suffix with no base beside it is
+/// no companion anyone paired, so it stays a model texture.
+fn cem_base_textures(cem: &[(String, String)], companions: &HashSet<String>) -> HashSet<String> {
+    cem.iter()
+        .map(|(path, _)| path.clone())
+        .filter(|path| !companions.contains(path))
+        .collect()
+}
+/// The companion files of the `named` textures `kept` dropped, walked and named alike: each
+/// dropped texture's own file, its blink frames and the emissive overlay of each. A companion
+/// in `kept` leaves with its base, and its own companions leave with it. A named file is an
+/// orphan only when the scans paired it (`companions`): a model texture or variant whose name
+/// merely looks like a companion's stays with the budget's verdict.
+fn orphaned_companions(
+    named: &HashMap<String, String>,
+    companions: &HashSet<String>,
+    kept: &HashSet<String>,
+    suffix: &str,
+) -> HashSet<String> {
+    let png = format!("{suffix}.png");
+    let png = png.as_str();
+    let mut dropped: HashSet<String> = named
+        .keys()
+        .filter(|p| !kept.contains(*p))
+        .cloned()
+        .collect();
+    let mut orphans: HashSet<String> = HashSet::new();
+    loop {
+        let fresh: Vec<String> = dropped
+            .iter()
+            .filter_map(|p| p.strip_suffix(".png"))
+            .flat_map(|stem| {
+                ["", "_blink", "_blink2"]
+                    .into_iter()
+                    .flat_map(move |frame| {
+                        [format!("{stem}{frame}.png"), format!("{stem}{frame}{png}")]
+                    })
+            })
+            .filter(|p| !named.contains_key(p) || companions.contains(p))
+            .filter(|p| orphans.insert(p.clone()))
+            .collect();
+        // A companion the budget kept is dropped now, so its companions are orphans too.
+        // Every kept companion is dropped now, not just the first `.any` reaches: each one's
+        // own companions leave with it in the next round.
+        if fresh
+            .iter()
+            .filter(|p| kept.contains(*p) && dropped.insert((*p).clone()))
+            .count()
+            == 0
+        {
+            return orphans;
+        }
+    }
 }
 /// The widest image `pack` puts in the atlas, but GUI sprites (and fonts, which may be taller).
 const MAX_PACKED_WIDTH: u32 = 1024;
@@ -925,106 +988,6 @@ fn walked_minecraft_texture(name: &str) -> bool {
         .any(|folder| name.starts_with(folder) && name.as_bytes().get(folder.len()) == Some(&b'/'))
 }
 
-/// Sprites the atlas definitions (`atlases/*.json`) add beyond the texture
-/// files already packed: generated ones (`paletted_permutations` such as the
-/// armour trim sprites, `unstitch` regions) and files listed under another id,
-/// such as other namespaces' item textures; and the animated ones' names.
-fn atlas_sprites(root: &ResourceSource, packed: &[PackedImage]) -> (Vec<PackedImage>, Vec<String>) {
-    use crate::atlas_sources::{self, SpriteOrigin, unasked};
-    let have: std::collections::HashSet<&str> = packed.iter().map(|i| i.0.as_str()).collect();
-    let textures = atlas_sources::list_textures(root);
-    // Each new name with its origins in the atlases' order: the first that
-    // loads is the sprite. They load at once (a content pack's atlases list
-    // tens of thousands of files), and come out in the order a load of one
-    // after another would give.
-    let mut names: Vec<(String, Vec<(usize, SpriteOrigin)>)> = Vec::new();
-    let mut slots = std::collections::HashMap::new();
-    let mut order = 0;
-    for (atlas, sources) in atlas_sources::atlases(root) {
-        // The other atlases' renamed files (GUI sprites, particles...) are
-        // looked up by their texture paths here.
-        let item_models = atlas == "minecraft:blocks" || atlas == "minecraft:items";
-        for (id, origin) in atlas_sources::list(&sources, &textures, &mut unasked) {
-            if !item_models && matches!(origin, SpriteOrigin::File(_)) {
-                continue;
-            }
-            let name = id.strip_prefix("minecraft:").unwrap_or(&id).to_owned();
-            if have.contains(name.as_str()) {
-                continue;
-            }
-            // A file under a walked folder is packed under its own name already:
-            // only a renamed one is new. Other namespaces' files (content mods)
-            // are never in those folders, nor are extra directories a pack adds
-            // to the blocks atlas (`custom/...`).
-            if let SpriteOrigin::File(texture) = &origin
-                && texture.strip_prefix("minecraft:") == Some(name.as_str())
-                && walked_minecraft_texture(name.as_str())
-            {
-                continue;
-            }
-            let slot = *slots.entry(name.clone()).or_insert_with(|| {
-                names.push((name, Vec::new()));
-                names.len() - 1
-            });
-            names[slot].1.push((order, origin));
-            order += 1;
-        }
-    }
-    let load = |texture: &str, directory: &str| {
-        decode_resource(root, &atlas_sources::texture_resource(texture, directory)).ok()
-    };
-    let first = |(name, origins): &(String, Vec<(usize, SpriteOrigin)>)| {
-        origins.iter().find_map(|(order, origin)| {
-            let mut animated = false;
-            let image = match origin {
-                SpriteOrigin::File(texture) => {
-                    // Its path under `textures/` in any namespace (a server
-                    // pack's `lobby:item/...` as well as vanilla's).
-                    let file = atlas_sources::texture_resource(texture, "textures");
-                    decode_resource(root, &file).ok().map(|image| {
-                        // Animated strips keep their first frame and animate, like the
-                        // packed files, under any folder: vanilla animates every sprite of
-                        // these atlases (a server pack's `wynn/...` as well as `item/...`).
-                        // A still texture is the whole image (`SpriteResourceLoader`: the frame
-                        // size is the image's without an animation section), so a 64x32 item
-                        // texture keeps its right half.
-                        let mcmeta = root.read_to_string(&format!("{file}.mcmeta")).ok();
-                        let animation = animation_of(mcmeta.as_deref());
-                        animated = animation.is_some();
-                        if animated {
-                            first_frame(image, animation.as_ref())
-                        } else {
-                            image
-                        }
-                    })
-                }
-                generated => atlas_sources::generate(generated, &load),
-            };
-            let (w, h, pixels) = image?;
-            let gui = is_gui_sprite(name)
-                || matches!(origin, SpriteOrigin::File(texture) if is_gui_sprite(texture));
-            if gui && !gui_sprite_fits_atlas(w, h, false) {
-                log::warn!("skipped GUI atlas sprite {name}: {w}x{h} cannot fit the shared atlas");
-                return None;
-            }
-            Some((*order, (name.clone(), w, h, pixels), animated))
-        })
-    };
-    let mut out: Vec<_> = crate::par::par_map(&names, first)
-        .into_iter()
-        .flatten()
-        .collect();
-    out.sort_unstable_by_key(|(order, ..)| *order);
-    let animated = out
-        .iter()
-        .filter(|(.., animated)| *animated)
-        .map(|(_, image, _)| image.0.clone())
-        .collect();
-    (
-        out.into_iter().map(|(_, image, _)| image).collect(),
-        animated,
-    )
-}
 /// `MissingTextureAtlasSprite`: what a sprite the atlas lacks draws as.
 pub const MISSING_SPRITE: &str = "horizon/missing";
 
@@ -1223,10 +1186,8 @@ impl HudAtlas {
         Self::build_over_with_image(root, defaults, false)
     }
     /// The atlas above, with a slot for a client mod's own image
-    /// (`horizon/modimage`) and the page of client mods' dynamic textures
-    /// (`dynamic_texture_page`) only when `mod_image` says a client mod is
-    /// loaded, native or wasm: the slot costs 4 MiB of pixels and the page 8.5,
-    /// so a game without mods holds none of them.
+    /// Packs the shared HUD atlas, reserving the single-slot `MOD_IMAGE_SPRITE` (`horizon/modimage`)
+    /// only when `mod_image` says a client mod is loaded, native or wasm.
     pub fn build_over_with_image(
         root: &ResourceSource,
         defaults: &ResourceSource,
@@ -1240,12 +1201,6 @@ impl HudAtlas {
             mod_image,
             None,
         )?;
-        // Only the page the builder reserved: without a mod, a pack texture under the page's
-        // name stays one of the pack's sprites.
-        if mod_image {
-            atlas.dynamic_texture_page =
-                dynamic_textures::Page::take(&mut atlas.sprites, atlas.width, atlas.height);
-        }
         pack_text::load_shaders(&mut atlas, root, defaults);
         atlas.model_shaders = crate::gfx::core_models::ModelShaders::load(root, defaults);
         atlas.sprite_modifiers = std::sync::Arc::new(sprite_modifiers::SpriteModifiers::read(
@@ -1271,20 +1226,12 @@ impl HudAtlas {
             crate::minimap::SIZE as u32,
             Vec::new(),
         ));
-        // A mod's own image (`mod_image`) and the mods' dynamic textures, only when a client
-        // mod is loaded.
+        // A mod's own image (`mod_image`), only when a client mod is loaded.
         if mod_image {
             images.push((
                 MOD_IMAGE_SPRITE.into(),
                 MOD_IMAGE_SIZE,
                 MOD_IMAGE_SIZE,
-                Vec::new(),
-            ));
-            let [width, height] = dynamic_textures::PAGE;
-            images.push((
-                dynamic_textures::PAGE_SPRITE.into(),
-                width,
-                height,
                 Vec::new(),
             ));
         }
@@ -1331,6 +1278,7 @@ impl HudAtlas {
             width: 1,
             height: 1,
             sprites: HashMap::new(),
+            gui_sprites: HashMap::new(),
             at_scale_one: HashMap::new(),
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
@@ -1354,7 +1302,7 @@ impl HudAtlas {
             emissive: Arc::default(),
             blinks: Default::default(),
             white,
-            dynamic_texture_page: None,
+            dynamic_sprites: HashMap::new(),
             edition_palette: None,
         })
     }
@@ -1408,6 +1356,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            gui_sprites: HashMap::new(),
             at_scale_one: HashMap::new(),
             translucent: HashSet::new(),
             flags: HashMap::new(),
@@ -1430,7 +1379,7 @@ impl HudAtlas {
             random_textures: Default::default(),
             emissive: Default::default(),
             blinks: Default::default(),
-            dynamic_texture_page: None,
+            dynamic_sprites: HashMap::new(),
             edition_palette: None,
         }
     }
@@ -1527,9 +1476,10 @@ impl HudAtlas {
             .into_iter()
             .filter(|namespace| namespace != "minecraft")
         {
-            for folder in ["entity", "mob_effect", "particle", "gui"] {
+            for folder in ["entity", "mob_effect", "particle", "gui", "painting"] {
                 if ((folder == "entity" || folder == "mob_effect") && folders.contains(&folder))
                     || (folder == "particle" && folders.contains(&"particle"))
+                    || (folder == "painting" && folders.contains(&"painting"))
                     || (folder == "gui" && full)
                 {
                     walk(
@@ -1542,20 +1492,47 @@ impl HudAtlas {
         }
         files.retain(|p| !menu_pictures::menu_picture_only(p));
         // OptiFine random entity variants and custom entity models' textures, under the names
-        // their scans give them (those outside `textures/` are `<ns>:optifine/...`).
+        // their scans give them (those outside `textures/` are `<ns>:optifine/...`). Every
+        // extra base texture comes first, so a companion beside any of them pairs the same
+        // way: a CEM texture's `_e` and `_blink` beside it, and its blink frames' own `_e`.
         let random_textures = if folders.contains(&"entity") {
             horizon_optifine::random_textures::RandomTextures::scan(root)
         } else {
             Default::default()
         };
-        let blinks = if folders.contains(&"entity") {
+        // The PNGs beside a `.jem` under `optifine/cem/` or `emf/cem/`: no `textures/` walk
+        // reaches them, and a model's own texture is one the atlas has to pack.
+        let cem_files: Vec<(String, String)> = if folders.contains(&"entity") {
+            horizon_optifine::cem::files::texture_files(root)
+        } else {
+            Vec::new()
+        };
+        let extra_bases: Vec<(String, String)> = random_textures
+            .files()
+            .map(|(file, name)| (file.to_owned(), name.to_owned()))
+            .chain(cem_files.iter().cloned())
+            .collect();
+        let mut blinks = if folders.contains(&"entity") {
             horizon_optifine::blink::Blinks::scan(root, &random_textures)
         } else {
             Default::default()
         };
+        if folders.contains(&"entity") {
+            blinks.pair_beside(
+                root,
+                extra_bases
+                    .iter()
+                    .map(|(file, name)| (file.as_str(), name.as_str())),
+            );
+        }
         let emissive = std::sync::Arc::new(if folders.contains(&"entity") {
             let mut e = horizon_optifine::emissive::Emissive::scan(root, &random_textures);
-            e.pair_beside(root, blinks.files());
+            let paired: Vec<(&str, &str)> = extra_bases
+                .iter()
+                .map(|(file, name)| (file.as_str(), name.as_str()))
+                .chain(blinks.files())
+                .collect();
+            e.pair_beside(root, paired.into_iter());
             e
         } else {
             Default::default()
@@ -1563,19 +1540,23 @@ impl HudAtlas {
         let mut named: HashMap<String, String> = HashMap::new();
         let extra = random_textures
             .files()
+            .chain(
+                cem_files
+                    .iter()
+                    .map(|(file, name)| (file.as_str(), name.as_str())),
+            )
             .chain(emissive.files())
             .chain(blinks.files());
         for (file, name) in extra {
             named.insert(file.to_owned(), name.to_owned());
         }
-        // The PNGs beside a `.jem` under `optifine/cem/` or `emf/cem/`: no `textures/` walk
-        // reaches them, and a model's own texture is one the atlas has to pack.
-        let mut cem_textures: HashSet<String> = HashSet::new();
-        if folders.contains(&"entity") {
-            let textures = horizon_optifine::cem::files::texture_files(root);
-            cem_textures = textures.iter().map(|(path, _)| path.clone()).collect();
-            named.extend(textures);
-        }
+        // A companion the scans paired budgets with the overlays, never as a model texture.
+        let companions: HashSet<String> = emissive
+            .files()
+            .chain(blinks.files())
+            .map(|(file, _)| file.to_owned())
+            .collect();
+        let cem_textures = cem_base_textures(&cem_files, &companions);
         // The layer `root` resolves over: `decode_one` reads a shadowed texture's
         // default size there, and the budget gate reads the same one.
         let shadow = if defaults.same_generation(root) {
@@ -1589,43 +1570,25 @@ impl HudAtlas {
             // before the model textures and both before overlays and blink frames, by name
             // within each; those past the budget stay out (their mobs wear the texture itself),
             // not the whole pack.
-            let overlays: HashSet<String> = emissive
-                .files()
-                .chain(blinks.files())
-                .map(|(f, _)| f.to_owned())
-                .collect();
-            let kept = budgeted(
+            let mut kept = budgeted(
                 root,
                 shadow,
                 &named,
                 named.keys(),
-                &overlays,
+                &companions,
                 &cem_textures,
                 RANDOM_TEXELS,
             );
+            // A dropped texture takes its companions with it, walked and named alike: nothing
+            // would draw an overlay or a blink frame of a texture the atlas left out.
+            let orphans = orphaned_companions(&named, &companions, &kept, &emissive.suffix);
+            kept.retain(|p| !orphans.contains(p));
             if kept.len() < named.len() {
                 log::warn!(
                     "{} entity textures left out of the atlas: too big, or past its budget",
                     named.len() - kept.len()
                 );
             }
-            // A dropped variant beside its texture takes its walked overlay and blink frames
-            // (and theirs) with it: nothing would draw them.
-            let png = format!("{}.png", emissive.suffix);
-            let png = png.as_str();
-            let orphans: HashSet<String> = named
-                .keys()
-                .filter(|p| !kept.contains(*p))
-                .filter_map(|p| p.strip_suffix(".png").map(str::to_owned))
-                .flat_map(|stem| {
-                    ["", "_blink", "_blink2"]
-                        .into_iter()
-                        .flat_map(move |frame| {
-                            [format!("{stem}{frame}.png"), format!("{stem}{frame}{png}")]
-                        })
-                })
-                .filter(|p| !named.contains_key(p))
-                .collect();
             files.retain(|p| (!named.contains_key(p) || kept.contains(p)) && !orphans.contains(p));
             // Those beside their texture are walked already.
             let walked: HashSet<&String> = files.iter().collect();
@@ -1773,6 +1736,7 @@ impl HudAtlas {
         let mut flags = HashMap::new();
         let mut gui_sizes = HashMap::new();
         let mut animated: Vec<String> = Vec::new();
+        let mut animated_sources: HashMap<String, String> = HashMap::new();
         let mut images: Vec<PackedImage> = Vec::with_capacity(decoded.len());
         let mut maps: HashMap<String, Box<Maps>> = HashMap::new();
         let mut default_gui_animations = HashSet::new();
@@ -1795,10 +1759,13 @@ impl HudAtlas {
             images.push(image);
         }
         let mut cit_names = HashSet::new();
+        let mut gui_sprite_keys = HashMap::new();
         if full {
-            let (more, more_animated) = atlas_sprites(root, &images);
-            images.extend(more);
-            animated.extend(more_animated);
+            let more = gui_sprite::atlas_sprites(root, &images, true);
+            images.extend(more.images);
+            animated.extend(more.animated);
+            animated_sources = more.animated_sources;
+            gui_sprite_keys = more.gui_sprites;
             // A generated sprite keeps the generation the pack resolved over as
             // its logical size, as a walked file's gui_size does: the pack's
             // own hi-res source (a paletted permutation's palette, a renamed
@@ -1811,8 +1778,8 @@ impl HudAtlas {
                 Some(defaults)
             };
             if let Some(generation) = generation {
-                let (default_generated, _) = atlas_sprites(generation, &[]);
-                for (name, w, h, _) in default_generated {
+                let default_generated = gui_sprite::atlas_sprites(generation, &[], false);
+                for (name, w, h, _) in default_generated.images {
                     gui_sizes.entry(name).or_insert((w, h));
                 }
             }
@@ -2022,10 +1989,13 @@ impl HudAtlas {
                 continue;
             };
             // Another namespace's sprite is named with it (`lobby:item/...`).
-            let id = if name.contains(':') {
-                name.clone()
+            let source_name = animated_sources
+                .get(&name)
+                .map_or(name.as_str(), String::as_str);
+            let id = if source_name.contains(':') {
+                source_name.to_owned()
             } else {
-                format!("minecraft:{name}")
+                format!("minecraft:{source_name}")
             };
             let loader = if default_gui_animations.contains(&name) {
                 let Some(shadow) = shadow else { continue };
@@ -2086,6 +2056,15 @@ impl HudAtlas {
             (glyph_region, height - glyph_region),
             white,
         );
+        let gui_sprites: HashMap<String, Option<Rect>> = gui_sprite_keys
+            .into_iter()
+            .map(|(gui_id, packed_key)| {
+                (
+                    gui_id,
+                    packed_key.and_then(|key| sprites.get(&key).copied()),
+                )
+            })
+            .collect();
         Ok(Self {
             pictures: std::sync::Mutex::new(pictures::Cache::new(root, defaults)),
             revision: Self::next_revision(),
@@ -2096,6 +2075,7 @@ impl HudAtlas {
             width,
             height,
             sprites,
+            gui_sprites,
             at_scale_one,
             object_skins: HashMap::new(),
             object_skins_revision: Self::next_revision(),
@@ -2119,7 +2099,7 @@ impl HudAtlas {
             blinks,
             font,
             white,
-            dynamic_texture_page: None,
+            dynamic_sprites: HashMap::new(),
             edition_palette,
         })
     }
@@ -2150,6 +2130,11 @@ pub struct HudVertex {
     /// The `GLINT_TEXTURING` UV into the repeating glint texture, unused
     /// unless `uv.x >= 2`.
     pub glint_uv: [f32; 2],
+    /// Packed ABGR tint for CIT glint vertices (`hud/tint.rs`): the layer's
+    /// texture slot stays in `color`'s red channel and its intensity in alpha,
+    /// so the RGB tint `fs_cit_glint` multiplies by rides here instead.
+    /// `u32::MAX` (opaque white) leaves the layer's colour unchanged.
+    pub cit_tint: u32,
     /// Zero for ordinary vertices, one for native HUD text, two and up for pack font pages.
     /// Pack pages use `glint_uv` for their UV and keep `uv` for native drawing.
     pub text: u32,
@@ -2158,7 +2143,7 @@ pub struct HudVertex {
 const NATIVE_HUD_TEXT: u32 = 1;
 
 impl HudVertex {
-    fn set_font_page(&mut self, page: u32) {
+    pub(crate) fn set_font_page(&mut self, page: u32) {
         self.text = page + NATIVE_HUD_TEXT;
     }
 
@@ -2301,12 +2286,18 @@ pub struct HudBatch {
     /// A resource pack text shader's `GameTime`: the day's fraction
     /// (`gameTime % 24000` and the partial tick, over 24000).
     pub game_time: f32,
+    pub(crate) text_blocks: Vec<[u8; 256]>,
     /// Screen's first vertex: the preceding HUD is part of its blurred background.
     pub blur_at: u32,
     /// Player object profiles encountered while painting text this frame.
     pub inline_profiles: Vec<std::sync::Arc<serde_json::Value>>,
     /// The stock HUD's hotbar origin while that layer is drawing and in its post hooks.
     pub stock_hotbar_origin: Option<[f32; 2]>,
+    /// Queued dynamic-texture mutations to apply into `dynamic_store` before drawing.
+    pub dynamic_commands: Vec<dynamic_textures::DynamicTextureCommand>,
+    /// Shared GPU dynamic-texture store for `Blend::DynamicTexture` and `Blend::DepthDynamicTexture`.
+    pub dynamic_store:
+        Option<std::sync::Arc<std::sync::Mutex<dynamic_textures::DynamicTextureGpuStore>>>,
 }
 
 /// How a GUI scene overlay compares against the scene's opaque depth.
@@ -2322,6 +2313,10 @@ pub enum OverlayDepth {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Blend {
     Picture(u64),
+    /// A client mod's standalone dynamic GPU texture, keyed by handle.
+    DynamicTexture(u32),
+    /// Alpha blending with an isolated depth buffer, pixel scissor, and a standalone dynamic GPU texture.
+    DepthDynamicTexture([u32; 4], u32, Option<u32>),
     /// `BlendFunction.TRANSLUCENT`.
     Alpha,
     /// `BlendFunction.INVERT` (`RenderPipelines.CROSSHAIR`, `GUI_INVERT`).
@@ -2388,23 +2383,32 @@ impl Blend {
 
     fn depth_clip(self) -> Option<[u32; 4]> {
         match self {
-            Self::Depth(clip) | Self::DepthGlint(clip) | Self::DepthScene { clip, .. } => {
-                Some(clip)
-            }
+            Self::Depth(clip)
+            | Self::DepthGlint(clip)
+            | Self::DepthDynamicTexture(clip, _, _)
+            | Self::DepthScene { clip, .. } => Some(clip),
             _ => None,
         }
     }
 
     fn shares_depth_pass(self, next: Self) -> bool {
         match (self, next) {
-            (Self::Depth(a) | Self::DepthGlint(a), Self::DepthGlint(b)) => a == b,
+            (
+                Self::Depth(a)
+                | Self::DepthGlint(a)
+                | Self::DepthScene { clip: a, .. }
+                | Self::DepthDynamicTexture(a, _, Some(_)),
+                Self::DepthGlint(b),
+            ) => a == b,
             (
                 Self::DepthScene {
                     clip: a, pass: p, ..
-                },
+                }
+                | Self::DepthDynamicTexture(a, _, Some(p)),
                 Self::DepthScene {
                     clip: b, pass: q, ..
-                },
+                }
+                | Self::DepthDynamicTexture(b, _, Some(q)),
             ) => p == q && a == b,
             _ => false,
         }
@@ -2448,9 +2452,6 @@ fn intersects_scissor(q: &[HudVertex; 6], [x0, y0, x1, y1]: [f32; 4]) -> bool {
         }
     }
     lo[0].max(x0) < hi[0].min(x1) && lo[1].max(y0) < hi[1].min(y1)
-}
-pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    (a as u32) << 24 | (b as u32) << 16 | (g as u32) << 8 | r as u32
 }
 /// What [`HudBatch::clip_since`] keeps of quad `q` inside `x0, y0, x1, y1`, appended to `out`.
 fn clip_quad(q: [HudVertex; 6], [x0, y0, x1, y1]: [f32; 4], out: &mut Vec<HudVertex>) {
@@ -2554,9 +2555,12 @@ impl HudBatch {
             glint_alpha: 0.75,
             glint_colour: 0,
             game_time: 0.0,
+            text_blocks: Vec::new(),
             blur_at: 0,
             inline_profiles: Vec::new(),
             stock_hotbar_origin: None,
+            dynamic_commands: Vec::new(),
+            dynamic_store: None,
         }
     }
     /// Clear all geometry and per-frame state for reuse with `window` and `inputs`,
@@ -2580,9 +2584,34 @@ impl HudBatch {
         self.glint_alpha = 0.75;
         self.glint_colour = 0;
         self.game_time = 0.0;
+        self.text_blocks.clear();
         self.blur_at = 0;
         self.inline_profiles.clear();
         self.stock_hotbar_origin = None;
+        self.dynamic_commands.clear();
+        self.dynamic_store = None;
+    }
+    /// Appends `other`'s geometry after this batch's: its vertex ranges are rebased, and its
+    /// scene passes take identities after this batch's own, so two scenes that happen to be
+    /// pass 0 in both batches stay apart.
+    pub fn append(&mut self, other: &mut HudBatch) {
+        let base = self.vertices.len() as u32;
+        let pass = self.next_scene_pass;
+        let mut passes = other.next_scene_pass;
+        for (range, blend) in &mut other.blends {
+            range.start += base;
+            range.end += base;
+            if let Blend::DepthScene { pass: at, .. } = blend {
+                passes = passes.max(*at + 1);
+                *at += pass;
+            }
+        }
+        self.next_scene_pass = pass + passes;
+        self.blends.append(&mut other.blends);
+        self.vertices.append(&mut other.vertices);
+        self.patches.append(&mut other.patches);
+        self.pictures.append(&mut other.pictures);
+        self.inline_profiles.append(&mut other.inline_profiles);
     }
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
@@ -2672,6 +2701,7 @@ impl HudBatch {
                 color: color[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2691,6 +2721,7 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2711,6 +2742,7 @@ impl HudBatch {
                 color,
                 depth: 0.0,
                 glint_uv: glint_uv[i],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2723,6 +2755,7 @@ impl HudBatch {
                 color,
                 depth: p[i][2],
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -2767,10 +2800,58 @@ impl HudBatch {
                 color: u32::MAX,
                 depth: p[i][2],
                 glint_uv: glint_uv[i],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
     }
+    /// Draw a sorted model with atlas and standalone faces sharing one depth range and pass.
+    pub fn depth_materials_since(
+        &mut self,
+        start: usize,
+        rect: [f32; 4],
+        handles: impl Iterator<Item = Option<u32>>,
+    ) {
+        self.depth_materials_glint_since(start, self.vertices.len(), rect, handles);
+    }
+
+    /// Draw a sorted model with atlas and standalone faces, followed by glint faces from `glint`
+    /// onward, all sharing one depth range and pass.
+    pub fn depth_materials_glint_since(
+        &mut self,
+        start: usize,
+        glint: usize,
+        rect: [f32; 4],
+        handles: impl Iterator<Item = Option<u32>>,
+    ) {
+        let glint = glint.clamp(start, self.vertices.len());
+        let Some(clip) = self.normalize_depth_since(start, self.vertices.len(), 1.0, rect) else {
+            return;
+        };
+        let pass = self.next_scene_pass;
+        self.next_scene_pass += 1;
+        for (i, handle) in handles.enumerate() {
+            let blend = match handle {
+                Some(handle) => Blend::DepthDynamicTexture(clip, handle, Some(pass)),
+                None => Blend::DepthScene {
+                    clip,
+                    pass,
+                    overlay: None,
+                },
+            };
+            let at = (start + i * 6) as u32;
+            match self.blends.last_mut() {
+                Some((range, previous)) if *previous == blend && range.end == at => range.end += 6,
+                _ => self.blends.push((at..at + 6, blend)),
+            }
+        }
+        let end = self.vertices.len();
+        if end > glint {
+            self.blends
+                .push((glint as u32..end as u32, Blend::DepthGlint(clip)));
+        }
+    }
+
     /// Keep per-vertex depth for an orthographic GUI model, with +z toward the viewer.
     pub fn depth_since(&mut self, start: usize, clip: [f32; 4]) {
         self.depth_glint_since(start, self.vertices.len(), clip);
@@ -3145,6 +3226,7 @@ impl HudBatch {
                 color: c[i],
                 depth: 0.0,
                 glint_uv: [0.0, 0.0],
+                cit_tint: u32::MAX,
                 text: 0,
             });
         }
@@ -3344,7 +3426,6 @@ impl HudBatch {
             front,
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn styled_text(
         &mut self,
         atlas: &HudAtlas,
@@ -3371,7 +3452,6 @@ impl HudBatch {
             &mut scratch,
         )
     }
-    #[allow(clippy::too_many_arguments)]
     fn styled_text_into(
         &mut self,
         atlas: &HudAtlas,
@@ -3629,8 +3709,36 @@ impl HudBatch {
                     );
                 }
             }
-            InlineObject::Atlas { .. } => {
-                if let Some(rect) = atlas.inline_object_sprite(object) {
+            InlineObject::Atlas {
+                atlas: atlas_name,
+                sprite,
+                ..
+            } => {
+                let dynamic = &atlas.dynamic_sprites;
+                if !dynamic.is_empty()
+                    && atlas_name.strip_prefix("minecraft:").unwrap_or(atlas_name) == "gui"
+                    && let Some(&handle) = dynamic
+                        .get(sprite.as_str())
+                        .or_else(|| dynamic.get(&gui_sprite::atlas_key_of_gui_sprite(sprite)))
+                {
+                    let start = self.vertices.len();
+                    self.rect_uv(
+                        x,
+                        y,
+                        8.0,
+                        8.0,
+                        Rect {
+                            u0: 0.0,
+                            v0: 0.0,
+                            u1: 1.0,
+                            v1: 1.0,
+                            w: 8,
+                            h: 8,
+                        },
+                        tint,
+                    );
+                    self.blend_since(start, Blend::DynamicTexture(handle));
+                } else if let Some(rect) = atlas.inline_object_sprite(object) {
                     self.rect_uv(x, y, 8.0, 8.0, rect, tint);
                 }
             }
@@ -3961,7 +4069,10 @@ const GUI_ADDITIVE: wgpu::BlendState = wgpu::BlendState {
 
 pub struct HudRenderer {
     pictures: HashMap<u64, (Arc<pictures::Picture>, wgpu::BindGroup)>,
+    dynamic_groups: HashMap<u32, (u64, wgpu::BindGroup)>,
+    dynamic_missing_group: Option<wgpu::BindGroup>,
     pub sprite_animations: Vec<(Rect, crate::sprites::SpriteAnimation, (usize, usize, u32))>,
+    animate_scratch: animate::AnimateScratch,
     /// The shared atlas texture, for run-time glyph uploads.
     pub atlas_texture: Option<wgpu::Texture>,
     pipeline: Pipeline,
@@ -3972,6 +4083,7 @@ pub struct HudRenderer {
     alpha_add_pipeline: Pipeline,
     alpha_subtract_pipeline: Pipeline,
     depth_pipeline: Pipeline,
+    depth_picture_pipeline: Pipeline,
     depth_overlay_pipeline: Pipeline,
     through_walls_overlay_pipeline: Pipeline,
     /// `RenderPipelines.GLINT` over a GUI model (`Blend::DepthGlint`).
@@ -4138,8 +4250,7 @@ impl HudRenderer {
             bind_group_layouts: &[Some(&layout)],
             ..Default::default()
         });
-        let attributes =
-            wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2];
+        let attributes = wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2,5=>Uint32];
         // `depth`: which comparison to use, and whether the run writes depth.
         let create = |label, blend, fragment_entry, depth: Option<_>| {
             let desc = wgpu::RenderPipelineDescriptor {
@@ -4191,6 +4302,12 @@ impl HudRenderer {
             "HUD model",
             wgpu::BlendState::ALPHA_BLENDING,
             "fs_main",
+            Some((wgpu::CompareFunction::LessEqual, true)),
+        );
+        let depth_picture_pipeline = create(
+            "HUD standalone model",
+            wgpu::BlendState::ALPHA_BLENDING,
+            "fs_picture",
             Some((wgpu::CompareFunction::LessEqual, true)),
         );
         let depth_overlay_pipeline = create(
@@ -4277,8 +4394,11 @@ impl HudRenderer {
         });
         Ok(Self {
             pictures: HashMap::new(),
+            dynamic_groups: HashMap::new(),
+            dynamic_missing_group: None,
             atlas_texture: None,
             sprite_animations: Vec::new(),
+            animate_scratch: animate::AnimateScratch::default(),
             pipeline,
             picture_pipeline,
             invert_pipeline,
@@ -4286,6 +4406,7 @@ impl HudRenderer {
             alpha_add_pipeline,
             alpha_subtract_pipeline,
             depth_pipeline,
+            depth_picture_pipeline,
             depth_overlay_pipeline,
             through_walls_overlay_pipeline,
             depth_glint_pipeline,
@@ -4343,6 +4464,7 @@ impl HudRenderer {
                 shader?,
                 self.coverage,
                 pack_text::Kind::Text,
+                Some(&shaders.modifiers),
             )
         };
         self.pack_text = build(shaders.gui.as_deref());
@@ -4395,6 +4517,7 @@ impl HudRenderer {
                 shader,
                 self.coverage,
                 pack_text::Kind::Fill,
+                None,
             )
         });
     }
@@ -4416,6 +4539,7 @@ impl HudRenderer {
                 shader,
                 self.coverage,
                 pack_text::Kind::Blit,
+                None,
             )
         });
     }
@@ -4467,6 +4591,7 @@ impl HudRenderer {
         size: [u32; 2],
     ) {
         self.prepare_pictures(device, uploads, encoder, batch);
+        self.prepare_dynamic_textures(device, uploads, encoder, batch);
         self.upload_patches(uploads, encoder, &batch.patches);
         if batch.vertices.is_empty() || size.contains(&0) {
             return;
@@ -4539,7 +4664,6 @@ impl HudRenderer {
         );
     }
     /// Draw part of the prepared batch, preserving its blend/depth runs.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_range(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -4623,6 +4747,24 @@ impl HudRenderer {
                 let pipeline = match blend {
                     Blend::Picture(id) => {
                         self.draw_picture(&mut pass, *id, range.clone(), coverage.is_some());
+                        continue;
+                    }
+                    Blend::DynamicTexture(handle) => {
+                        self.draw_dynamic_texture(
+                            &mut pass,
+                            *handle,
+                            range.clone(),
+                            self.picture_pipeline.get(coverage.is_some()),
+                        );
+                        continue;
+                    }
+                    Blend::DepthDynamicTexture(_, handle, _) => {
+                        self.draw_dynamic_texture(
+                            &mut pass,
+                            *handle,
+                            range.clone(),
+                            self.depth_picture_pipeline.get(coverage.is_some()),
+                        );
                         continue;
                     }
                     Blend::Alpha => &self.pipeline,
@@ -4754,6 +4896,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_appended_batch_keeps_its_scenes_apart() {
+        let clip = [0, 0, 64, 64];
+        let scene = |pass| Blend::DepthScene {
+            clip,
+            pass,
+            overlay: None,
+        };
+        let mut hud = HudBatch::scratch([64, 64]);
+        hud.next_scene_pass = 2;
+        hud.blends.push((0..1, scene(0)));
+        hud.blends.push((1..2, scene(1)));
+        let mut draw = HudBatch::scratch([64, 64]);
+        draw.blends.push((0..1, scene(0)));
+        hud.append(&mut draw);
+        let passes: Vec<u32> = hud
+            .blends
+            .iter()
+            .filter_map(|(_, blend)| match blend {
+                Blend::DepthScene { pass, .. } => Some(*pass),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(passes, [0, 1, 2]);
+        // The counter moves on, so a scene drawn after the merge is distinct too.
+        assert_eq!(hud.next_scene_pass, 3);
+    }
+    #[test]
     fn scratch_batch_ignores_view_settings() {
         let batch = HudBatch::scratch([960, 720]);
         let expected = horizon_client_input::window::GuiSize::new([960, 720], 0, false);
@@ -4867,7 +5036,6 @@ mod tests {
         ))
         .unwrap();
         assert!(!plain.sprites.contains_key(MOD_IMAGE_SPRITE));
-        assert_eq!(plain.dynamic_texture_page, None);
         let with_mod = HudAtlas::build_over_with_image(
             &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
             &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
@@ -4875,10 +5043,6 @@ mod tests {
         )
         .unwrap();
         assert!(with_mod.sprites.contains_key(MOD_IMAGE_SPRITE));
-        let page = with_mod.dynamic_texture_page.expect("a page");
-        assert_eq!(page.size, dynamic_textures::PAGE);
-        assert_eq!(page.atlas, [with_mod.width, with_mod.height]);
-        assert!(!with_mod.sprites.contains_key(dynamic_textures::PAGE_SPRITE));
     }
 
     #[test]
@@ -5184,6 +5348,7 @@ mod tests {
             color,
             depth: 0.0,
             glint_uv: [0.0, 0.0],
+            cit_tint: u32::MAX,
             text: 0,
         };
         for case in 0..80 {
@@ -5274,6 +5439,7 @@ mod tests {
             color: 1,
             depth: 0.0,
             glint_uv: [0.0, 0.0],
+            cit_tint: u32::MAX,
             text: 0,
         };
         let fill = || {
@@ -5787,6 +5953,113 @@ mod tests {
         assert_eq!(texel_at(&atlas, rect, 0, 0), [0, 200, 0, 255]);
         fs::remove_dir_all(&root).unwrap();
     }
+    /// A CEM texture's emissive overlay and blink frames pack beside it under their names, and
+    /// the atlas registers the overlay and the blink, as it does a random variant's. A texture
+    /// in a CEM folder whose name ends in `_e` with no base beside it packs as a texture.
+    #[test]
+    fn cem_companions_pack_and_register() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-atlas-cem-companions-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cem = root.join("assets/minecraft/optifine/cem");
+        let emf = root.join("assets/minecraft/emf/cem");
+        fs::create_dir_all(&cem).unwrap();
+        fs::create_dir_all(&emf).unwrap();
+        write_strip(&cem.join("zombie2.png"), 64, 32, &[[0, 200, 0, 255]], None);
+        write_strip(
+            &cem.join("zombie2_e.png"),
+            64,
+            32,
+            &[[200, 0, 0, 255]],
+            None,
+        );
+        write_strip(
+            &cem.join("zombie2_blink.png"),
+            64,
+            32,
+            &[[0, 0, 200, 255]],
+            None,
+        );
+        write_strip(
+            &cem.join("zombie2_blink2.png"),
+            64,
+            32,
+            &[[0, 200, 200, 255]],
+            None,
+        );
+        write_strip(
+            &cem.join("zombie2_blink_e.png"),
+            64,
+            32,
+            &[[9, 9, 9, 255]],
+            None,
+        );
+        fs::write(
+            cem.join("zombie2_blink.properties"),
+            "blinkLength=4\nblinkFrequency=100",
+        )
+        .unwrap();
+        write_strip(
+            &emf.join("enderman.png"),
+            64,
+            32,
+            &[[200, 0, 200, 255]],
+            None,
+        );
+        write_strip(
+            &emf.join("enderman_e.png"),
+            64,
+            32,
+            &[[200, 200, 0, 255]],
+            None,
+        );
+        write_strip(
+            &cem.join("alone_e.png"),
+            64,
+            32,
+            &[[0, 200, 200, 255]],
+            None,
+        );
+        let atlas = HudAtlas::build(&ResourceSource::directory(root.clone())).unwrap();
+        for (name, texel) in [
+            ("minecraft:optifine/cem/zombie2", [0, 200, 0, 255]),
+            ("minecraft:optifine/cem/zombie2_e", [200, 0, 0, 255]),
+            ("minecraft:optifine/cem/zombie2_blink", [0, 0, 200, 255]),
+            ("minecraft:optifine/cem/zombie2_blink2", [0, 200, 200, 255]),
+            ("minecraft:optifine/cem/zombie2_blink_e", [9, 9, 9, 255]),
+            ("minecraft:emf/cem/enderman", [200, 0, 200, 255]),
+            ("minecraft:emf/cem/enderman_e", [200, 200, 0, 255]),
+            ("minecraft:optifine/cem/alone_e", [0, 200, 200, 255]),
+        ] {
+            let rect = atlas.sprites[name];
+            assert_eq!(texel_at(&atlas, rect, 0, 0), texel, "{name}");
+        }
+        assert_eq!(
+            atlas.emissive.overlay("minecraft:optifine/cem/zombie2"),
+            Some("minecraft:optifine/cem/zombie2_e")
+        );
+        assert_eq!(
+            atlas
+                .emissive
+                .overlay("minecraft:optifine/cem/zombie2_blink"),
+            Some("minecraft:optifine/cem/zombie2_blink_e")
+        );
+        assert_eq!(
+            atlas.emissive.overlay("minecraft:emf/cem/enderman"),
+            Some("minecraft:emf/cem/enderman_e")
+        );
+        assert_eq!(atlas.emissive.overlay("minecraft:optifine/cem/alone"), None);
+        let blink = atlas.blinks.get("minecraft:optifine/cem/zombie2").unwrap();
+        assert_eq!((blink.length, blink.frequency), (4, 100));
+        assert_eq!(
+            blink.frame(1, 0),
+            Some("minecraft:optifine/cem/zombie2_blink")
+        );
+        assert!(atlas.blinks.get("minecraft:optifine/cem/alone").is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
     /// A random variant's emissive overlay packs beside the variant, under its name.
     #[test]
     fn variant_overlays_pack_under_their_names() {
@@ -6014,6 +6287,105 @@ mod tests {
         );
         assert_eq!(kept, [variant].into());
         fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A CEM texture's companions budget with the overlays, after every model texture: a
+    /// budget that holds the model's texture and a standalone `_e` texture holds neither
+    /// companion, and no companion pushes a model texture out.
+    #[test]
+    fn a_cem_glow_budgets_as_an_overlay_not_a_model_texture() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-atlas-cem-companion-budget-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = ResourceSource::directory(dir.clone());
+        let base = "assets/minecraft/optifine/cem/zombie2.png";
+        let glow = "assets/minecraft/optifine/cem/zombie2_e.png";
+        let blink = "assets/minecraft/optifine/cem/zombie2_blink.png";
+        let alone = "assets/minecraft/optifine/cem/alone_e.png";
+        for path in [base, glow, blink, alone] {
+            let file = dir.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            write_strip(&file, 16, 16, &[[1, 2, 3, 255]], None);
+        }
+        let cem_files: Vec<(String, String)> = [base, glow, blink, alone]
+            .iter()
+            .map(|path| (path.to_string(), String::new()))
+            .collect();
+        // The companions the scans paired, as the atlas finds them beside the base.
+        let companions: HashSet<String> = [glow.to_owned(), blink.to_owned()].into();
+        let models = cem_base_textures(&cem_files, &companions);
+        assert_eq!(
+            models,
+            [base.to_owned(), alone.to_owned()].into(),
+            "a standalone `_e` texture with no base stays a model texture"
+        );
+        // 256 texels each: 512 holds both model textures and no companion.
+        let named = cem_files.into_iter().collect::<HashMap<_, _>>();
+        let kept = budgeted(
+            &source,
+            None,
+            &named,
+            named.keys(),
+            &companions,
+            &models,
+            512,
+        );
+        assert_eq!(kept, [base.to_owned(), alone.to_owned()].into());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    /// A texture the budget dropped takes its companions out of the kept set and off the
+    /// walked files, named and walked alike, and theirs with them.
+    #[test]
+    fn a_dropped_bases_companions_leave_with_it() {
+        // A named CEM base the budget skipped, with its named companions somehow kept.
+        let base = "assets/minecraft/optifine/cem/zombie2.png".to_owned();
+        let glow = "assets/minecraft/optifine/cem/zombie2_e.png".to_owned();
+        let blink = "assets/minecraft/optifine/cem/zombie2_blink.png".to_owned();
+        let blink_glow = "assets/minecraft/optifine/cem/zombie2_blink_e.png".to_owned();
+        let named: HashMap<String, String> = [base.clone(), glow.clone(), blink.clone()]
+            .into_iter()
+            .map(|p| (p.clone(), p))
+            .collect();
+        let companions: HashSet<String> = [glow.clone(), blink.clone()].into();
+        let mut kept: HashSet<String> = [glow.clone(), blink.clone()].into();
+        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
+        // The glow's own companions leave with it too, whichever of the base's
+        // companions the walk reaches first.
+        let glow_blink = "assets/minecraft/optifine/cem/zombie2_e_blink.png".to_owned();
+        let glow_blink_glow = "assets/minecraft/optifine/cem/zombie2_e_blink_e.png".to_owned();
+        for companion in [&glow, &blink, &blink_glow, &glow_blink, &glow_blink_glow] {
+            assert!(orphans.contains(companion), "{companion}");
+        }
+        kept.retain(|p| !orphans.contains(p));
+        assert!(kept.is_empty());
+        // A named model texture whose name only looks like a dropped texture's companion
+        // (`a_e_blink2.png` with no `a_e_blink.png`, so no blink paired it) keeps its place.
+        let dropped_glow = "assets/minecraft/optifine/cem/a_e.png".to_owned();
+        let lookalike = "assets/minecraft/optifine/cem/a_e_blink2.png".to_owned();
+        let named: HashMap<String, String> = [dropped_glow.clone(), lookalike.clone()]
+            .into_iter()
+            .map(|p| (p.clone(), p))
+            .collect();
+        let companions: HashSet<String> = [dropped_glow.clone()].into();
+        let kept: HashSet<String> = [lookalike.clone()].into();
+        let orphans = orphaned_companions(&named, &companions, &kept, "_e");
+        assert!(!orphans.contains(&lookalike));
+        // A dropped variant beside its texture: its walked companions are orphans too.
+        let walked_base = "assets/minecraft/textures/entity/pig/pig2.png".to_owned();
+        let named: HashMap<String, String> = [(walked_base.clone(), String::new())].into();
+        let kept: HashSet<String> = HashSet::new();
+        let orphans = orphaned_companions(&named, &HashSet::new(), &kept, "_e");
+        for companion in [
+            "assets/minecraft/textures/entity/pig/pig2_e.png",
+            "assets/minecraft/textures/entity/pig/pig2_blink.png",
+            "assets/minecraft/textures/entity/pig/pig2_blink2.png",
+            "assets/minecraft/textures/entity/pig/pig2_blink_e.png",
+            "assets/minecraft/textures/entity/pig/pig2_blink2_e.png",
+        ] {
+            assert!(orphans.contains(companion), "{companion}");
+        }
     }
     #[test]
     fn content_mod_effect_icons_pack_under_their_namespace() {
@@ -7881,9 +8253,12 @@ texture=wide",
                 glint_alpha: 0.75,
                 glint_colour: 0,
                 game_time: 0.0,
+                text_blocks: Vec::new(),
                 blur_at: 0,
                 inline_profiles: Vec::new(),
                 stock_hotbar_origin: None,
+                dynamic_commands: Vec::new(),
+                dynamic_store: None,
             };
             for (image_width, image_height) in [(195, 136), (176, 166), (176, 222)] {
                 assert_eq!(
@@ -7926,9 +8301,12 @@ texture=wide",
             glint_alpha: 0.75,
             glint_colour: 0,
             game_time: 0.0,
+            text_blocks: Vec::new(),
             blur_at: 0,
             inline_profiles: Vec::new(),
             stock_hotbar_origin: None,
+            dynamic_commands: Vec::new(),
+            dynamic_store: None,
         };
         assert_eq!(literal.width, 320.0);
 

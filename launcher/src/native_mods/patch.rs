@@ -157,12 +157,13 @@ pub(super) fn build(
     game: &Path,
     out: &Path,
     projects: &[api::Project<'_>],
-    rlibs: &HashMap<&str, PathBuf>,
+    rlibs: &HashMap<&str, super::prebuilt::Compiled>,
     crates: &HashMap<&str, String>,
     sdk: &Identity,
     rustc: impl Fn(&str) -> std::process::Command,
+    verbose: bool,
 ) -> Result<Option<Patch>, String> {
-    let Some(prepared) = prepare(rust, game, out, projects, sdk)? else {
+    let Some(prepared) = prepare(rust, game, out, projects, sdk, verbose)? else {
         return Ok(None);
     };
     // The patched crates, against the prebuilt game and the mods.
@@ -177,7 +178,7 @@ pub(super) fn build(
                 super::source_digest(bundle)
                     .ok_or(crate::i18n::tr("Could not hash patch inputs"))?,
             );
-            hash.update(fs::read(&rlibs[bundle.manifest.id.as_str()]).map_err(|e| e.to_string())?);
+            rlibs[bundle.manifest.id.as_str()].hash_link(&mut hash);
         }
         let fingerprint = format!("{:x}", hash.finalize());
         let saved = rlib.with_extension("fingerprint");
@@ -208,7 +209,11 @@ pub(super) fn build(
         }
         for bundle in &prepared.bundles {
             let id = bundle.manifest.id.as_str();
-            externs.push(format!("--extern\n{}={}", crates[id], rlibs[id].display()));
+            externs.push(format!(
+                "--extern\n{}={}",
+                crates[id],
+                rlibs[id].path.display()
+            ));
         }
         let argfile = out.join(format!("{name}.externs"));
         fs::write(&argfile, externs.join("\n"))
@@ -216,7 +221,7 @@ pub(super) fn build(
         let mut arg = std::ffi::OsString::from("@");
         arg.push(&argfile);
         cmd.arg(arg);
-        super::run(cmd, "Compiling the patched functions", |_| {})?;
+        super::run_verbose(cmd, "Compiling the patched functions", verbose, |_| {})?;
         fs::write(saved, fingerprint).map_err(|e| e.to_string())?;
         compiled.push((name.clone(), rlib));
     }
@@ -254,8 +259,16 @@ impl Prepared<'_> {
                 ("count", &self.count.to_string()),
                 ("rows", &self.rows.to_string()),
                 ("copy", &self.copied.as_millis().to_string()),
-                ("tool", &(self.applied - self.copied).as_millis().to_string()),
-                ("compile", &(self.started.elapsed() - self.applied).as_millis().to_string()),
+                (
+                    "tool",
+                    &(self.applied - self.copied).as_millis().to_string(),
+                ),
+                (
+                    "compile",
+                    &(self.started.elapsed() - self.applied)
+                        .as_millis()
+                        .to_string(),
+                ),
                 ("total", &self.started.elapsed().as_millis().to_string()),
             ],
         ))
@@ -455,6 +468,7 @@ pub(super) fn prepare<'a>(
     out: &Path,
     projects: &[api::Project<'a>],
     sdk: &Identity,
+    verbose: bool,
 ) -> Result<Option<Prepared<'a>>, String> {
     let bundles: Vec<&Bundle> = projects
         .iter()
@@ -493,7 +507,7 @@ pub(super) fn prepare<'a>(
     let tool = if rows.is_empty() {
         None
     } else {
-        Some(super::mixins_patch::tool(rust, &|_| {})?)
+        Some(super::mixins_patch::tool(rust, &|_| {}, verbose)?)
     };
     let source = super::source_until(sdk.commit(), &super::check_cancelled)?;
     let started = std::time::Instant::now();
@@ -567,7 +581,9 @@ pub(super) fn prepare<'a>(
         fs::create_dir_all(package.join("src")).map_err(|e| e.to_string())?;
         write(
             package.join("Cargo.toml"),
-            &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+            ),
         )?;
         write(package.join("src/lib.rs"), lib)?;
     }
@@ -617,9 +633,10 @@ pub(super) fn prepare<'a>(
     clear_output_dir(&patched)?;
     // With no rows (only modules or bridges), the crate compiles as generated.
     let patched = if let Some(tool) = &tool {
-        super::run(
+        super::run_verbose(
             super::apply(rust, tool, &workspace, &mods, &patched),
             "Applying the mixins to their functions",
+            verbose,
             |_| {},
         )?;
         patched

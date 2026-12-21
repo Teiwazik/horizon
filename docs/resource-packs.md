@@ -41,6 +41,11 @@ assets, paletted textures, entity and block entity renderers, particles, the gam
 renderer, clouds, GPU warn list, regional compliance, splashes and waypoint styles. Every row below comes from one
 of them.
 
+The server-offer parity audit records configuration payload channels in its raw traces. For comparison,
+it projects out per player only Horizon's `horizon:build` and `horizon:payloads` pair directly before
+known-pack selection; vanilla clients ignore those extensions, and the raw transcript keeps both lines.
+The pack offer, its place in configuration, and the client's response are compared with vanilla.
+
 ## The table
 
 **Works**: Horizon reads it from the pack and draws or plays it like vanilla. **Partly**: some of it.
@@ -62,8 +67,8 @@ harness named checks that loader against vanilla).
 | Custom entity models (OptiFine/EMF): a `.jem` reshapes a mob's model layer, with its animations and texture, and the model draws with it (a texture beside the model under `optifine/cem/` or `emf/cem/`, numbered variants' files too, is packed into the entity atlas), or a block entity's model (chests, shulker boxes, banners, heads, bells, books, conduits, decorated pots) with its texture but no animations yet; Entity Model Features' files win over OptiFine's; random models: a `<name>.properties` beside the `.jem` picks one of its numbered files (`<name>2.jem`) per mob by `models.<n>` rules, with random textures' conditions and weights | `optifine/cem/`, `emf/cem/` | partly | `mobs::cem`, `mobs::cem_anim`, `block_entity_cem` and `block_entity_render` unit tests, `random` tests for `models.<n>`, `horizon-optifine` `cem::files` (which file wins); trapped and ender chests read only their own files and copper chests keep vanilla's model; no sign, hanging sign or bed models, no per-bone textures (vanilla's own entity models are code in 26.3, which `test_entity_model_parity` checks); a model texture over 1024x512, or one past the entity atlas's budget, stays out of the atlas and that model draws vanilla's, and an animated strip packs its first frame only |
 | Random entity textures (OptiFine/ETF): numbered variants and their rules (biome, height, name, profession, colour, baby, health, moon, time, weather, size, blocks, `nbt.<n>.<path>` against the mob's save), chosen per entity from its UUID and rechecked once a second | `optifine/random/`, `optifine/mob/`, `mcpatcher/mob/`, `etf/random/`, `textures/entity/` with a `.properties` | partly | `horizon-optifine` `random` and `random_textures` tests, `mobs::random_textures` tests; no ETF extra conditions (teams, items...), no block entities |
 | Connected textures (OptiFine/Continuity): every method (`ctm`, `ctm_compact` with `ctm.N`, `horizontal`, `vertical`, `horizontal+vertical`, `vertical+horizontal`, `top`, `random`, `repeat`, `fixed`, `overlay`, `overlay_ctm`/`_random`/`_repeat`/`_fixed`, and Continuity's `overlay_horizontal`/`_vertical`/`_h+v`/`_v+h`), `matchTiles`/`matchBlocks` and the file-name forms, `tiles` (ranges, names, paths, `<skip>`, `<default>`), `weight`, `faces`, `biomes`, `heights` (and the old `minHeight`/`maxHeight`), `connect`, `connectTiles`/`connectBlocks`, Horizon's own `horizon.connectBlocks` (a non-overlay method joins the blocks it lists, so a mod's casing and its valve read as one wall), `innerSeams`, `weights`, `randomLoops`, `symmetry`, `linked`, `width`/`height`, `tintIndex`/`tintBlock`, `layer`; Continuity's `orient`, `prioritize`, `optifineOnly` and its stacked-pane culling; tiles a rule picked matched again by another; panes drawn with OptiFine's unmirrored UVs | `optifine/ctm/**/*.properties` (and `mcpatcher/ctm/`) in any namespace, with their tiles | partly | `horizon-optifine` `ctm` and `ctm::connect` tests (the tile tables read off OptiFine's template images), `connected` and `mesher::quarter_tests` tests; `name=` rules are not loaded (the client meshing chunks never receives block entities' custom names, so they could never match); `random` picks from its own fixed hash, so random tiles land in other places than in OptiFine (same weights); tiles glow with their `_e` overlays, sharing the emissive row's table and limits (block overlays come first) |
-| Emissive textures (OptiFine/ETF): `<texture>_e.png` (or the pack's `suffix.emissive`) drawn full bright over mobs, their layers and armour, armour stands, the elytra, the dragon, thrown tridents, block entities, placed blocks and connected-texture tiles | `<texture>_e.png` beside its texture (also random variants' and blink frames'); the suffix from `optifine/emissive.properties`, `etf/emissive.properties` or `textures/emissive.properties` | partly | `horizon-optifine` `emissive` tests, `mobs::render::emissive_tests`, `block_entity_render` and `native_emissive` tests; at most 96 block overlays (native mods keep 32 more), cutout; none on translucent faces, nor on blocks whose texture is pixel-identical to another's (they share a layer); not over items, armour trims, other projectiles, minecarts or end crystals |
-| Blinking textures (ETF): `<texture>_blink.png` and `_blink2.png`, `blinkLength`/`blinkFrequency` | `textures/entity/`, random variants' folders | works | `horizon-optifine` `blink` tests, `mobs::render` blink test; sleeping villagers keep their eyes shut |
+| Emissive textures (OptiFine/ETF): `<texture>_e.png` (or the pack's `suffix.emissive`) drawn full bright over mobs, their layers and armour, armour stands, the elytra, the dragon, thrown tridents, block entities, placed blocks and connected-texture tiles | `<texture>_e.png` beside its texture (also random variants', CEM textures' under `optifine/cem/` and `emf/cem/`, and blink frames'); the suffix from `optifine/emissive.properties`, `etf/emissive.properties` or `textures/emissive.properties` | partly | `horizon-optifine` `emissive` tests, `hud` CEM companion tests, `mobs::render::emissive_tests`, `block_entity_render` and `native_emissive` tests; at most 96 block overlays (native mods keep 32 more), cutout; none on translucent faces, nor on blocks whose texture is pixel-identical to another's (they share a layer); not over items, armour trims, other projectiles, minecarts or end crystals |
+| Blinking textures (ETF): `<texture>_blink.png` and `_blink2.png`, `blinkLength`/`blinkFrequency` | `textures/entity/`, random variants' folders, CEM textures' folders under `optifine/cem/` and `emf/cem/` | works | `horizon-optifine` `blink` tests, `hud` CEM companion tests, `mobs::render` blink test; sleeping villagers keep their eyes shut |
 | Textures, any resolution (16x to 512x) | `textures/` | works | atlases stitched from the overlay; Faithful 32x, Default HD 128x and FPBR checked |
 | Texture animation: frames, frame time, frame size | `*.png.mcmeta` `animation` | works | `test_sprite_animation_parity` |
 | Texture animation: `interpolate` | `*.png.mcmeta` `animation` | works | `sprites.rs` blends each frame towards the next (`interpolated_animations_blend_towards_the_next_frame`) |
@@ -80,14 +85,14 @@ harness named checks that loader against vanilla).
 | New languages | `pack.mcmeta` `language` | works | `lang.rs` reads every pack's `language` section into the language list |
 | Sounds and sound events (`replace`, weights, streams, event references) | `sounds.json`, `sounds/` | works | `test_resource_pack_parity`, `test_sound_event_parity`, `test_sound_engine_parity` |
 | Splashes | `texts/splashes.txt` | works | `title.rs` reads it from the overlay |
-| Credits, end poem | `texts/credits.json`, `end.txt`, `postcredits.txt` | works | `game/win.rs` (`WinScreen`): after the End, and from Options → *Credits & Attribution* |
+| Credits, end poem | `texts/credits.json`, `end.txt`, `postcredits.txt` | works | `game/interface/win.rs` (`WinScreen`): after the End, and from Options → *Credits & Attribution* |
 | Grass, foliage and dry foliage colours | `textures/colormap/` | works | `biome.rs` reads the overlay; `test_section_mesh_parity` checks the tints |
 | Entity textures and variants | `textures/entity/` | works | `test_entity_model_parity`, loaded from the overlay |
 | Block entities: chests, signs, beds, banners, shields, shulker boxes, decorated pots | `atlases/`, `textures/entity/` | works | `test_block_entity_render_parity` |
 | Villager hats | `*.png.mcmeta` `villager` | **no** | the type layer's hat is always drawn; vanilla hides it under a profession hat marked `full`/`partial` |
 | Equipment (armour, horse/llama/wolf/nautilus armour, wings, dyeable layers) | `equipment/`, `textures/entity/equipment/` | works | `game/entities/armor_stands.rs`, `mobs/render.rs` read the overlay |
 | Armour trims on items | `atlases/items.json`, `textures/trims/items/` | works | `paletted_permutations` (`atlas_sources.rs` tests) |
-| Armour trims on worn armour | `textures/trims/entity/`, `textures/palettes/`, `palette` metadata | works | `trims.rs` (`PalettedTextureManager`), drawn by `game/armor_stands.rs` and the mob renderer |
+| Armour trims on worn armour | `textures/trims/entity/`, `textures/palettes/`, `palette` metadata | works | `trims.rs` (`PalettedTextureManager`), drawn by `game/entities/armor_stands.rs` and the mob renderer |
 | Particles | `particles/`, `textures/particle/` | works | `test_particle_providers_parity` |
 | Sky: sun, moon phases, stars, end sky, clouds, rain and snow | `atlases/celestials.json`, `textures/environment/` | works | `test_environment_render_parity`, `test_cloud_render_parity`, `test_weather_render_parity` |
 | Title panorama | `textures/gui/title/background/` | works | `gfx/panorama.rs` loads it from the overlay |
@@ -95,13 +100,14 @@ harness named checks that loader against vanilla).
 | Enchantment glint | `textures/misc/enchanted_glint_*` | works | `item_render/gui.rs`, `hud/cit_glint.rs`, `entity.wgsl` |
 | Maps: background, decorations | `textures/map/`, `atlases/map_decorations.json` | works | loaded from the overlay |
 | Paintings, mob effect icons | `atlases/paintings.json`, `textures/mob_effect/` | works | loaded from the overlay |
-| Locator bar styles | `waypoint_style/` | works | `locator_bar.rs` loads `waypoint_style/*.json` (`WaypointStyleManager`); `game/locator_bar.rs` draws the bar |
+| Locator bar styles | `waypoint_style/` | works | `locator_bar.rs` loads `waypoint_style/*.json` (`WaypointStyleManager`); `game/interface/locator_bar.rs` draws the bar |
 | Post effects (spectating a creeper, spider or enderman; glowing outlines) | `post_effect/`, `shaders/post/` | works | `post_chain.rs` reads `post_effect/*.json` and `post_glsl.rs` translates the `shaders/post/*.vsh`/`.fsh` with naga, with depth inputs, persistent targets and `TextureInput` |
 | Core shaders | `shaders/core/`, `shaders/include/` | partly | Translated by naga. `core/gui` draws GUI fills and text highlights; `core/position_tex_color` handles menu and container backgrounds and standalone screen blits with the original texture. GUI atlas sprites still use Horizon's native draw path. `core/position_color` draws the vanilla sunrise/sunset fan on the native non-linear sky path, not GUI fills or debug shapes. `core/text` draws text; `core/rendertype_lines` handles the block outline; `core/sky` and `core/stars` handle the overworld sky disc and stars. `core/item` runs on ordinary unenchanted baked GUI items from the item sheet; `core/entity` runs on ordinary live CPU and posed models using their original entity textures. Special items, item glint, held and dropped items, and special entity passes still draw natively (#13218, #19495). |
 | OptiFine / CIT Resewn custom item textures (`type=item`: `texture`, `model`, `texture.<name>`, `model.<name>`; `type=armor`: `texture`, `texture.<layer>` with the pre-1.21.2 layer names such as `diamond_layer_1`, `leather_layer_2_overlay`; `type=elytra`: `texture`; `type=enchantment` layers on GUI items; `useGlint=false` in `cit.properties`, which removes vanilla's glint from items) | `optifine/cit/`, `mcpatcher/cit/`, `citresewn/cit/` | partly | `item_render/cit.rs`, `cit_armor.rs`, `cit_glint.rs` and `hud/cit_glint.rs` tests; enchantment layers on held, dropped, framed and worn items, and `anim/` glints, come later; special renderers (heads, shields, banners) keep their vanilla look; only players and armour stands wear CIT armour and elytra, other mobs keep vanilla's; worn trims are unchanged; armour textures above 1024x512 (16 times vanilla's 64x32) draw vanilla |
+| [OptiFine lightmaps](https://optifine.readthedocs.io/custom_lightmaps.html): sky and torch colours by dimension, optional Overworld rain and thunder variants, and optional night vision rows. Fullbright and core lightmap shaders take priority. | `optifine/lightmap/world0.png`, `world0_rain.png`, `world0_thunder.png`, `world-1.png`, `world1.png` (also `mcpatcher/lightmap/`) | works | `gfx::lightmap_tests` |
 | GPU warn list, regional compliance | `gpu_warnlist.json`, `regional_compliancies.json` | n/a | OpenGL driver warnings and play-time notices for some regions; not used |
 
-Summary: 50 rows; 42 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
+Summary: 51 rows; 43 work, 7 partly (OptiFine/EMF entity models, random entity textures, connected textures,
 emissive textures, CIT, GUI sprite scaling, core shaders), 1 doesn't apply. Every vanilla loader in the list above
 reads the pack; what is left is the GUI scaling types and the core shaders, plus the OptiFine-format extras.
 
@@ -119,6 +125,82 @@ texture page. Bitmap color and grayscale coverage pages are separate, with vanil
 spacing and UV inset. This applies to ordinary, polygon-offset, and see-through world text.
 With no replacement shader those draws still use Horizon's shared glyph atlas. Font rasterization
 and glyph selection are unchanged.
+
+Sign outlines use the ordinary text program and the letters use polygon offset. When a
+shader pack draws the sign with `gbuffers_block`, it also draws the lettering. With
+Improved Transparency, the depth-tested text variants must support all three OIT stages;
+an unsupported variant uses native text. See-through text is drawn separately.
+
+`core/text` can `#include <polytone_globals.glsl>` and use expression uniforms from
+`assets/minecraft/polytone/shader_modifiers/core/text.json`. For example, `{"Weather":"g.rain"}`
+feeds `layout(std140) uniform Weather { float rain; };` each frame. These values do not
+require a post chain. Outside a world the blocks are zero.
+
+## Polytone packs
+
+[Polytone](https://github.com/MehVahdJukaar/polytone) is a Java mod whose resource packs change colours,
+particles, biome and dimension attributes and more from plain JSON. Horizon reads those packs too
+(`horizon-polytone`, written clean-room from the public wiki): install one like any other pack and its
+files load with it. Without one, nothing changes.
+
+### File layout
+
+A pack's files live under `assets/<namespace>/polytone/` (one pack may use several namespaces):
+
+| Path | What Horizon reads |
+| --- | --- |
+| `colors.json`, `color.properties` | Custom colours: dye, sheep and redstone colours, mob effect colours, particle colours, the experience bar, entity shadows, effect fog distances, and the four biome colour functions (`biome_colors.grass` / `foliage` / `dry_foliage` / `water`: a colormap id or a flat colour). JSON nests the keys the properties form joins with dots, and wins over properties in the same namespace. |
+| `fluid_modifiers/**.json` | Water and lava fog: a flat `fog_colormap` colour with `fog_radius` and `fog_fade` (colormap ids and expressions are not read yet). |
+| `biome_modifiers/**.json`, `dimension_modifiers/**.json` | Environment attribute layers (`attributes_modifiers`, in `base` / `post_process`, and a dimension modifier's `rain` / `thunder`), with `targets` and `priority`. |
+| `colormaps/**.png` (+ `.json`), `biome_id_mappers/**.json` | Colormaps sampled by expressions for attributes and block/fluid colours; a `biome_id` sampler maps biome ids to columns through a mapper. |
+| `config_entries/**.json` | Pack options: sliders, cycle buttons and toggles with defaults, sections, presets and display order. Read from the pack's base, not its overlays; shown in the pack's Options screen and saved in `polytone-configs.json` beside `options.txt`. |
+| `custom_particles/**.json` | Particle types whose spawn, every tick and death are expressions, with emitters, sound emitters, physics, limits and render types (including GPU particles). |
+| `particle_modifiers/**.json` | Expressions run once on each new particle of the targeted types (`color`, `size`, `life`, `speed`...), plus a colormap and filter. |
+| `block_modifiers/**.json`, `entity_modifiers/**.json` | Emitters (particles and sounds) on blocks and particle emitters on entity model bones, block particle suppression, and block colormaps. |
+| `item_modifiers/**.json` (+ `_bar.png`) | Durability bar colours by damage. |
+| `overlay_modifiers/**.json` | Screen (GUI) sprites moved, resized, recoloured, re-UV'd or replaced, with overlays. |
+| `creative_tab_modifiers/**.json` | A creative tab's icon and name, and the items it drops or gains. |
+| `post_chains/**.json`, `post_targets/**.json` | Vanilla `post_effect` chains run while an `activation_condition` holds, with expression uniforms, `PolyGlobals`, and persistent targets of their own. |
+
+Beyond that folder, a pack's `pack.mcmeta` overlay entries and `sounds.json` entries may carry a
+`polytone_condition`, and files may set `polytone_ignore`. Not every file kind honours it: fluid fog,
+item damage bars, and block and fluid colormaps ignore it.
+
+### Order and precedence
+
+- Polytone files resolve through the same merged pack view as every other resource, so where two packs
+  carry the same file the later pack wins, exactly as for vanilla files.
+- A modifier changes only what its `targets` match: an id, `#tag` or regular expression, or the id its
+  file path names when it has no `targets`. Block and fluid colormap modifiers match ids and regular
+  expressions only, not tags. The highest `priority` wins where several apply; modifiers apply lowest
+  first. Block and fluid colormap modifiers don't read `priority`: each matching file applies in load
+  order, so the last one wins.
+- A Polytone setting replaces vanilla's value only where the pack sets it; entries it doesn't name keep
+  vanilla's (or the texture pack's) value. `REMOVE` drops the game's own attribute layer.
+- For the four biome colour functions, `biome_colors` sets the tinted blocks' colormap first. A block
+  modifier's colormap then replaces it for the blocks it targets, while other blocks tinted by that
+  function keep the biome colour; a fluid modifier's water colormap applies only when `biome_colors`
+  doesn't set water. Either wins over the pack's `textures/colormap` texture.
+
+### Expressions
+
+Polytone files' values are scripting expressions (wiki "Scripting Expressions"), parsed once when the
+pack loads and evaluated against the thing they describe. Roots:
+
+| Root | Reads |
+| --- | --- |
+| `o` / `object` | The block, particle or entity: `o.x()`, `o.y()`, `o.z()`, `o.biome()`, `o.temperature()`, `o.downfall()`, `o.skyLight()`, `o.blockLight()`, plus per-kind methods: a particle's `o.age()`, `o.life()`, `o.xd()` and setters (`o.setX(v)`, `o.setSize(v)`, `o.setRed(v)`...), `o.custom(name[, value])`, and block queries (`o.block()`, `o.fluid()`, `o.hasFluid()`, `o.north()` and the other neighbours). |
+| `p` / `player` | `p.x()`, `p.y()`, `p.z()`, `p.biome()`, `p.inWater()`, `p.onGround()`, `p.speed()`, `p.speedSq()`, `p.skyLight()`, `p.blockLight()`. |
+| `c` / `camera` | `c.x()`, `c.y()`, `c.z()`, `c.biome()`, `c.viewDistance()`. |
+| `g` / `global` | `g.time()` (ticks), `g.dayTime()`, `g.rain()`, `g.skyType()`, `g.dimensionType()`, `g.renderDistance()`, `g.moonPhase()`, `g.seaLevel()`. |
+| `r` / `random` | `r.rand([min, max])`, `r.gaussian(...)`, `r.noise(x, y)`. |
+| `v` / `value` | The value so far, in attribute layers. |
+
+Which roots and methods a file gets depends on what it describes (for example `v` belongs to attribute
+layers, and `o.setSize()` to particles). `config('namespace:id')` reads a pack option. Operators are the
+usual arithmetic, comparison, `&&`, `||` and the ternary; local variables, `if` blocks and the math and
+colour functions (`sin`, `clamp`, `lerp`, `hsb`, `red`...) are supported. Older packs' uppercase dialect
+(`AGE`, `SIZE`, `POS_X`, `TIME`...) runs through the same evaluator.
 
 ## Testing a pack
 

@@ -4,7 +4,7 @@ BellBlock.isProperHit	inline	crates/horizon-world/src/level/redstone.rs::Sim::be
 BellBlock.getVoxelShape	skip:data		Shape precomputed from the extracted block shapes (level/data.rs).
 BellBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Class::Bell arm picks attachment and facing.
 BellBlock.onExplosionHit	port	crates/horizon-client/src/game/interface/wind.rs::Game::wind_trigger_block	the bell has its own arm: attemptToRing with no direction, so it rings toward its facing, powered or not; the other trigger blocks take the Up-face use. TNT does not reach this (canTriggerBlocks is false).
-BellBlock.getConnectedDirection	port	crates/horizon-world/src/level/survive.rs::Sim::bell_connected_direction	Same floor/ceiling/wall mapping.
+BellBlock.getConnectedDirection	port	crates/horizon-world/src/level/survive.rs::Signals::bell_connected_direction	Same floor/ceiling/wall mapping.
 BellBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 BellBlock.rotate	skip:data		Rotation is a precomputed table from extracted data (worldgen/structure.rs rotate).
 BigDripleafBlock.makeShapes	skip:data		Shape precomputed from the extracted block shapes (level/data.rs).
@@ -52,12 +52,12 @@ ButtonBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim:
 ButtonBlock.onExplosionHit	port	crates/horizon-client/src/game/interface/wind.rs::Game::wind_trigger_block	Wind charge bursts use the button like a player use; TNT does not reach it.
 ButtonBlock.playSound	port	crates/horizon-world/src/level/redstone.rs::Sim::button_press	Press sound; the release sound is in button_check_pressed.
 ButtonBlock.affectNeighborsAfterRemoval	port	crates/horizon-world/src/level/hooks.rs::Sim::affect_neighbors_after_removal	Button and lever arm updates neighbours when powered and not moved.
-ButtonBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Sim::state_direct_signal	Strong power read from the per-state facts.
+ButtonBlock.getDirectSignal	port	crates/horizon-world/src/level/redstone.rs::Signals::state_direct_signal	Strong power read from the per-state facts.
 ButtonBlock.updateNeighbours	port	crates/horizon-world/src/level/redstone.rs::Sim::attached_update_neighbours	Updates the button and the block it is attached to.
 ButtonBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CactusBlock.randomTick	port	crates/horizon-world/src/level/tick.rs::Sim::cactus_random_tick	Growth, cactus flower chance and reset at age 15.
 CactusBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::Cactus arm schedules a 1-tick survival check.
-CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Sim::can_survive_class	Solid or lava side neighbours block it; needs cactus or support tag below and no liquid above.
+CactusBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Solid or lava side neighbours block it; needs cactus or support tag below and no liquid above.
 CampfireBlock.entityInside	inline	crates/horizon-client/src/motion.rs::PlayerInside::entity_inside	lit campfire 1.0, soul campfire 2.0 through environment_hurt's campfire source; the mob walk's MobInside::entity_inside (mobs/ai.rs) does the same for mobs
 CampfireBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Waterlogged, lit, signal fire from hay below, facing from the player.
 CampfireBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Waterlogged tick and signal fire from the block below.
@@ -67,16 +67,16 @@ CampfireBlock.getFluidState	port	crates/horizon-world/src/level/mod.rs::Behaviou
 CampfireBlock.rotate	skip:data		Rotation is a precomputed table from extracted data.
 CampfireBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CampfireBlock.getTicker	port	crates/horizon-client/src/game/blocks/campfire.rs::Game::tick_campfire	Cooking tick when lit, cooldown tick when unlit.
-CandleBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Sim::use_item_on	empty hand with mayBuild on a lit candle: unlit, wick smoke (the clicking client draws it), block.candle.extinguish and block_change; AbstractCandleBlock.extinguish is Sim::extinguish_candle
+CandleBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	empty hand with mayBuild on a lit candle: unlit, wick smoke (the clicking client draws it), block.candle.extinguish and block_change; AbstractCandleBlock.extinguish is Sim::extinguish_candle
 CandleBlock.canBeReplaced	port	crates/horizon-world/src/level/place.rs::Sim::can_be_replaced	Adding a candle to a candle with fewer than four is allowed.
 CandleBlock.getStateForPlacement	port	crates/horizon-world/src/level/place.rs::Sim::placement_class	Class::Candle arm cycles the candle count when placed on a candle.
 CandleBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Waterlogged water tick.
 CandleBlock.getFluidState	port	crates/horizon-world/src/level/mod.rs::Behaviours::fluid	Waterlogged fluid is read from per-state facts.
 CandleBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CandleBlock.placeLiquid	port	crates/horizon-world/src/level/fluids.rs::Sim::place_liquid	Water waterlogs the candle and puts out a lit one.
-CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Sim::use_item_on	empty hand above half a block (candleHit) on a lit candle cake: unlit, wick smoke (the clicking client draws it at the cake's own offset, a block up), block.candle.extinguish and block_change
+CandleCakeBlock.useItemOn	port	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	empty hand above half a block (candleHit) on a lit candle cake: unlit, wick smoke (the clicking client draws it at the cake's own offset, a block up), block.candle.extinguish and block_change
 CandleCakeBlock.useWithoutItem	port	crates/horizon-world/src/level/interact.rs::Sim::use_without_item	CandleCake arm eats the cake and drops the candle.
-CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Sim::use_item_on	the hit.y - pos.y > 0.5 test inside the CandleCakeBlock.useItemOn arm, which now snuffs the candle
+CandleCakeBlock.candleHit	inline	crates/horizon-world/src/level/interact.rs::Behaviours::use_item_on	the hit.y - pos.y > 0.5 test inside the CandleCakeBlock.useItemOn arm, which now snuffs the candle
 CandleCakeBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Candle cake drops to air when unsupported below.
 CarvedPumpkinBlock.getWeatherStateFromPattern	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::try_spawn_copper_golem	Weathering comes from the copper block below; waxed blocks count as unwaxed.
 CarvedPumpkinBlock.getOrCreateSnowGolemBase	inline	crates/horizon-client/src/game/mobs/golems.rs::Game::find_golem	the pattern is block_pattern::SNOW_GOLEM_BASE (a space where the head goes), matched by BlockPattern::find; the lazy pattern cache is not needed.
@@ -107,13 +107,13 @@ ChorusFlowerBlock.placeGrownFlower	inline	crates/horizon-world/src/level/tick.rs
 ChorusFlowerBlock.placeDeadFlower	inline	crates/horizon-world/src/level/tick.rs::Sim::chorus_flower_random_tick	Sets age 5 and level event 1034 inside the random tick.
 ChorusFlowerBlock.allNeighborsEmpty	inline	crates/horizon-world/src/level/tick.rs::Sim::chorus_flower_random_tick	The all_empty check of the random tick; the worldgen copy is ChorusPlantFeature::neighbors_empty.
 ChorusFlowerBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::ChorusFlower arm schedules a survival check when the side or below changes.
-ChorusFlowerBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Sim::can_survive_class	Needs a chorus plant or support tag below, or a single plant neighbour in the air.
+ChorusFlowerBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Needs a chorus plant or support tag below, or a single plant neighbour in the air.
 ChorusFlowerBlock.generatePlant	port	crates/horizon-world/src/worldgen/chorus_plant.rs::ChorusPlantFeature::place	Connects the base plant and grows the tree.
 ChorusFlowerBlock.growTreeRecursive	port	crates/horizon-world/src/worldgen/chorus_plant.rs::ChorusPlantFeature::grow	Random height, stems and flowers at the tips.
 ChorusFlowerBlock.onProjectileHit	port	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_breaks_block	an impact projectile breaks and drops the flower under the mayBreak rules
 ChorusPlantBlock.updateShape	port	crates/horizon-world/src/level/shapes.rs::Sim::update_shape_class	Class::ChorusPlant arm updates the side connection and schedules the survival check.
 ChorusPlantBlock.tick	port	crates/horizon-world/src/level/tick.rs::Sim::tick_block	Destroys the plant when it cannot survive.
-ChorusPlantBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Sim::can_survive_class	Plant or support tag below, or a plant neighbour with support under it.
+ChorusPlantBlock.canSurvive	port	crates/horizon-world/src/level/survive.rs::Signals::can_survive_class	Plant or support tag below, or a plant neighbour with support under it.
 ChorusPlantBlock.createBlockStateDefinition	skip:data		Block state properties come from extracted data.
 CommandBlock.neighborChanged	port	crates/horizon-client/src/game/administration/command_blocks.rs::set_powered	Stores the redstone power and marks the condition when it turns on.
 CommandBlock.getAnalogOutputSignal	port	crates/horizon-client/src/game/administration/command_blocks.rs::analog_signal	Success count of the command block.

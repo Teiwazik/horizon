@@ -12,9 +12,9 @@
 use super::{Env, GRID, Kind, MAIN, Menu, PLAYER, RESULT, split, tidy};
 use crate::{
     crafting::{Ingredient, Placement},
-    items::ItemStack,
+    items::{ItemStack, Items},
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Borrow, collections::HashMap, sync::Arc};
 #[path = "place/predicate.rs"]
 mod predicate;
 pub use predicate::can_craft_matching;
@@ -27,9 +27,20 @@ pub struct Stacked {
     index: HashMap<Arc<str>, usize>,
 }
 
+/// Reusable scratch buffers for repeated read-only craftability checks
+/// ([`Stacked::can_craft_with`]).
+#[derive(Default, Debug)]
+pub struct CraftScratch {
+    picker: Picker,
+}
 /// `Inventory.isUsableForCrafting`: not damaged, enchanted or renamed.
-pub fn usable_for_crafting(stack: &ItemStack) -> bool {
-    stack.damage == 0 && stack.enchantments().is_empty() && stack.custom_name().is_none()
+/// Damaged is `ItemStack.isDamaged`, read from the stack's own components:
+/// a stack carrying damage on a non-damageable item (or patched
+/// `minecraft:unbreakable`, or with `minecraft:max_damage` removed) is usable.
+pub fn usable_for_crafting(items: &Items, stack: &ItemStack) -> bool {
+    !crate::stations::is_damaged(items, stack)
+        && stack.enchantments().is_empty()
+        && stack.custom_name().is_none()
 }
 
 impl Stacked {
@@ -51,8 +62,8 @@ impl Stacked {
         }
     }
     /// `accountSimpleStack`.
-    pub fn account_simple(&mut self, stack: &ItemStack, max: u32) {
-        if usable_for_crafting(stack) {
+    pub fn account_simple(&mut self, items: &Items, stack: &ItemStack, max: u32) {
+        if usable_for_crafting(items, stack) {
             self.account_stack(stack, max);
         }
     }
@@ -81,23 +92,68 @@ impl Stacked {
     pub fn keys(&self) -> &[Arc<str>] {
         &self.keys
     }
+    fn has_candidate(&self, ingredient: &Ingredient) -> bool {
+        if ingredient.items.len() <= self.keys.len() {
+            ingredient.items.iter().any(|item| {
+                self.index
+                    .get(item.as_str())
+                    .is_some_and(|&i| self.amounts[i] > 0)
+            })
+        } else {
+            self.keys
+                .iter()
+                .enumerate()
+                .any(|(i, key)| self.amounts[i] > 0 && ingredient.items.contains(&**key))
+        }
+    }
     /// `canCraft(ingredients, null)` without touching the counts (the recipe
     /// book's craftable test; the answer does not depend on the order; no
     /// ingredients at all can always be found).
-    pub fn can_craft(&self, ingredients: &[&Ingredient]) -> bool {
-        self.clone().try_pick(ingredients, 1, None)
+    pub fn can_craft<I: Borrow<Ingredient>>(&self, ingredients: &[I]) -> bool {
+        self.can_craft_with(ingredients, &mut CraftScratch::default())
     }
-    fn pick(
+    /// Like [`Self::can_craft`], reusing `scratch` across recipes in a scan to
+    /// avoid per-recipe temporary allocations.
+    pub fn can_craft_with<I: Borrow<Ingredient>>(
+        &self,
+        ingredients: &[I],
+        scratch: &mut CraftScratch,
+    ) -> bool {
+        if ingredients.is_empty() {
+            return true;
+        }
+        if !ingredients
+            .iter()
+            .all(|ingredient| self.has_candidate(ingredient.borrow()))
+        {
+            return false;
+        }
+        if ingredients.len() == 1 {
+            return true;
+        }
+        let keys = &self.keys;
+        scratch
+            .picker
+            .prepare(&self.amounts, ingredients.len(), |key, ingredient| {
+                if ingredients[ingredient].borrow().items.contains(&*keys[key]) {
+                    i32::MAX
+                } else {
+                    0
+                }
+            });
+        scratch.picker.try_pick(1, None)
+    }
+    fn pick<I: Borrow<Ingredient>>(
         &mut self,
-        ingredients: &[&Ingredient],
+        ingredients: &[I],
         amount: i32,
         all: bool,
         output: Option<&mut Vec<Arc<str>>>,
         missing: Option<&mut Vec<usize>>,
     ) -> i32 {
         let keys = &self.keys;
-        let mut picker = Picker::new(&mut self.amounts, ingredients.len(), |key, ingredient| {
-            if ingredients[ingredient].items.contains(&*keys[key]) {
+        let mut picker = Picker::new(&self.amounts, ingredients.len(), |key, ingredient| {
+            if ingredients[ingredient].borrow().items.contains(&*keys[key]) {
                 i32::MAX
             } else {
                 0
@@ -119,9 +175,9 @@ impl Stacked {
     /// When `output` is `None` this is a non-destructive check: `self` is not
     /// mutated. When `output` is `Some`, the matched items are deducted from
     /// `self` and recorded in `output`.
-    pub fn try_pick(
+    pub fn try_pick<I: Borrow<Ingredient>>(
         &mut self,
-        ingredients: &[&Ingredient],
+        ingredients: &[I],
         amount: i32,
         output: Option<&mut Vec<Arc<str>>>,
     ) -> bool {
@@ -129,17 +185,17 @@ impl Stacked {
     }
     /// Like `try_pick(ingredients, 1, None)`, and when it fails, appends the
     /// indices of the ingredients that could not be matched to `missing`.
-    pub fn try_pick_missing(
+    pub fn try_pick_missing<I: Borrow<Ingredient>>(
         &mut self,
-        ingredients: &[&Ingredient],
+        ingredients: &[I],
         missing: &mut Vec<usize>,
     ) -> bool {
         self.pick(ingredients, 1, false, None, Some(missing)) != 0
     }
     /// `tryPickAll` (`getBiggestCraftableStack`).
-    pub fn try_pick_all(
+    pub fn try_pick_all<I: Borrow<Ingredient>>(
         &mut self,
-        ingredients: &[&Ingredient],
+        ingredients: &[I],
         max_size: i32,
         output: Option<&mut Vec<Arc<str>>>,
     ) -> i32 {
@@ -225,7 +281,16 @@ impl Menu {
                 && clicked.count > stack.count
             {
                 let inputs = [0, 1, 2].map(|i| self.containers[super::MAIN][i].clone());
-                self.item_smithed.push((inputs, clicked.clone()));
+                let mut moved = clicked.clone();
+                moved.count = clicked.count - stack.count;
+                self.item_smithed.push((inputs, moved));
+            }
+            if role == super::Role::CombineResult && self.kind == Kind::Smithing {
+                let saved = self.item_smithed_hook;
+                self.item_smithed_hook = false;
+                self.on_take(env, index, stack);
+                self.item_smithed_hook = saved;
+                return;
             }
             return self.on_take(env, index, stack);
         }
@@ -284,7 +349,7 @@ impl Menu {
             if viewer {
                 stacked.account_stack(stack, Self::max_stack(env, stack));
             } else {
-                stacked.account_simple(stack, Self::max_stack(env, stack));
+                stacked.account_simple(env.items, stack, Self::max_stack(env, stack));
             }
         };
         for stack in self.state.containers[PLAYER][..36].iter().flatten() {
@@ -305,7 +370,7 @@ impl Menu {
             // MAIN container (`CrafterMenu.addSlots`), not a crafting GRID.
             Kind::Crafter | Kind::CrafterBlock => {
                 for stack in self.containers[MAIN].iter().flatten() {
-                    stacked.account_simple(stack, Self::max_stack(env, stack));
+                    stacked.account_simple(env.items, stack, Self::max_stack(env, stack));
                 }
             }
             _ => {
@@ -345,8 +410,7 @@ impl Menu {
         if let Some(order) = order {
             stacked.set_order(order);
         }
-        let ingredients: Vec<&Ingredient> = placement.ingredients.iter().collect();
-        let post = if stacked.try_pick(&ingredients, 1, None) {
+        let post = if stacked.try_pick(&placement.ingredients, 1, None) {
             let matches = self.recipe_in_grid(env, id);
             self.place(
                 env,
@@ -441,9 +505,8 @@ impl Menu {
             return Err((TransferError::Unavailable, Vec::new()));
         }
         let mut stacked = self.stacked_for(env, true);
-        let ingredients: Vec<_> = placement.ingredients.iter().collect();
         let mut unfilled = Vec::new();
-        if !stacked.try_pick_missing(&ingredients, &mut unfilled) {
+        if !stacked.try_pick_missing(&placement.ingredients, &mut unfilled) {
             let missing = placement
                 .slots
                 .iter()
@@ -523,8 +586,7 @@ impl Menu {
         viewer: bool,
     ) {
         self.touch();
-        let ingredients: Vec<&Ingredient> = placement.ingredients.iter().collect();
-        let biggest = stacked.try_pick_all(&ingredients, i32::MAX, None);
+        let biggest = stacked.try_pick_all(&placement.ingredients, i32::MAX, None);
         if matches {
             for &s in &grid.inputs {
                 if let Some(stack) = self.slot(s)
@@ -540,7 +602,7 @@ impl Menu {
             return;
         };
         let mut used = Vec::new();
-        if !stacked.try_pick(&ingredients, amount, Some(&mut used)) {
+        if !stacked.try_pick(&placement.ingredients, amount, Some(&mut used)) {
             return;
         }
         // clampToMaxStackSize
@@ -549,7 +611,7 @@ impl Menu {
         });
         if adjusted != amount {
             used.clear();
-            if !stacked.try_pick(&ingredients, adjusted, Some(&mut used)) {
+            if !stacked.try_pick(&placement.ingredients, adjusted, Some(&mut used)) {
                 return;
             }
         }
@@ -566,7 +628,7 @@ impl Menu {
             let item = used[ingredient as usize].clone();
             let mut remaining = adjusted;
             while remaining > 0 {
-                remaining = self.move_item_to_grid(target, &item, remaining, viewer);
+                remaining = self.move_item_to_grid(env.items, target, &item, remaining, viewer);
                 if remaining == -1 {
                     break;
                 }
@@ -577,13 +639,20 @@ impl Menu {
     /// `moveItemToGrid`: the rest still to move, or -1 when nothing matches.
     /// The inventory first, then the mods' extra sources in order. A viewer's
     /// (`viewer`) takes worn, enchanted and renamed stacks too.
-    fn move_item_to_grid(&mut self, target: usize, item: &str, count: i32, viewer: bool) -> i32 {
+    fn move_item_to_grid(
+        &mut self,
+        items: &Items,
+        target: usize,
+        item: &str,
+        count: i32,
+        viewer: bool,
+    ) -> i32 {
         self.touch();
         let existing = self.slot(target).cloned();
         let fits = |s: &Option<ItemStack>| {
             s.as_ref().is_some_and(|s| {
                 &*s.item == item
-                    && (viewer || usable_for_crafting(s))
+                    && (viewer || usable_for_crafting(items, s))
                     && existing
                         .as_ref()
                         .is_none_or(|e| e.same_item_same_components(s))
@@ -667,11 +736,15 @@ impl Menu {
 
     /// `Inventory.placeItemBackInInventory`.
     pub(super) fn place_back(&mut self, env: &Env, stack: &mut ItemStack) {
+        self.place_back_except(env, stack, None);
+    }
+
+    fn place_back_except(&mut self, env: &Env, stack: &mut ItemStack, locked: Option<usize>) {
         self.touch();
         while stack.count > 0 {
-            let slot = self
-                .slot_with_space(env, stack)
-                .or_else(|| (0..36).find(|&i| self.state.containers[PLAYER][i].is_none()));
+            let slot = self.slot_with_space(env, stack).or_else(|| {
+                (0..36).find(|&i| Some(i) != locked && self.state.containers[PLAYER][i].is_none())
+            });
             let Some(slot) = slot else {
                 let dropped = std::mem::replace(
                     stack,
@@ -706,7 +779,7 @@ impl Menu {
         if stack.count == 0 {
             return;
         }
-        if Self::damageable(env, stack) && stack.damage > 0 {
+        if Self::damaged(env, stack) {
             self.state.containers[PLAYER][slot] = Some(stack.clone());
             stack.count = 0;
             return;
@@ -834,17 +907,142 @@ mod tests {
     }
     #[test]
     fn damaged_or_named_stacks_are_not_counted() {
+        // A catalog with a damageable sword and a plain stick, so damaged is
+        // read from each stack's own components, as vanilla's isDamaged does.
+        let root =
+            std::env::temp_dir().join(format!("horizon-place-usable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("items.json"),
+            r#"{"minecraft:stick":{},"minecraft:iron_sword":{"minecraft:max_damage":250}}"#,
+        )
+        .unwrap();
+        let items = Items::catalog(
+            &root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
         let mut named = ItemStack::new("minecraft:stick", 4);
         named.data_mut().custom_name = Some(horizon_core::nbt::Tag::String("x".into()));
         let mut damaged = ItemStack::new("minecraft:iron_sword", 1);
         damaged.damage = 3;
+        // Carrying damage but not damaged on its own components (patched
+        // unbreakable): still usable for crafting, unlike the damaged sword.
+        let mut unbreakable = ItemStack::new("minecraft:iron_sword", 1);
+        unbreakable.damage = 3;
+        unbreakable.data_mut().set_other(
+            "minecraft:unbreakable",
+            Some(horizon_core::nbt::Tag::Compound(Default::default())),
+        );
         let mut s = Stacked::default();
-        for stack in [&named, &damaged, &ItemStack::new("minecraft:stick", 2)] {
-            s.account_simple(stack, 64);
+        for stack in [
+            &named,
+            &damaged,
+            &unbreakable,
+            &ItemStack::new("minecraft:stick", 2),
+        ] {
+            s.account_simple(&items, stack, 64);
         }
-        assert_eq!(s.keys().len(), 1);
+        assert_eq!(s.keys().len(), 2);
+        assert!(s.can_craft(&[&ing(&["minecraft:iron_sword"])]));
         assert!(s.can_craft(&[&ing(&["minecraft:stick"]), &ing(&["minecraft:stick"])]));
         assert!(!s.can_craft(&[&ing(&["minecraft:stick"]); 3]));
+    }
+    #[test]
+    fn craftability_scan_with_reused_scratch_matches_reference_path() {
+        let planks = ing(&[
+            "minecraft:oak_planks",
+            "minecraft:spruce_planks",
+            "minecraft:birch_planks",
+            "minecraft:jungle_planks",
+            "minecraft:acacia_planks",
+            "minecraft:dark_oak_planks",
+        ]);
+        let stick = ing(&["minecraft:stick"]);
+        let bone = ing(&["minecraft:bone"]);
+        let stick_or_bone = ing(&["minecraft:stick", "minecraft:bone"]);
+        let bone_or_flint = ing(&["minecraft:bone", "minecraft:flint"]);
+        let diamond = ing(&["minecraft:diamond"]);
+        let impossible = ing(&[]);
+
+        let recipes: Vec<Vec<Ingredient>> = vec![
+            vec![],
+            vec![stick.clone()],
+            vec![planks.clone()],
+            vec![diamond.clone()],
+            vec![impossible.clone()],
+            // Early-rejected: first matches, second missing.
+            vec![stick.clone(), diamond.clone()],
+            // Early-rejected: second matches, first impossible.
+            vec![impossible.clone(), planks.clone()],
+            // Overlapping/shared ingredients requiring augmenting-path reassignment.
+            vec![stick_or_bone.clone(), stick.clone()],
+            vec![stick_or_bone.clone(), bone_or_flint.clone(), stick.clone()],
+            vec![
+                stick_or_bone.clone(),
+                bone_or_flint.clone(),
+                stick.clone(),
+                bone.clone(),
+            ],
+            // Multi-slot craftable / uncraftable shared pool.
+            vec![
+                planks.clone(),
+                planks.clone(),
+                planks.clone(),
+                planks.clone(),
+            ],
+            vec![
+                planks.clone(),
+                planks.clone(),
+                planks.clone(),
+                planks.clone(),
+                planks.clone(),
+            ],
+            // Mixed multi-slot recipe combining distinct and shared ingredients.
+            vec![planks.clone(), planks.clone(), stick.clone(), bone.clone()],
+        ];
+
+        let mut reordered = have(&[
+            ("minecraft:stick", 1),
+            ("minecraft:bone", 1),
+            ("minecraft:flint", 1),
+            ("minecraft:oak_planks", 2),
+            ("minecraft:birch_planks", 2),
+        ]);
+        reordered.set_order(&[
+            "minecraft:birch_planks".to_owned(),
+            "minecraft:bone".to_owned(),
+        ]);
+
+        let stocks = vec![
+            have(&[]),
+            have(&[("minecraft:stick", 1)]),
+            have(&[("minecraft:oak_planks", 0), ("minecraft:stick", 2)]),
+            have(&[("minecraft:stick", 1), ("minecraft:bone", 1)]),
+            have(&[
+                ("minecraft:stick", 1),
+                ("minecraft:bone", 1),
+                ("minecraft:flint", 1),
+                ("minecraft:oak_planks", 2),
+                ("minecraft:birch_planks", 2),
+            ]),
+            reordered,
+        ];
+
+        let mut scratch = CraftScratch::default();
+        for stock in &stocks {
+            let expected_amounts = stock.amounts.clone();
+            // Forward scan, then reverse scan with the same scratch to catch any state leak.
+            for recipe in recipes.iter().chain(recipes.iter().rev()) {
+                let reference = stock.clone().try_pick(recipe, 1, None);
+                assert_eq!(stock.can_craft_with(recipe, &mut scratch), reference);
+                assert_eq!(stock.can_craft(recipe), reference);
+            }
+            assert_eq!(stock.amounts, expected_amounts);
+        }
     }
 }
 
@@ -852,13 +1050,30 @@ mod tests {
 mod container_limit_tests {
     #[test]
     fn recipe_placement_stops_at_the_container_override() {
+        let root = std::env::temp_dir().join(format!("horizon-place-grid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("items.json"), r#"{"minecraft:stick":{}}"#).unwrap();
+        let items = crate::items::Items::catalog(
+            &root,
+            &horizon_world::loot::PackOverlay::NONE,
+            &horizon_world::item_defaults::read(&root).unwrap(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
         let mut menu = super::Menu::new(super::Kind::Furnace("smelting"));
         menu.set_container_limits(vec![Some(10); 3]);
         menu.containers[super::PLAYER][0] =
             Some(crate::items::ItemStack::new("minecraft:stick", 20));
-        assert_eq!(menu.move_item_to_grid(0, "minecraft:stick", 20, false), 10);
+        assert_eq!(
+            menu.move_item_to_grid(&items, 0, "minecraft:stick", 20, false),
+            10
+        );
         assert_eq!(menu.slot(0).unwrap().count, 10);
-        assert_eq!(menu.move_item_to_grid(0, "minecraft:stick", 10, false), -1);
+        assert_eq!(
+            menu.move_item_to_grid(&items, 0, "minecraft:stick", 10, false),
+            -1
+        );
         assert_eq!(
             menu.containers[super::PLAYER][0].as_ref().unwrap().count,
             10

@@ -37,9 +37,53 @@ pub(super) fn clientbound(
     Ok(Some(w.data))
 }
 
+/// `1.21.2/1.21.3 to 1.21.4`: a salmon's size was its name until 1.21.4 made it an int.
+pub(super) fn entity_data(session: &Session, data: &mut play::SetEntityData) {
+    use crate::adapter::pinned_ids::entity_type as entity;
+    use crate::entity_data::{Value, serializer};
+    let Some(kind) = session.kinds.lock().unwrap().get(&data.id).copied() else {
+        return;
+    };
+    if kind != entity::SALMON {
+        return;
+    }
+    for (index, ser, value) in &mut data.values {
+        if *index == 17
+            && let Value::String(size) = value
+        {
+            *ser = serializer::INT;
+            *value = Value::Int(match size.as_str() {
+                "small" => 0,
+                "large" => 2,
+                _ => 1,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_salmons_string_size_becomes_its_int() {
+        use crate::adapter::pinned_ids::entity_type as entity;
+        use crate::entity_data::{Value, serializer};
+        let session = Session::new(ServerVersion::V1_21_3);
+        session.kinds.lock().unwrap().insert(42, entity::SALMON);
+        for (size, expected) in [("small", 0), ("medium", 1), ("large", 2)] {
+            let mut p = play::SetEntityData {
+                id: 42,
+                values: vec![(17, serializer::STRING, Value::String(size.into()))],
+            };
+            entity_data(&session, &mut p);
+            assert_eq!(
+                p.values,
+                [(17, serializer::INT, Value::Int(expected))],
+                "{size}"
+            );
+        }
+    }
 
     #[test]
     fn legacy_particle_flags_survive_the_whole_pipeline_with_registry_ids() {
@@ -78,7 +122,7 @@ mod tests {
         assert_eq!(p.particle.id, 1);
         assert_eq!(
             p.particle.data,
-            Some(crate::entity_data::ParticleData::State(9983))
+            Some(crate::entity_data::ParticleData::State(10396))
         );
     }
 
@@ -97,7 +141,7 @@ mod tests {
             let _up = ids::renumbering(ids, Way::Up);
             crate::entity_data::Particle::read(&mut r).unwrap()
         };
-        assert_eq!(particle.id, 59);
+        assert_eq!(particle.id, 60);
         assert_eq!(
             particle.data,
             Some(crate::entity_data::ParticleData::Trail(

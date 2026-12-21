@@ -92,6 +92,7 @@ impl Game<'_> {
                 except,
                 entity: None,
             },
+            None,
         )
     }
     /// `Entity.gameEvent(event)`: game event `event` (`minecraft:step`...)
@@ -135,9 +136,7 @@ impl Game<'_> {
         if !self.native_entity_here(entity) {
             return false;
         }
-        let Ok(entity_id) = i32::try_from(entity.id()) else {
-            return false;
-        };
+        let entity_id = super::entity_id_to_wire(entity.id());
         self.emit_level_effect(
             super::native_level_effects::PendingLevelEffect::EntityEvent {
                 entity_id,
@@ -258,7 +257,7 @@ mod tests {
             );
             game.audio.capture = Some(Vec::new());
             assert!(game.entity_broadcast_event(cow, 3));
-            assert_eq!(game.lan_entity_events, [(10, 3)]);
+            assert_eq!(game.queued_entity_packets(), [(10, 3)]);
             let stale = EntityRef::new(WorldEpoch::new(cow.epoch().get() + 1), 10);
             assert!(!game.entity_broadcast_event(stale, 3));
             assert!(!game.entity_game_event(stale, "minecraft:step"));

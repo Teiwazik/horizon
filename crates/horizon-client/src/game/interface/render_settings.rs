@@ -82,11 +82,11 @@ impl Game<'_> {
         }
         let (path, outcome) = shader_packs::pick_key(picked, || {
             let path = self.native_shaders.resolve_path(
-                &Self::shader_packs_dir(),
+                Self::shader_packs_dir,
                 picked,
                 shader_packs::dev_pack().is_some(),
             );
-            let available = path.exists()
+            let available = self.native_shaders.resolved_exists()
                 && path.file_name().is_none_or(|f| {
                     !shader_packs::active_pack(&f.to_string_lossy(), &self.settings.mods).is_empty()
                 });
@@ -150,8 +150,7 @@ impl Game<'_> {
         let mut world_kept = false;
         if let Some(old) = &mut self.renderer {
             renderer.resize(old.config.width, old.config.height);
-            renderer.screenshot = old.screenshot.take();
-            renderer.screenshot_result = old.screenshot_result.take();
+            renderer.adopt_screenshot_work(old);
             world_kept = renderer.take_world(old);
         }
         self.adopt(renderer, world_kept);
@@ -165,12 +164,17 @@ impl Game<'_> {
     pub(super) fn apply_settings(&mut self) {
         self.bind_mod_mappings();
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
-        let abilities = self.chat_abilities();
-        self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
+        self.refresh_chat_abilities();
         let old_radius = self.streaming.radius;
         // The streaming sweep and LOD plan resize their views around resident terrain.
-        self.streaming.radius =
-            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance));
+        // An empty dedicated-server level keeps no circle around `(0, 0)` (vanilla has
+        // no spawn ticket): opening a parked portal dimension must not start generating
+        // `render_distance` around `(0, 0)`.
+        self.streaming.radius = if self.is_dedicated_server() {
+            self.dedicated_streaming_radius()
+        } else {
+            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance))
+        };
         // Measured on the effective radius, not on the setting: a server's view distance can cap
         // it, and then lowering the setting changes nothing that is resident (#19332).
         let render_distance_changed = old_radius != self.streaming.radius;
@@ -210,7 +214,21 @@ impl Game<'_> {
             self.release_last_unload = None;
             horizon_threads::release_everywhere();
         }
+        // A LOD distance that went down frees the peak far view's tiles the
+        // same way: arm the settled release (`update_world` records the tile
+        // removals as its unloads, #19332).
+        let far = self.far_terrain_choice().0;
+        if track_far_distance_shrink(
+            &mut self.applied_far_distance,
+            far,
+            &mut self.release_when_settled,
+            &mut self.release_last_unload,
+        ) {
+            horizon_threads::release_everywhere();
+        }
         self.audio.master = self.settings.master_volume;
+        self.audio
+            .set_directional_audio(self.settings.directional_audio());
         if self.settings.sound_device != self.audio.device() {
             let _ = self.audio.set_device(&self.settings.sound_device);
         }
@@ -294,9 +312,8 @@ impl Game<'_> {
         self.trim_slots.forget();
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         self.kept_block_entities.get_mut().clear();
-        // Mods' dynamic textures keep their names: only their pixels go up again.
-        self.dynamic_textures.forget_uploads();
         horizon_client::title_edition::reset_live_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
@@ -340,6 +357,8 @@ impl Game<'_> {
         }
         // And has no wall for the world border.
         self.border_renderer.invalidate();
+        self.dynamic_textures
+            .set_max_side(renderer.max_texture_side());
         self.renderer = Some(renderer);
         self.forget_atlas_slots();
         if !world_kept {
@@ -376,9 +395,30 @@ fn effective_render_distance(option: i32, server: i32) -> i32 {
     }
 }
 
+/// Tracks `applied_far_distance` across `apply_settings` calls and arms the
+/// settled memory release when far distance decreases (#19332). Returns
+/// `true` when the decrease armed a fresh release.
+fn track_far_distance_shrink(
+    applied_far_distance: &mut u32,
+    far: u32,
+    release_when_settled: &mut bool,
+    release_last_unload: &mut Option<std::time::Instant>,
+) -> bool {
+    let shrank = far < *applied_far_distance;
+    if shrank {
+        *release_when_settled = true;
+        // Armed afresh, as a render distance shrink is: a timestamp left from an
+        // unfinished cycle would let the release run before the tile removals.
+        *release_last_unload = None;
+    }
+    *applied_far_distance = far;
+    shrank
+}
+
 #[cfg(test)]
 mod tests {
-    use super::FrameAttempt;
+    use super::{FrameAttempt, track_far_distance_shrink};
+    use std::time::Instant;
 
     /// The server's view distance caps the option, and only a reported one
     /// does (`Options.getEffectiveRenderDistance`).
@@ -413,5 +453,60 @@ mod tests {
             }
         }
         assert_eq!(rebuilds, 6);
+    }
+
+    /// A far-distance decrease arms the settled release and clears any stale
+    /// unload timestamp from an unfinished cycle; increasing or keeping the
+    /// same distance only updates `applied_far_distance` (#19332).
+    #[test]
+    fn far_distance_decrease_arms_settled_release_and_clears_stale_timestamp() {
+        let stale = Instant::now();
+        let mut applied_far = 0;
+        let mut release_when_settled = false;
+        let mut release_last_unload = Some(stale);
+
+        // Growing from 0 -> 128 does not arm or touch an existing timestamp.
+        assert!(!track_far_distance_shrink(
+            &mut applied_far,
+            128,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 128);
+        assert!(!release_when_settled);
+        assert_eq!(release_last_unload, Some(stale));
+
+        // Same distance is a no-op.
+        assert!(!track_far_distance_shrink(
+            &mut applied_far,
+            128,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert!(!release_when_settled);
+        assert_eq!(release_last_unload, Some(stale));
+
+        // Shrinking 128 -> 32 arms afresh and clears the stale timestamp.
+        assert!(track_far_distance_shrink(
+            &mut applied_far,
+            32,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 32);
+        assert!(release_when_settled);
+        assert_eq!(release_last_unload, None);
+
+        // Turning far terrain off (32 -> 0) also arms afresh and clears a timestamp.
+        release_last_unload = Some(stale);
+        assert!(track_far_distance_shrink(
+            &mut applied_far,
+            0,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 0);
+        assert!(release_when_settled);
+        assert_eq!(release_last_unload, None);
     }
 }

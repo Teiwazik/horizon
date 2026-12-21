@@ -4,7 +4,10 @@ use horizon_client_lib::{
     assets::{Assets, Properties},
     biome::Biomes,
     block_entities::BlockEntities,
-    chunk::{BIOME_STRATEGY, Chunk, ChunkExtras, LevelShape, Light, SavedProto},
+    chunk::{
+        BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ChunkExtras, LevelShape, Light, NibbleRows,
+        SavedProto,
+    },
     containers::BlockEntity,
     items::ItemStack,
     save::{self, BackendChunk, BackendContext, SaveTables},
@@ -26,6 +29,7 @@ use std::{
 };
 
 mod delta;
+mod remap;
 
 fn assets(extra: &str) -> Assets {
     let facts = format!(
@@ -154,14 +158,17 @@ fn native_round_trip_keeps_vanilla_export() {
             let section = Arc::make_mut(&mut chunk.sections[4]);
             section.blocks =
                 horizon_core::paletted::PalettedContainer::new(section.blocks.strategy(), 1);
-            section
-                .biomes
-                .set(63, u32::from(context().biomes.id("minecraft:plains")));
+            let plains = u32::from(context().biomes.id("minecraft:plains"));
+            let desert = u32::from(context().biomes.id("minecraft:desert"));
+            section.biomes = PalettedContainer::new(BLOCK_BIOME_STRATEGY, plains);
+            section.biomes.set(4095, desert);
             Arc::make_mut(&mut chunk.sections[0]).light = Light::Uniform(0x4a);
-            Arc::make_mut(&mut chunk.sections[1]).light = Light::Sky(Box::new([0x39; 2048]), 6);
-            Arc::make_mut(&mut chunk.sections[2]).light = Light::Block(Box::new([0xb4; 2048]), 8);
+            Arc::make_mut(&mut chunk.sections[1]).light =
+                Light::Sky(NibbleRows::from_layer(&[0x39; 2048]), 6);
+            Arc::make_mut(&mut chunk.sections[2]).light =
+                Light::Block(NibbleRows::from_layer(&[0xb4; 2048]), 8);
             Arc::make_mut(&mut chunk.sections[top]).light =
-                Light::Full(Box::new(std::array::from_fn(|index| index as u8)));
+                Light::full(&std::array::from_fn(|index| index as u8));
             let encoded = writer.encode_chunk(&chunk, None, &context()).unwrap();
             assert_eq!(encoded[0], format);
             let rest = read_tag(&encoded).unwrap();
@@ -170,6 +177,8 @@ fn native_round_trip_keeps_vanilla_export() {
                 assert!(rest.tag.get(field).is_none(), "unexpected {field}");
             }
             let decoded = full(&reader, &encoded);
+            assert_eq!(decoded.sections[4].biomes.get(4094), plains);
+            assert_eq!(decoded.sections[4].biomes.get(4095), desert);
             assert_eq!(decoded.light_loaded, lit);
             if lit {
                 for (before, after) in chunk.sections.iter().zip(&decoded.sections) {
@@ -243,6 +252,8 @@ fn proto_nbt_round_trips() {
             decorated: true,
             block_entities: Vec::new(),
             entities: Vec::new(),
+            noise_biomes: None,
+            retrogen: None,
         },
         ctx.registry,
         ctx.biomes,
@@ -612,18 +623,83 @@ fn ticks_outside_the_chunk_are_dropped() {
     assert_eq!(nbt_bytes(&export(&full(&codec, &record))), expected);
 }
 
-#[test]
-fn rest_nbt_that_is_not_a_full_chunk_rejected() {
-    let codec = ChunkCodec::new(Codec::None);
+fn record_with_rest_status(codec: &ChunkCodec, status: Tag) -> Vec<u8> {
+    record_with_rest_field(codec, "status", status)
+}
+
+fn record_with_rest_field(codec: &ChunkCodec, name: &str, value: Tag) -> Vec<u8> {
     let record = codec.encode_chunk(&empty(), None, &context()).unwrap();
     let mut rest = read_tag(&record).unwrap();
     let old = nbt_bytes(&rest);
     let start = record.len() - 8 - old.len();
     assert_eq!(&record[start..record.len() - 8], old);
-    *rest.tag.get_mut("Status").unwrap() = Tag::String("minecraft:features".into());
+    let Tag::Compound(fields) = &mut rest.tag else {
+        panic!("expected compound rest data");
+    };
+    fields.insert(name.into(), value);
     let new = nbt_bytes(&rest);
     let mut damaged = record[..start - 4].to_vec();
     damaged.extend((new.len() as u32).to_le_bytes());
     damaged.extend(new);
-    assert_error(&codec, &with_checksum(damaged), "not a full chunk");
+    with_checksum(damaged)
+}
+
+#[test]
+fn strict_decode_refuses_inline_entities_in_native_rest() {
+    let codec = ChunkCodec::new(Codec::None);
+    let record = record_with_rest_field(
+        &codec,
+        "entities",
+        Tag::List(vec![Tag::compound([(
+            "id",
+            Tag::String("minecraft:pig".into()),
+        )])]),
+    );
+    let error = codec
+        .decode_with_delta_strict(&record, None, &context())
+        .err()
+        .expect("strict export would discard inline entities");
+    assert!(error.to_string().contains("legacy inline entities"));
+    let empty = record_with_rest_field(&codec, "entities", Tag::List(vec![]));
+    assert!(
+        codec
+            .decode_with_delta_strict(&empty, None, &context())
+            .is_ok()
+    );
+}
+
+#[test]
+fn strict_decode_refuses_non_integer_last_update() {
+    let codec = ChunkCodec::new(Codec::None);
+    let bad = record_with_rest_field(&codec, "LastUpdate", Tag::String("bad".into()));
+    let error = codec
+        .decode_with_delta_strict(&bad, None, &context())
+        .err()
+        .expect("strict decode should reject non-integer LastUpdate");
+    assert!(error.to_string().contains("LastUpdate"), "{error}");
+    let good = record_with_rest_field(&codec, "LastUpdate", Tag::Long(42));
+    assert!(
+        codec
+            .decode_with_delta_strict(&good, None, &context())
+            .is_ok()
+    );
+}
+
+#[test]
+fn rest_nbt_that_is_not_a_full_chunk_rejected() {
+    let codec = ChunkCodec::new(Codec::None);
+    let record = record_with_rest_status(&codec, Tag::String("minecraft:features".into()));
+    assert_error(&codec, &record, "not a full chunk");
+}
+
+#[test]
+fn strict_decode_rejects_non_string_rest_status() {
+    let codec = ChunkCodec::new(Codec::None);
+    let record = record_with_rest_status(&codec, Tag::Int(1));
+    let error = codec
+        .decode_with_delta_strict(&record, None, &context())
+        .err()
+        .expect("strict decoding should reject a numeric Status");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("Status must be a string"));
 }

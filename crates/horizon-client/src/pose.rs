@@ -170,9 +170,12 @@ impl PlayerMotion {
             }
         }
     }
+    /// `LivingEntity.getDimensions(pose)`, the box `Player.canPlayerFitWithinBlocksAndEntitiesWhen`
+    /// tests: the pose's vanilla box at the scale. That method is final, so an `entity_size`
+    /// answer (`EntityEvent.Size`, fired only by `refreshDimensions`) never reaches a pose-fit
+    /// test; it sizes the body the pose then takes (`refresh_dimensions`).
     pub fn dimensions_for_pose(&mut self, pose: Pose) -> Result<Dimensions> {
-        let scale = self.attribute("minecraft:scale")? as f32;
-        Ok(effective_dimensions(pose, scale, self.size_answer))
+        Ok(pose.dimensions(self.attribute("minecraft:scale")? as f32))
     }
     pub fn refresh_dimensions(&mut self) -> Result<()> {
         self.scale = self.attribute("minecraft:scale")? as f32;
@@ -184,6 +187,16 @@ impl PlayerMotion {
             self.pose = pose;
             self.refresh_dimensions()?;
         }
+        Ok(())
+    }
+    /// Sets `pose` and `held_pose` atomically, verifying that dimensions can be
+    /// refreshed (i.e. `minecraft:scale` is present) before mutating either field.
+    pub fn set_held_pose(&mut self, pose: Pose, hold: bool) -> Result<()> {
+        let scale = self.attribute("minecraft:scale")? as f32;
+        self.scale = scale;
+        self.pose = pose;
+        self.dimensions = effective_dimensions(pose, scale, self.size_answer);
+        self.held_pose = hold;
         Ok(())
     }
     /// `LivingEntity.startSleeping` and `stopSleeping` set the pose at once
@@ -250,6 +263,9 @@ impl MotionWorld<'_, '_, '_> {
     /// Dry Player.updatePlayerPose after movement: crawl when neither standing
     /// nor crouching fits; leave the current pose if even crawling cannot fit.
     pub fn update_player_pose(&mut self) -> Result<()> {
+        if self.player.held_pose {
+            return Ok(());
+        }
         // Player.getDesiredPose: sleeping, swimming, gliding, Riptide's spin.
         let desired = if self.player.sleeping {
             Pose::Sleeping
@@ -277,13 +293,18 @@ impl MotionWorld<'_, '_, '_> {
         if !self.can_fit_pose(Pose::Swimming)? {
             return Ok(());
         }
-        let pose = if self.player.spectator || self.can_fit_pose(desired)? {
-            desired
-        } else if self.can_fit_pose(Pose::Crouching)? {
-            Pose::Crouching
-        } else {
-            Pose::Swimming
-        };
+        // `Player.updatePlayerPose`: a passenger takes the desired pose
+        // without the desired-fit check below (a spectator does too), but
+        // only past this swimming-fit guard, which returns early for
+        // passengers as well.
+        let pose =
+            if self.player.spectator || self.player.is_passenger || self.can_fit_pose(desired)? {
+                desired
+            } else if self.can_fit_pose(Pose::Crouching)? {
+                Pose::Crouching
+            } else {
+                Pose::Swimming
+            };
         self.player.set_pose(pose)
     }
     /// The end of a server's copy of a player's tick (`ServerPlayer.doTick`
@@ -297,8 +318,8 @@ impl MotionWorld<'_, '_, '_> {
         self.player.refresh_attributes()?;
         self.update_player_pose()
     }
-    /// The pose part of `Player.tick` for a passenger (`Entity.rideTick` runs
-    /// `tick`, not the travel): `Entity.updateSwimming` stops a swim, since it
+    /// The pose part of `Player.tick` for a passenger:
+    /// `Entity.updateSwimming` stops a swim, since it
     /// needs `!isPassenger()`, and `updatePlayerPose` follows. A player who
     /// boards a boat while swimming sits up instead of lying under it (#3308).
     /// The server's `LivingEntity.updateFallFlying` ends a glide the same way
@@ -311,19 +332,28 @@ impl MotionWorld<'_, '_, '_> {
     pub fn passenger_pose_tick(&mut self) -> Result<()> {
         self.player.fluids.was_eye_in_water = self.player.is_eye_in_fluid(crate::motion::WATER);
         self.update_fluids()?;
-        // Player.tick: a passenger is never on the ground (setOnGround(false)
-        // clears the supporting block too), so its look packets say so.
+        // Player.tick: clear the ground and support before passenger travel.
         self.player.ground.on_ground = false;
         self.player.ground.on_ground_no_blocks = false;
         self.player.ground.supporting_block = None;
         self.player.swimming = false;
         self.player.fall_flying = false;
         self.player.fall_fly_ticks = 0;
-        self.update_player_pose()?;
-        // A cushion's seat puts the feet in the support block, so neither
-        // standing nor crawling fits and `updatePlayerPose` keeps the old
-        // pose. A prior swim would stick (#4509); sit up like a boat rider.
-        if self.player.pose == Pose::Swimming && !self.player.sleeping {
+        // This tick is a passenger's even where the body does not carry the
+        // flag (the window's own rider), so `updatePlayerPose` takes the
+        // passenger branch: the desired pose without the desired-fit check,
+        // past vanilla's swimming-fit guard as a true passenger's does.
+        let was_passenger = self.player.is_passenger;
+        self.player.is_passenger = true;
+        let posed = self.update_player_pose();
+        self.player.is_passenger = was_passenger;
+        posed?;
+        // A cushion seat puts the feet in the support block, so even the
+        // swimming pose cannot fit and the guard above leaves a prior swim
+        // in place; the seat rider sits up anyway (#4509). Real cushion
+        // riders are true passengers (`is_passenger` set by the guest turn
+        // or `begin_passenger_tick`), so this must not skip them.
+        if !self.player.held_pose && self.player.pose == Pose::Swimming && !self.player.sleeping {
             self.player.set_pose(Pose::Standing)?;
         }
         Ok(())

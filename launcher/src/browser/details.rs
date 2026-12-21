@@ -71,7 +71,7 @@ impl Environment {
 }
 
 /// A search's filters. Empty: the browser's defaults (what runs in Horizon).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Filters {
     /// Every one of these categories (`decoration`, `worldgen`...).
     pub categories: Vec<String>,
@@ -84,9 +84,22 @@ pub struct Filters {
     pub environment: Option<Environment>,
     /// None: by relevance with search text, else by downloads.
     pub sort: Option<Sort>,
-    /// Only what works on the selected instance: Horizon's registry leaves out the native mods
-    /// with no version that builds on it.
+    /// Match the selected instance's native build and supported shader APIs.
     pub works_on: bool,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            categories: Vec::new(),
+            tags: Vec::new(),
+            loader: None,
+            game_version: None,
+            environment: None,
+            sort: None,
+            works_on: true,
+        }
+    }
 }
 
 impl Filters {
@@ -186,6 +199,33 @@ pub struct GitHub {
     pub stars: u64,
 }
 
+/// How a project relates to another project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DependencyKind {
+    Required,
+    Optional,
+    Incompatible,
+}
+
+impl DependencyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => crate::i18n::tr("Required"),
+            Self::Optional => crate::i18n::tr("Optional"),
+            Self::Incompatible => crate::i18n::tr("Incompatible"),
+        }
+    }
+}
+
+/// A dependency declared by a project or version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub id: String,
+    pub name: Option<String>,
+    pub kind: DependencyKind,
+    pub version_req: Option<String>,
+}
+
 /// A project's page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
@@ -204,6 +244,7 @@ pub struct Details {
     /// `required`, `optional`, `unsupported` or `unknown`.
     pub client_side: String,
     pub server_side: String,
+    pub dependencies: Vec<Dependency>,
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -288,6 +329,7 @@ pub fn modrinth_details(project: &Value, members: &Value) -> Details {
         client_side: text(&project["client_side"]),
         server_side: text(&project["server_side"]),
         github: None,
+        dependencies: Vec::new(),
     }
 }
 

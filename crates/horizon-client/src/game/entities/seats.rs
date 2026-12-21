@@ -63,19 +63,26 @@ impl Game<'_> {
     /// The armor stand or kept entity `id` as a vehicle, if it is one.
     pub(super) fn seat(&self, id: u32) -> Option<Seat> {
         if let Some(a) = self.armor_stands.iter().find(|a| a.id == id) {
-            // ArmorStand: sized(0.5F, 1.975F), half that when small, nothing as a
-            // marker; the passenger point is the float height widened to double.
-            let (height, width) = if a.marker {
-                (0.0, 0.0)
-            } else if a.small {
-                (f64::from(0.9875_f32), 0.25)
-            } else {
-                (f64::from(1.975_f32), 0.5)
-            };
+            let (height, width) =
+                horizon_gameplay::seats::armor_stand_dimensions(a.marker, a.small);
             return Some(Seat {
                 position: a.position,
                 height,
                 width,
+            });
+        }
+        if let Some(row) = self.resident_entities.general.rows.iter().find(|row| {
+            row.id == id
+                && !self
+                    .persist
+                    .removals
+                    .contains(&super::commands::Target::General(id))
+        }) {
+            let (width, height) = row.effective_dimensions();
+            return Some(Seat {
+                position: row.position,
+                height,
+                width: width as f32,
             });
         }
         let o = self.others.iter().find(|o| o.id == id)?;

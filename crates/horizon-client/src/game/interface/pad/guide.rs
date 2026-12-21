@@ -7,7 +7,7 @@ use horizon_client::actions::Action;
 use horizon_client::{
     first_person::Hand,
     gamepad::{GuideDetail, Rect},
-    gameplay_guide::{self, Active, Facts, MenuFacts, Row, Target, Under, Verb},
+    gameplay_guide::{self, Active, Facts, InteractionView, MenuFacts, Row, Target, Under, Verb},
     hud::HudBatch,
     hud_kit::hint::{self, HintRow, Look, Side},
     hud_kit::plate::Plate,
@@ -87,11 +87,10 @@ impl Game<'_> {
                 facts
             }
         };
-        let guide = gameplay_guide::resolve(&facts, &self.settings.controller)
-            .at_detail(self.settings.controller.guide_detail);
+        let view = InteractionView::play(facts, &self.settings.controller);
         let mut taken = Self::guide_taken(batch, from);
         // The right column first: the left has the rows it can better do without.
-        self.draw_guide_columns(batch, false, &guide, &mut taken);
+        self.draw_guide_columns(batch, false, &view, &mut taken);
     }
 
     /// Both columns, the right first. A row that would run into the other column or past the
@@ -101,14 +100,14 @@ impl Game<'_> {
         &mut self,
         batch: &mut HudBatch,
         up: bool,
-        guide: &gameplay_guide::Guide,
+        guide: &InteractionView,
         taken: &mut Vec<Rect>,
     ) {
         let view = batch.width;
         let right = gameplay_guide::row_room(view);
-        let widest = self.draw_guide_column(batch, false, up, &guide.right, taken, right);
+        let widest = self.draw_guide_column(batch, false, up, guide.rows(false), taken, right);
         let left = gameplay_guide::left_room(view, widest);
-        self.draw_guide_column(batch, true, up, &guide.left, taken, left);
+        self.draw_guide_column(batch, true, up, guide.rows(true), taken, left);
     }
 
     /// What's drawn since vertex `from`, minus what fills the view: what rows keep off.
@@ -151,13 +150,13 @@ impl Game<'_> {
             return;
         }
         let facts = self.pad_menu_guide_facts(batch);
-        let guide =
-            gameplay_guide::resolve_menu(&facts).at_detail(self.settings.controller.guide_detail);
+        let view = InteractionView::menu(&facts, &self.settings.controller);
         let mut taken = Self::guide_taken(batch, from);
-        self.draw_guide_columns(batch, true, &guide, &mut taken);
+        self.draw_guide_columns(batch, true, &view, &mut taken);
     }
 
     fn pad_menu_guide_facts(&mut self, batch: &HudBatch) -> MenuFacts {
+        let cursor = self.cursor.input();
         let creative = self.screen == Screen::Creative;
         // The creative grid's items aren't slots: there, only what the screen's buttons do.
         let under = if creative || self.spectator() {
@@ -169,7 +168,7 @@ impl Game<'_> {
             }
         } else if self.recipe_book_under_pointer() {
             Under::Control
-        } else if let Some(slot) = self.slot_at(batch, self.cursor.0, self.cursor.1) {
+        } else if let Some(slot) = self.slot_at(batch, cursor.0, cursor.1) {
             let stack = self.slot_view(slot);
             let same = match (&stack, &self.carried) {
                 (Some(a), Some(b)) => a.same_item_same_components(b),
@@ -358,11 +357,20 @@ impl Game<'_> {
     /// `LivingEntity.isUsingItem`, by what letting go does.
     fn pad_guide_active(&self) -> Option<Active> {
         let (slot, _) = self.using?;
-        Some(match self.stack_in(slot).map(|s| &*s.item) {
-            Some("minecraft:bow") => Active::Shoot,
-            Some("minecraft:trident") => Active::Throw,
-            _ => Active::Stop,
-        })
+        let held = self.stack_in(slot);
+        Some(
+            if held.is_some_and(|s| {
+                self.items()
+                    .get(&s.item)
+                    .is_some_and(|i| i.is("minecraft:bow"))
+            }) {
+                Active::Shoot
+            } else if held.is_some_and(|s| &*s.item == "minecraft:trident") {
+                Active::Throw
+            } else {
+                Active::Stop
+            },
+        )
     }
 
     /// `Minecraft.hitResult` with what the buttons do to it, the block hit the held items may act
@@ -614,6 +622,11 @@ impl Game<'_> {
             }
         }
         // Tools and materials pass; what's left has an `Item.use` of its own.
+        // A content mod's bow shoots like one (`BowItem.use`).
+        if info.is("minecraft:bow") {
+            self.pad_guide_has_ammo(&stack.item)?;
+            return Some(Verb::Shoot);
+        }
         Some(match id.as_str() {
             "firework_rocket" if gliding => Verb::Boost,
             "carrot_on_a_stick" | "warped_fungus_on_a_stick" => {
@@ -628,22 +641,18 @@ impl Game<'_> {
                 }
                 Verb::Boost
             }
-            "bow" => {
-                self.pad_guide_has_ammo(&id)?;
-                Verb::Shoot
-            }
             "crossbow" => {
                 if stack.data().is_some_and(|d| !d.charged.is_empty()) {
                     Verb::Shoot
                 } else {
-                    self.pad_guide_has_ammo(&id)?;
+                    self.pad_guide_has_ammo("minecraft:crossbow")?;
                     Verb::Load
                 }
             }
             "trident" => {
                 // TridentItem.use: not about to break, and Riptide needs water or rain.
                 let riptide = stack.enchantment_level("minecraft:riptide") > 0;
-                if stack.damage >= self.trident_max_damage(&stack).saturating_sub(1)
+                if self.trident_next_damage_will_break(&stack)
                     || (riptide && !self.in_water_or_rain())
                 {
                     return None;
@@ -696,9 +705,9 @@ impl Game<'_> {
             return false;
         }
         let info = self.items().get(&carried.item);
-        if (500..504).contains(&slot) {
+        if (560..564).contains(&slot) {
             const ARMOR: [&str; 4] = ["head", "chest", "legs", "feet"];
-            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 500]));
+            return info.is_some_and(|i| i.equip_slot.as_deref() == Some(ARMOR[slot - 560]));
         }
         // A full stack of the same thing has no room, and a click does nothing.
         let max = info.map_or(64, |i| i.max_stack);
@@ -707,8 +716,7 @@ impl Game<'_> {
 
     /// `Player.getProjectile`, or a creative player's arrow.
     fn pad_guide_has_ammo(&self, weapon: &str) -> Option<()> {
-        let weapon = format!("minecraft:{weapon}");
-        (self.creative || self.projectile_slot(&weapon).is_some()).then_some(())
+        (self.creative || self.projectile_slot(weapon).is_some()).then_some(())
     }
 }
 
@@ -724,7 +732,6 @@ mod target_tests {
     fn primed_tnt_prompts_to_attack_without_an_entity_use() {
         with_client_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 3.5)).unwrap());
-            game.entity_reach = 3.0;
             game.yaw = 0.0;
             game.pitch = 0.0;
             game.add_primed_tnt(BlockPos::new(0, 65, 5), 0.0, 80, None, None);

@@ -5,7 +5,7 @@
 //! keeps for them (an armor stand's fire and invisibility, an item's fire),
 //! and `None` for the rest, as for a stale handle. Secondary use also reads
 //! the local client's live semantic sneak state; the other flags are server-only.
-//! Ticks lived (`Entity.tickCount`) are read for mobs, items, orbs and minecarts.
+//! Ticks lived (`Entity.tickCount`) are read for players, mobs, items, orbs and minecarts.
 use super::{Game, commands::Target};
 use horizon_client::mobs::{Mob, Species, sync};
 use horizon_client::motion::PlayerMotion;
@@ -53,6 +53,19 @@ fn player_pose(pose: Pose) -> &'static str {
         Pose::SpinAttack => "spin_attack",
         Pose::Sleeping => "sleeping",
     }
+}
+
+/// The player movement pose for one of the six avatar poses; `None` for mob-only poses.
+fn avatar_pose(pose: mod_api::Pose) -> Option<Pose> {
+    Some(match pose {
+        mod_api::Pose::Standing => Pose::Standing,
+        mod_api::Pose::Crouching => Pose::Crouching,
+        mod_api::Pose::Swimming => Pose::Swimming,
+        mod_api::Pose::FallFlying => Pose::FallFlying,
+        mod_api::Pose::SpinAttack => Pose::SpinAttack,
+        mod_api::Pose::Sleeping => Pose::Sleeping,
+        _ => return None,
+    })
 }
 
 /// What a handle names, as the flags read it.
@@ -108,15 +121,17 @@ impl Game<'_> {
     pub(super) fn entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
         Some(self.entity_pose(entity)? == "crouching")
     }
-    /// Whether the entity sprints (`Entity.isSprinting`): a player, or a
-    /// cat or ocelot dashing after its target (their shared sprinting flag);
-    /// false for the other kinds.
-    pub(super) fn entity_is_sprinting(&self, entity: EntityRef) -> Option<bool> {
-        Some(match self.native_own_state_body(entity)? {
-            Body::Player(p) => p.sprinting,
-            Body::Mob(m) => m.extra.sprinting,
-            _ => false,
-        })
+    /// Whether the entity sits, by its own vanilla test (`Mob::sitting`),
+    /// on either side. `None` for kinds without a sitting test (players
+    /// included) and for stale handles.
+    pub(super) fn entity_is_sitting(&self, entity: EntityRef) -> Option<bool> {
+        let Target::Mob(id) = self.native_entity_read_target(entity)? else {
+            return None;
+        };
+        self.mobs
+            .iter()
+            .find(|m| m.id == id && !m.removed)?
+            .sitting()
     }
     /// Whether the entity touched water at its last fluid update
     /// (`Entity.isInWater`): players and mobs.
@@ -442,22 +457,60 @@ impl Game<'_> {
         let target = self.native_entity_target(entity)?;
         Some(self.read_entity_base(target)?.state.no_gravity)
     }
-    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`).
+    /// Returns the entity's frozen ticks (`Entity.getTicksFrozen`): players and mobs;
+    /// `None` for other kinds or stale handles. On a client, reads the client's current
+    /// value for the local player and tracked mobs (as synced and, for the local player,
+    /// locally ticked between packets), which can lag or differ from the server's
+    /// authoritative count.
     pub(super) fn entity_ticks_frozen(&self, entity: EntityRef) -> Option<i32> {
-        match self.native_entity_body(entity)? {
+        match self.native_target_body(self.native_entity_read_target(entity)?)? {
             Body::Player(p) => Some(p.ticks_frozen),
             Body::Mob(m) => Some(m.ticks_frozen),
             _ => None,
         }
     }
-    /// Ticks the entity has lived (`Entity.tickCount`): mobs, item entities,
-    /// experience orbs and minecarts. Wraps as vanilla's `int` does.
+    /// Ticks the entity has lived (`Entity.tickCount`): on a server, mobs,
+    /// item entities, experience orbs, minecarts and general rows; on a
+    /// client, every entity of the level it shows (tracked remote entities
+    /// and the local player). Wraps as vanilla's `int` does.
     pub(super) fn entity_tick_count(&self, entity: EntityRef) -> Option<i32> {
+        if !self.is_logical_server() {
+            let remote = self.remote.as_ref().filter(|r| r.logged_in)?;
+            (self.native_lifecycle.epoch() == Some(entity.epoch())).then_some(())?;
+            let id = i32::try_from(entity.id()).ok()?;
+            if id == remote.entity_id {
+                return self.player.as_ref().map(|_| remote.own_tick_count);
+            }
+            return remote.entities.get(&id).map(|t| t.tick_count);
+        }
         Some(match self.native_entity_target(entity)? {
+            Target::Player => self.player.as_ref()?.health.tick_count,
+            Target::Guest(conn) => {
+                let guest = self.command_guest(conn)?;
+                // The next body's count, in `guest_body::initialize`'s order: the
+                // loaded body first, then a carried count overwriting it. A guest
+                // with none of these gets its fresh body's 0 (`new_body(false)`
+                // clears the carried count, so a respawned body starts at 0 too).
+                guest
+                    .motion
+                    .as_deref()
+                    .map(|m| m.health.tick_count)
+                    .or(guest.carried_ticks)
+                    .or_else(|| guest.loaded_body.map(|b| b.tick_count))
+                    .unwrap_or(0)
+            }
             Target::Mob(id) => self.mobs.iter().find(|m| m.id == id)?.age as i32,
             Target::Item(id) => self.dropped.iter().find(|i| i.id == id)?.ticks as i32,
             Target::Orb(id) => self.orbs.iter().find(|o| o.id == id)?.ticks as i32,
             Target::Cart(id) => self.carts.iter().find(|c| c.id == id)?.tick_count,
+            Target::General(id) => {
+                self.resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)?
+                    .age as i32
+            }
             _ => return None,
         })
     }
@@ -494,6 +547,7 @@ impl Game<'_> {
                 mob.extra.flag = true;
                 horizon_client::mobs::hostile::creeper_tick(mob, &mut events);
                 self.mobs.retain(|m| m.id != id);
+                self.last_hurt_by_player.remove(&id);
                 self.handle_mob_events(events).is_ok()
             }
             _ => false,
@@ -514,12 +568,73 @@ impl Game<'_> {
             true
         })
     }
+    /// Sets a declared general entity's bounding box dimensions (`width` and `height`, in blocks).
+    pub(super) fn entity_set_dimensions(
+        &mut self,
+        entity: EntityRef,
+        width: f64,
+        height: f64,
+    ) -> bool {
+        if !width.is_finite() || !height.is_finite() || width < 0.0 || height < 0.0 {
+            return false;
+        }
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.dimensions_override = Some((width, height));
+                true
+            })
+    }
+
+    /// Sets or clears a declared general entity's render culling box (relative to its position).
+    pub(super) fn entity_set_render_bounding_box(
+        &mut self,
+        entity: EntityRef,
+        bounds: Option<[[f64; 3]; 2]>,
+    ) -> bool {
+        if let Some([min, max]) = bounds {
+            for axis in 0..3 {
+                if min[axis].is_nan() || max[axis].is_nan() || min[axis] > max[axis] {
+                    return false;
+                }
+            }
+        }
+        let Some(Target::General(id)) = self.native_entity_target(entity) else {
+            return false;
+        };
+        self.resident_entities
+            .general
+            .rows
+            .iter_mut()
+            .find(|row| row.id == id)
+            .is_some_and(|row| {
+                row.render_bounds_override = bounds;
+                true
+            })
+    }
+
     /// Sets the entity's no-gravity flag (`Entity.setNoGravity`).
     pub(super) fn entity_set_no_gravity(&mut self, entity: EntityRef, no_gravity: bool) -> bool {
         let Some(target) = self.native_entity_target(entity) else {
             return false;
         };
-        self.update_entity_base(target, |state| state.no_gravity = no_gravity)
+        let updated = self.update_entity_base(target, |state| state.no_gravity = no_gravity);
+        // A dropped item's synced data is sent again only while it needs
+        // syncing, so the new flag reaches clients (both ways) instead of
+        // waiting for the item to move or be picked up.
+        if updated
+            && let Target::Item(id) = target
+            && let Some(item) = self.dropped.iter_mut().find(|i| i.id == id)
+        {
+            item.needs_sync = true;
+        }
+        updated
     }
     /// Sets the entity's shared invisibility flag (`Entity.setInvisible`) for mobs, armor stands,
     /// item frames and glow item frames. Returns false for players, guests and other kinds.
@@ -560,6 +675,230 @@ impl Game<'_> {
             Body::Other => POSES[0],
         })
     }
+    /// Sets the entity's pose (`Entity.setPose`), refreshing dimensions and marking mobs for sync.
+    pub(super) fn entity_set_pose(
+        &mut self,
+        entity: EntityRef,
+        pose: mod_api::Pose,
+        hold: bool,
+    ) -> bool {
+        if !self.is_logical_server() {
+            return false;
+        }
+        match self.native_entity_target(entity) {
+            Some(Target::Player) => {
+                let Some(avatar) = avatar_pose(pose) else {
+                    return false;
+                };
+                self.player
+                    .as_mut()
+                    .is_some_and(|p| p.set_held_pose(avatar, hold).is_ok())
+            }
+            Some(Target::Guest(conn)) => {
+                let Some(avatar) = avatar_pose(pose) else {
+                    return false;
+                };
+                self.lan
+                    .as_mut()
+                    .and_then(|lan| lan.hub.guests.motion_mut(conn))
+                    .is_some_and(|p| p.set_held_pose(avatar, hold).is_ok())
+            }
+            Some(Target::Mob(id)) => {
+                let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) else {
+                    return false;
+                };
+                if matches!(
+                    mob.species(),
+                    Species::Warden
+                        | Species::Breeze
+                        | Species::Camel
+                        | Species::CamelHusk
+                        | Species::Sniffer
+                        | Species::Mannequin
+                ) || matches!(&*mob.kind.id, "minecraft:player" | "minecraft:mannequin")
+                    || horizon_client::mobs::villager::sleeping(mob)
+                {
+                    return false;
+                }
+                sync::set_pose(mob, pose.id() as u8);
+                mob.needs_sync = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// `Entity.getPistonPushReaction`: reads the live `Entity` body on either
+    /// logical side (including an armor stand's live marker flag and a general
+    /// row's catalog reaction), falling back to vanilla's non-body overrides
+    /// and the general-type catalog for tracked rows without a simulated body.
+    pub(super) fn entity_piston_push_reaction(
+        &self,
+        entity: EntityRef,
+    ) -> Option<mod_api::PushReaction> {
+        use super::entity::{Entity as _, entity_lists_of, for_each_entity};
+        if let Some(target) = self.native_entity_read_target(entity) {
+            return match target {
+                Target::Mob(id)
+                | Target::Item(id)
+                | Target::Orb(id)
+                | Target::Projectile(id)
+                | Target::Stand(id)
+                | Target::Boat(id)
+                | Target::Cart(id)
+                | Target::Tnt(id)
+                | Target::Falling(id)
+                | Target::Rocket(id)
+                | Target::Trident(id)
+                | Target::General(id) => {
+                    for_each_entity!(entity_lists_of!(self), body => {
+                        if body.id() == id {
+                            return Some(world_push_reaction_to_api(body.get_piston_push_reaction()));
+                        }
+                    });
+                    None
+                }
+                Target::Spawner(_) | Target::Cloud(_) => Some(mod_api::PushReaction::IgnoreEntity),
+                Target::Other(id) => {
+                    let other = self.others.iter().find(|o| o.id == id)?;
+                    Some(push_reaction_for_non_body_kind(&other.kind))
+                }
+                Target::Player
+                | Target::Guest(_)
+                | Target::Frame(_)
+                | Target::Painting(_)
+                | Target::Cushion(_)
+                | Target::Knot(_)
+                | Target::Crystal(_)
+                | Target::Dragon(_)
+                | Target::DragonPart(_)
+                | Target::Fangs(_)
+                | Target::Hook(_) => Some(mod_api::PushReaction::PushPull),
+            };
+        }
+        let (kind, _) = self.native_client_tracked(entity)?;
+        Some(push_reaction_for_non_body_kind(kind))
+    }
+    /// Whether the entity is an instance of vanilla's `HangingEntity`:
+    /// paintings, item frames and glow item frames (`true`); leash knots,
+    /// cushions and all other entities (`false`).
+    pub(super) fn entity_is_hanging(&self, entity: EntityRef) -> Option<bool> {
+        if let Some(target) = self.native_entity_read_target(entity) {
+            return match target {
+                Target::Frame(_) | Target::Painting(_) => Some(true),
+                Target::Other(id) => {
+                    let other = self.others.iter().find(|o| o.id == id)?;
+                    Some(is_hanging_kind(&other.kind))
+                }
+                _ => Some(false),
+            };
+        }
+        let (kind, _) = self.native_client_tracked(entity)?;
+        Some(is_hanging_kind(kind))
+    }
+    /// Locates a live mob by id without scanning `self.mobs` when the resident
+    /// table or client mob index already points to its row.
+    fn native_mob_by_id(&self, id: u32) -> Option<&Mob> {
+        use horizon_client::join_seq::residency::Kind;
+        if let Some(at) = self
+            .resident_entities
+            .table
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.peek_location(id))
+            && at.owner.kind == Kind::Mob
+            && at.owner.dimension == self.dim.key()
+            && let Some(index) = self.mobs.locate(at.join)
+        {
+            let mob = &self.mobs[index];
+            if mob.id == id {
+                return (!mob.removed).then_some(mob);
+            }
+        }
+        if let Some(index) = self.mob_index.cached(&self.mobs, id) {
+            let mob = &self.mobs[index];
+            return (!mob.removed).then_some(mob);
+        }
+        self.mobs.iter().find(|m| m.id == id && !m.removed)
+    }
+    /// The living entity's main arm (`LivingEntity.getMainArm`).
+    pub(super) fn entity_main_arm(&self, entity: EntityRef) -> Option<mod_api::MainHand> {
+        let hand_from_left = |left: bool| {
+            if left {
+                mod_api::MainHand::Left
+            } else {
+                mod_api::MainHand::Right
+            }
+        };
+        if !self.is_logical_server() {
+            return match self.native_client_entity_target(entity)? {
+                Target::Player => Some(hand_from_left(self.settings.main_hand_left)),
+                Target::Mob(id) => Some(hand_from_left(self.native_mob_by_id(id)?.main_arm_left())),
+                Target::Stand(_) | Target::Dragon(_) => Some(mod_api::MainHand::Right),
+                _ => None,
+            };
+        }
+        match self.native_entity_target(entity)? {
+            Target::Player => {
+                if let Some(conn) = self.lan_acting {
+                    Some(crate::game::lan::main_hand(
+                        self.command_guest(conn)?.info.main_hand,
+                    ))
+                } else {
+                    self.player.as_ref()?;
+                    Some(hand_from_left(self.settings.main_hand_left))
+                }
+            }
+            Target::Guest(conn) => Some(crate::game::lan::main_hand(
+                self.command_guest(conn)?.info.main_hand,
+            )),
+            Target::Mob(id) => Some(hand_from_left(self.native_mob_by_id(id)?.main_arm_left())),
+            Target::Stand(_) | Target::Dragon(_) => Some(mod_api::MainHand::Right),
+            _ => None,
+        }
+    }
+}
+
+
+fn world_push_reaction_to_api(
+    reaction: horizon_world::level::data::PushReaction,
+) -> mod_api::PushReaction {
+    use horizon_world::level::data::PushReaction as World;
+    match reaction {
+        World::PushPull => mod_api::PushReaction::PushPull,
+        World::Push => mod_api::PushReaction::Push,
+        World::Popped => mod_api::PushReaction::Popped,
+        World::Immoveable => mod_api::PushReaction::Immoveable,
+        World::IgnoreEntity => mod_api::PushReaction::IgnoreEntity,
+    }
+}
+
+/// Vanilla's `Entity.getPistonPushReaction` for entity kinds with no
+/// piston-pushed `Entity` body, plus the general-type catalog for tracked
+/// general rows without a simulated body.
+fn push_reaction_for_non_body_kind(kind: &str) -> mod_api::PushReaction {
+    let catalog = super::general::general_type_catalog();
+    if let Some(slot) = catalog.slot(kind) {
+        return catalog.push_reaction(slot);
+    }
+    match kind {
+        "minecraft:area_effect_cloud"
+        | "minecraft:block_display"
+        | "minecraft:item_display"
+        | "minecraft:text_display"
+        | "minecraft:interaction"
+        | "minecraft:marker"
+        | "minecraft:ominous_item_spawner" => mod_api::PushReaction::IgnoreEntity,
+        _ => mod_api::PushReaction::PushPull,
+    }
+}
+
+/// Vanilla's `instanceof HangingEntity`: `Painting`, `ItemFrame` and `GlowItemFrame`.
+/// `LeashFenceKnotEntity` and `Cushion` extend `BlockAttachedEntity` directly.
+fn is_hanging_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "minecraft:painting" | "minecraft:item_frame" | "minecraft:glow_item_frame"
+    )
 }
 
 /// `(fluid, height)` for each fluid `(height, touched)` the entity touched, highest first;
@@ -613,6 +952,186 @@ mod tests {
     }
 
     #[test]
+    fn main_hand_maps_vanilla_arm_ids() {
+        use mod_api::MainHand;
+        assert_eq!(crate::game::lan::main_hand(0), MainHand::Left);
+        assert_eq!(crate::game::lan::main_hand(1), MainHand::Right);
+        assert_eq!(crate::game::lan::main_hand(2), MainHand::Left);
+        assert_eq!(crate::game::lan::main_hand(-1), MainHand::Left);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_client_reads_the_main_arm_the_server_sent() {
+        use super::super::native_client_session::tests::logged_client;
+        use super::super::native_entity_refs::tests::with_client_game;
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::{
+            entity_data::{Value, serializer},
+            packets::play::{self, Clientbound as C},
+        };
+        use mod_api::MainHand;
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            // The own-player resolver needs the local body `logged_client` omits.
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local_id = game.remote.as_ref().unwrap().entity_id as u32;
+            let local = game.entity(local_id).unwrap();
+            game.settings.main_hand_left = false;
+            assert_eq!(local.main_arm(game), Some(MainHand::Right));
+            game.settings.main_hand_left = true;
+            assert_eq!(local.main_arm(game), Some(MainHand::Left));
+
+            let entity_type_id = |game: &Game<'_>, name: &str| {
+                game.remote
+                    .as_ref()
+                    .unwrap()
+                    .builtin
+                    .get("minecraft:entity_type")
+                    .and_then(|ids| ids.id(name))
+                    .unwrap()
+            };
+            let zombie_kind = entity_type_id(game, "minecraft:zombie");
+            let player_kind = entity_type_id(game, "minecraft:player");
+            let orb_kind = entity_type_id(game, "minecraft:experience_orb");
+
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 41,
+                uuid: 41,
+                kind: zombie_kind,
+                position: [1.0, 64.0, 1.0],
+                velocity: [0.0, 0.0, 0.0],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+            // A player AddEntity is refused until player info registers its
+            // UUID in the roster (`tab_players`).
+            game.handle_packet(C::PlayerInfoUpdate(play::PlayerInfoUpdate {
+                actions: 1,
+                entries: vec![play::PlayerInfo {
+                    uuid: 42,
+                    name: Some("Remote".into()),
+                    listed: Some(false),
+                    ..Default::default()
+                }],
+            }))
+            .unwrap();
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 42,
+                uuid: 42,
+                kind: player_kind,
+                position: [2.0, 64.0, 1.0],
+                velocity: [0.0, 0.0, 0.0],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 43,
+                uuid: 43,
+                kind: orb_kind,
+                position: [3.0, 64.0, 1.0],
+                velocity: [0.0, 0.0, 0.0],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+
+            let zombie = game.entity(41).unwrap();
+            let remote_player = game.entity(42).unwrap();
+            let orb = game.entity(43).unwrap();
+            assert_eq!(zombie.main_arm(game), Some(MainHand::Right));
+            assert_eq!(remote_player.main_arm(game), Some(MainHand::Right));
+            assert_eq!(orb.main_arm(game), None);
+
+            // Zombie: DATA_MOB_FLAGS_ID bit 2 (left-handed).
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 41,
+                values: vec![(15, serializer::BYTE, Value::Byte(2))],
+            }))
+            .unwrap();
+            assert_eq!(zombie.main_arm(game), Some(MainHand::Left));
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 41,
+                values: vec![(15, serializer::BYTE, Value::Byte(0))],
+            }))
+            .unwrap();
+            assert_eq!(zombie.main_arm(game), Some(MainHand::Right));
+
+            // Remote player: DATA_PLAYER_MAIN_HAND (0 = left, 1 = right).
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 42,
+                values: vec![(15, serializer::HUMANOID_ARM, Value::Id(0))],
+            }))
+            .unwrap();
+            assert_eq!(remote_player.main_arm(game), Some(MainHand::Left));
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 42,
+                values: vec![(15, serializer::HUMANOID_ARM, Value::Id(1))],
+            }))
+            .unwrap();
+            assert_eq!(remote_player.main_arm(game), Some(MainHand::Right));
+
+            // Untracked handle returns None.
+            let untracked = EntityRef::new(local.epoch(), 9999);
+            assert_eq!(untracked.main_arm(game), None);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_server_reads_the_reported_main_hand_and_the_left_handed_flag() {
+        use super::super::native_guest_turn_tests::with_guests;
+        use horizon_core::geometry::Vec3;
+        use mod_api::MainHand;
+
+        with_guests(|game| {
+            let guest_entity_id = game.lan.as_ref().unwrap().hub.guests[0].entity_id as u32;
+            let guest_ref = game.entity(guest_entity_id).unwrap();
+
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.info.main_hand = 0);
+            assert_eq!(guest_ref.main_arm(game), Some(MainHand::Left));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |g| g.info.main_hand = 1);
+            assert_eq!(guest_ref.main_arm(game), Some(MainHand::Right));
+
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            let mut zombie = Mob::new(201, kind, Vec3::new(0.0, 64.0, 0.0), 0.0);
+            zombie.extra.left_handed = false;
+            game.mobs.push(zombie);
+            let zombie_ref = game.entity(201).unwrap();
+            assert_eq!(zombie_ref.main_arm(game), Some(MainHand::Right));
+            game.mobs.last_mut().unwrap().extra.left_handed = true;
+            assert_eq!(zombie_ref.main_arm(game), Some(MainHand::Left));
+
+            let stale = EntityRef::new(zombie_ref.epoch(), 99999);
+            assert_eq!(stale.main_arm(game), None);
+        });
+    }
+
+    #[test]
     fn poses_keep_vanillas_ids() {
         assert_eq!(POSES[usize::from(sync::SITTING)], "sitting");
         assert_eq!(POSES[usize::from(sync::INHALING)], "inhaling");
@@ -626,6 +1145,9 @@ mod tests {
         ] {
             let id = POSES.iter().position(|p| *p == player_pose(pose));
             assert_eq!(id.map(|i| Pose::from_id(i as i32)), Some(pose));
+        }
+        for id in 0..=17 {
+            assert_eq!(mod_api::Pose::from_id(id).id(), id);
         }
     }
 
@@ -745,13 +1267,78 @@ mod tests {
     #[ignore = "daily"]
     fn tick_count_reads_supported_entities_and_refuses_others() {
         use super::super::minecarts::{CartKind, Minecart};
+        use super::super::native_guest_turn_tests::with_guests;
         use horizon_client::entities::ExperienceOrb;
         use horizon_client::items::ItemStack;
+        use horizon_client::lan::guest::SavedBody;
         use horizon_core::geometry::Vec3;
         use mod_api::WorldEpoch;
 
-        with_player(|game, player| {
-            assert_eq!(player.tick_count(game), None);
+        with_guests(|game| {
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            crate::game::native_entity_refs::tests::bind_local_player(game, 20, 123);
+            let player = game.entity(20).unwrap();
+            game.player.as_mut().unwrap().health.tick_count = 314;
+            assert_eq!(player.tick_count(game), Some(314));
+
+            let (acting, parked) = (game.entity(12).unwrap(), game.entity(13).unwrap());
+            // Acting guest reads its live body's tick_count during its turn and after leaving.
+            game.as_guest(12, |game| {
+                game.player.as_mut().unwrap().health.tick_count = 88;
+                assert_eq!(acting.tick_count(game), Some(88));
+            })
+            .unwrap();
+            assert_eq!(acting.tick_count(game), Some(88));
+            assert_eq!(player.tick_count(game), Some(314));
+
+            // Parking a guest into SavedBody preserves tick_count while parked and after swap-in.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(512));
+            game.as_guest(13, |game| {
+                assert_eq!(parked.tick_count(game), Some(512));
+                game.player.as_mut().unwrap().health.tick_count = 513;
+                assert_eq!(parked.tick_count(game), Some(513));
+            })
+            .unwrap();
+            assert_eq!(parked.tick_count(game), Some(513));
+
+            // With no live body, a carried count wins over the loaded body (the
+            // order `guest_body::initialize` applies them in), and a guest with
+            // neither reads its fresh body's 0.
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    let mut motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
+                    motion.health.tick_count = 512;
+                    g.loaded_body = Some(SavedBody::of(&motion));
+                    g.carried_ticks = Some(600);
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(600));
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(13, |g| {
+                    g.loaded_body = None;
+                    g.carried_ticks = None;
+                    g.motion = None;
+                })
+                .unwrap();
+            assert_eq!(parked.tick_count(game), Some(0));
 
             let kind = game
                 .res
@@ -795,6 +1382,7 @@ mod tests {
                 value: 7,
                 age: 600,
                 on_ground: true,
+                support: Default::default(),
                 count: 1,
                 fire_ticks: 0,
                 ticks: 21,
@@ -802,6 +1390,8 @@ mod tests {
                 air: 300,
                 no_gravity: true,
                 following: None,
+                first_tick: false,
+                size_answer: None,
             });
             let orb = game.entity(43).unwrap();
             assert_eq!(orb.tick_count(game), Some(21));
@@ -893,12 +1483,15 @@ mod tests {
                 value: 1,
                 age: 0,
                 on_ground: false,
+                support: Default::default(),
                 count: 1,
                 fire_ticks: 0,
                 ticks: 0,
                 health: 5,
                 air: 300,
                 following: None,
+                first_tick: false,
+                size_answer: None,
             });
             game.boats
                 .push(Boat::new(42, "oak".into(), Vec3::ZERO, 0.0));
@@ -953,6 +1546,7 @@ mod tests {
             let falling = game.next_entity;
             game.falling.push(FallingBlock {
                 on_ground: false,
+                support: Default::default(),
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -973,6 +1567,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
                 saved: None,
+                size_answer: None,
             });
             let falling = game.entity(falling).unwrap();
             assert_eq!(falling.portal_cooldown(game), Some(25));
@@ -1132,6 +1727,7 @@ mod tests {
             let id = game.next_entity;
             game.falling.push(FallingBlock {
                 on_ground: false,
+                support: Default::default(),
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -1152,6 +1748,7 @@ mod tests {
                 stuck: Vec3::ZERO,
                 damage: horizon_client::falling_block::Damage::falling("minecraft:sand"),
                 saved: None,
+                size_answer: None,
             });
             let falling = game.entity(id).unwrap();
             assert!(!falling.set_portal_cooldown(game, 40));
@@ -1282,6 +1879,59 @@ mod tests {
             assert_eq!(player.no_gravity(game), Some(false));
             assert!(player.set_no_gravity(game, true));
             assert_eq!(player.no_gravity(game), Some(true));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn dropped_item_no_gravity_reads_writes_and_stops_falling() {
+        use horizon_client::items::ItemStack;
+        use mod_api::WorldEpoch;
+
+        with_player(|game, _player| {
+            let start_y = 10.0;
+            game.spawn_item(
+                ItemStack {
+                    stack_id: horizon_core::provenance::StackId::NONE,
+                    item: "minecraft:stone".into(),
+                    count: 1,
+                    damage: 0,
+                    extra: None,
+                },
+                [0.5, start_y, 0.5],
+                [0.0; 3],
+                40,
+            );
+            let item = game.entity(game.dropped[0].id).unwrap();
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, true));
+            assert!(game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(true));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert_eq!(game.dropped[0].position.y, start_y);
+            assert_eq!(game.dropped[0].velocity.y, 0.0);
+
+            game.dropped[0].needs_sync = false;
+            assert!(item.set_no_gravity(game, false));
+            assert!(!game.dropped[0].no_gravity);
+            assert!(game.dropped[0].needs_sync);
+            assert_eq!(item.no_gravity(game), Some(false));
+
+            for _ in 0..5 {
+                game.tick_items();
+            }
+            assert!(game.dropped[0].position.y < start_y);
+
+            // A stale handle still answers nothing and writes nothing.
+            let stale = EntityRef::new(WorldEpoch::new(item.epoch().get() + 1), item.id());
+            assert_eq!(stale.no_gravity(game), None);
+            assert!(!stale.set_no_gravity(game, true));
         });
     }
 
@@ -1434,11 +2084,436 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn ticks_frozen_reads_synced_client_values_and_keeps_server_values() {
+        use super::super::{
+            native_client_session::tests::logged_client,
+            native_entity_refs::tests::with_client_game,
+        };
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::entity_data::Value;
+        use horizon_protocol::packets::play;
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local = game.entity(7).unwrap();
+            game.spawn_entity(15, 15, "minecraft:zombie", [2.0, 0.0, 0.0], [0.0; 3]);
+            let zombie = game.entity(15).unwrap();
+            game.spawn_entity(16, 16, "minecraft:armor_stand", [2.0, 0.0, 0.0], [0.0; 3]);
+            let stand = game.entity(16).unwrap();
+
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 7,
+                values: vec![(7, 1, Value::Int(45))],
+            }))
+            .unwrap();
+            game.handle_packet(play::Clientbound::SetEntityData(play::SetEntityData {
+                id: 15,
+                values: vec![(7, 1, Value::Int(90))],
+            }))
+            .unwrap();
+
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(45));
+            assert_eq!(zombie.ticks_frozen(host), Some(90));
+            assert_eq!(stand.ticks_frozen(host), None);
+            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 15);
+            assert_eq!(stale.ticks_frozen(host), None);
+
+            // Local prediction thaws the local player between packets (the
+            // passenger/on-foot motion tick), and the client read follows that
+            // current value rather than a synced-only snapshot.
+            game.player.as_mut().unwrap().ticks_frozen = 43;
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.ticks_frozen(host), Some(43));
+
+            game.handle_packet(play::Clientbound::RemoveEntities(play::RemoveEntities {
+                ids: vec![15],
+            }))
+            .unwrap();
+            assert_eq!(
+                zombie.ticks_frozen(&*game as &dyn mod_api::ClientHost),
+                None
+            );
+            game.remote.as_mut().unwrap().logged_in = false;
+            assert_eq!(local.ticks_frozen(&*game as &dyn mod_api::ClientHost), None);
+        });
+
+        with_player(|game, player| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            game.mobs.push(Mob::new(42, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(42).unwrap();
+            assert!(player.set_ticks_frozen(game, 53));
+            assert!(zombie.set_ticks_frozen(game, 110));
+            let host = &*game as &dyn mod_api::ServerHost;
+            assert_eq!(player.ticks_frozen(host), Some(53));
+            assert_eq!(zombie.ticks_frozen(host), Some(110));
+        });
+    }
+
+    #[test]
     fn max_air_follows_the_species() {
         assert_eq!(max_air(None), 300);
         assert_eq!(max_air(Some(Species::Dolphin)), 4800);
         assert_eq!(max_air(Some(Species::Axolotl)), 6000);
         assert_eq!(max_air(Some(Species::Zombie)), 300);
+    }
+
+    #[test]
+    fn non_body_piston_reaction_and_hanging_kind_follow_vanilla_and_general_catalog() {
+        use super::super::entity::Entity as _;
+        use horizon_client::entities::ArmorStand;
+        use horizon_core::geometry::Vec3;
+        use mod_api::PushReaction;
+
+        // Consumed by tools/test_entity_piston_parity.py, in oracle order.
+        fn report(kind: &str, reaction: PushReaction) {
+            let name = kind.strip_prefix("minecraft:").unwrap();
+            let reaction = match reaction {
+                PushReaction::PushPull => "PUSH_PULL",
+                PushReaction::IgnoreEntity => "IGNORE_ENTITY",
+                other => panic!("unexpected {other:?} for {kind}"),
+            };
+            println!("piston: {name} {reaction} {}", is_hanging_kind(kind));
+        }
+        for kind in [
+            "minecraft:area_effect_cloud",
+            "minecraft:block_display",
+            "minecraft:item_display",
+            "minecraft:text_display",
+            "minecraft:interaction",
+            "minecraft:marker",
+            "minecraft:ominous_item_spawner",
+        ] {
+            assert_eq!(
+                push_reaction_for_non_body_kind(kind),
+                PushReaction::IgnoreEntity,
+                "{kind}"
+            );
+            assert!(!is_hanging_kind(kind), "{kind}");
+            report(kind, push_reaction_for_non_body_kind(kind));
+        }
+        for kind in [
+            "minecraft:painting",
+            "minecraft:item_frame",
+            "minecraft:glow_item_frame",
+        ] {
+            assert_eq!(
+                push_reaction_for_non_body_kind(kind),
+                PushReaction::PushPull,
+                "{kind}"
+            );
+            assert!(is_hanging_kind(kind), "{kind}");
+            report(kind, push_reaction_for_non_body_kind(kind));
+        }
+        for kind in ["minecraft:leash_knot", "minecraft:cushion", "minecraft:pig"] {
+            assert_eq!(
+                push_reaction_for_non_body_kind(kind),
+                PushReaction::PushPull,
+                "{kind}"
+            );
+            assert!(!is_hanging_kind(kind), "{kind}");
+            report(kind, push_reaction_for_non_body_kind(kind));
+        }
+        let mut stand = ArmorStand::new(41, Vec3::ZERO, 0.0);
+        for marker in [false, true, false] {
+            stand.marker = marker;
+            let reaction = world_push_reaction_to_api(stand.get_piston_push_reaction());
+            if !marker {
+                assert_eq!(
+                    reaction,
+                    push_reaction_for_non_body_kind("minecraft:armor_stand")
+                );
+            }
+            report("minecraft:armor_stand", reaction);
+        }
+        let default_row = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "testmod".into(),
+            id: "testmod:default_row".into(),
+            ..Default::default()
+        };
+        let ignored_row = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "testmod".into(),
+            id: "testmod:ignored_row".into(),
+            push_reaction: PushReaction::IgnoreEntity,
+            ..Default::default()
+        };
+        super::super::general::with_test_general_catalog(&[default_row, ignored_row], || {
+            assert_eq!(
+                push_reaction_for_non_body_kind("testmod:default_row"),
+                PushReaction::PushPull
+            );
+            assert_eq!(
+                push_reaction_for_non_body_kind("testmod:ignored_row"),
+                PushReaction::IgnoreEntity
+            );
+            assert!(!is_hanging_kind("testmod:ignored_row"));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_piston_push_reaction_and_is_hanging_server_general_and_stale() {
+        use super::super::general::{
+            GeneralEntityRecord, GeneralTypeEnvelope, with_test_general_catalog,
+        };
+        use super::super::native_entity_refs::tests::with_game;
+        use horizon_client::entities::ArmorStand;
+        use horizon_core::geometry::Vec3;
+        use mod_api::PushReaction;
+
+        let default_decl = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "testmod".into(),
+            id: "testmod:pushable".into(),
+            ..Default::default()
+        };
+        let ignored_decl = mod_api::__private::GeneralEntityTypeDeclaration {
+            mod_id: "testmod".into(),
+            id: "testmod:anchored".into(),
+            push_reaction: PushReaction::IgnoreEntity,
+            ..Default::default()
+        };
+
+        with_test_general_catalog(&[default_decl, ignored_decl], || {
+            with_game(|game| {
+                game.options.dedicated = Some(Vec::new());
+                game.world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
+                );
+
+                // Mob: PushPull, not hanging.
+                let zombie_kind = game
+                    .res
+                    .mob_types()
+                    .get("minecraft:zombie")
+                    .unwrap()
+                    .clone();
+                game.mobs.push(Mob::new(40, zombie_kind, Vec3::ZERO, 0.0));
+                let zombie = game.entity(40).unwrap();
+                assert_eq!(
+                    zombie.piston_push_reaction(game),
+                    Some(PushReaction::PushPull)
+                );
+                assert_eq!(zombie.is_hanging(game), Some(false));
+
+                // Armor stand: live marker flag toggles PushPull <-> IgnoreEntity.
+                game.armor_stands.push(ArmorStand::new(41, Vec3::ZERO, 0.0));
+                let stand = game.entity(41).unwrap();
+                assert_eq!(
+                    stand.piston_push_reaction(game),
+                    Some(PushReaction::PushPull)
+                );
+                assert_eq!(stand.is_hanging(game), Some(false));
+                game.armor_stands[0].marker = true;
+                assert_eq!(
+                    stand.piston_push_reaction(game),
+                    Some(PushReaction::IgnoreEntity)
+                );
+                assert_eq!(stand.is_hanging(game), Some(false));
+
+                // Painting, item frame, glow item frame: PushPull, hanging.
+                // Pushed directly (as in native_hanging_tests): a bare
+                // `/summon` of a hanging entity needs a solid block behind
+                // it (`ItemFrame.survives`) and a facing in its NBT.
+                game.item_frames.push(horizon_client::entities::ItemFrame {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    size_answer: None,
+                    id: 42,
+                    pos: [1, 64, 1],
+                    facing: 3,
+                    glow: false,
+                    item: None,
+                    rotation: 0,
+                    drop_chance: 1.0,
+                    fixed: false,
+                    invisible: false,
+                    custom_name: None,
+                    random: horizon_core::random::EntityRandom::own(
+                        horizon_core::random::LegacyRandom::new(0),
+                    ),
+                    check_interval: 0,
+                });
+                game.item_frames.push(horizon_client::entities::ItemFrame {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    size_answer: None,
+                    id: 43,
+                    pos: [2, 64, 1],
+                    facing: 3,
+                    glow: true,
+                    item: None,
+                    rotation: 0,
+                    drop_chance: 1.0,
+                    fixed: false,
+                    invisible: false,
+                    custom_name: None,
+                    random: horizon_core::random::EntityRandom::own(
+                        horizon_core::random::LegacyRandom::new(0),
+                    ),
+                    check_interval: 0,
+                });
+                game.paintings.push(horizon_client::entities::Painting {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    size_answer: None,
+                    id: 44,
+                    pos: [3, 64, 1],
+                    facing: 0,
+                    variant: "minecraft:kebab".into(),
+                    width: 1,
+                    height: 1,
+                    check_interval: 0,
+                });
+                game.next_entity = game.next_entity.max(44);
+                for id in [
+                    game.item_frames[0].id,
+                    game.item_frames[1].id,
+                    game.paintings[0].id,
+                ] {
+                    let h = game.entity(id).unwrap();
+                    assert_eq!(h.piston_push_reaction(game), Some(PushReaction::PushPull));
+                    assert_eq!(h.is_hanging(game), Some(true));
+                }
+
+                // Cushion: PushPull, NOT hanging. Pushed directly like the
+                // hanging entities above: it is block-attached too.
+                game.cushions.push(horizon_client::entities::Cushion {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    size_answer: None,
+                    id: 45,
+                    position: Vec3::new(4.5, 64.0, 1.5),
+                    pos: [4, 64, 1],
+                    yaw: 0.0,
+                    color: 0,
+                    check_interval: 0,
+                    custom_name: None,
+                });
+                game.next_entity = game.next_entity.max(48);
+                let cushion = game.entity(game.cushions[0].id).unwrap();
+                assert_eq!(
+                    cushion.piston_push_reaction(game),
+                    Some(PushReaction::PushPull)
+                );
+                assert_eq!(cushion.is_hanging(game), Some(false));
+
+                // AreaEffectCloud, OminousItemSpawner, Marker, TextDisplay: IgnoreEntity, not hanging.
+                // Direct pushes and an NBT spawn, as above: `/summon` does
+                // not land in this fixture's empty chunk.
+                game.breath_clouds.push(super::super::dragon::Breath {
+                    attachment_lifetime: Default::default(),
+                    join: Default::default(),
+                    id: 46,
+                    at: [6.0, 64.0, 1.0],
+                    motion: [0.0; 3],
+                    radius: 3.0,
+                    age: 0,
+                    duration: 100,
+                    from_dragon: false,
+                    victims: Vec::new(),
+                    potion: None,
+                });
+                let cloud = game.entity(game.breath_clouds[0].id).unwrap();
+                assert_eq!(
+                    cloud.piston_push_reaction(game),
+                    Some(PushReaction::IgnoreEntity)
+                );
+                assert_eq!(cloud.is_hanging(game), Some(false));
+
+                assert!(game.spawn_entity_from_nbt(
+                    horizon_client::entity_nbt::ominous_item_spawner_to_nbt(
+                        &horizon_client::items::ItemStack::new("minecraft:air", 1),
+                        Vec3::new(7.0, 64.0, 1.0),
+                        0,
+                        [7, 6, 5, 4],
+                        None,
+                    )
+                ).is_some());
+                let spawner = game.entity(game.ominous_spawners[0].id).unwrap();
+                assert_eq!(
+                    spawner.piston_push_reaction(game),
+                    Some(PushReaction::IgnoreEntity)
+                );
+                assert_eq!(spawner.is_hanging(game), Some(false));
+
+                for (id, kind) in [(47, "minecraft:marker"), (48, "minecraft:text_display")] {
+                    game.others.push(super::super::commands::OtherEntity {
+                        attachment_lifetime: Default::default(),
+                        knot_check: None,
+                        eye: None,
+                        join: Default::default(),
+                        item_transformation: None,
+                        interaction: None,
+                        id,
+                        kind: kind.into(),
+                        position: Vec3::new(8.0, 64.0, 1.0),
+                        yaw: 0.0,
+                        pitch: 0.0,
+                    });
+                }
+                for other in &game.others {
+                    let h = game.entity(other.id).unwrap();
+                    assert_eq!(
+                        h.piston_push_reaction(game),
+                        Some(PushReaction::IgnoreEntity)
+                    );
+                    assert_eq!(h.is_hanging(game), Some(false));
+                }
+
+                // General entity rows: default PushPull and catalog IgnoreEntity.
+                let load_row = |game: &mut Game<'_>, kind: &str, uuid: [i32; 4]| {
+                    let record = GeneralEntityRecord {
+                        position: [4.5, 64.0, 4.5],
+                        velocity: [0.0; 3],
+                        rotation: [0.0, 0.0],
+                        uuid,
+                        base: Default::default(),
+                        custom_name: None,
+                        custom_name_visible: false,
+                        envelope: GeneralTypeEnvelope {
+                            type_key: kind.to_owned(),
+                            payload_version: 1,
+                            payload_bytes: Vec::new(),
+                        },
+                        passengers: Vec::new(),
+                    };
+                    game.load_general_tree(record.to_tag(), None).unwrap();
+                    game.resident_entities.general.rows.last().unwrap().id
+                };
+                let pushable_id = load_row(game, "testmod:pushable", [1, 2, 3, 4]);
+                let anchored_id = load_row(game, "testmod:anchored", [1, 2, 3, 5]);
+                let pushable = game.entity(pushable_id).unwrap();
+                let anchored = game.entity(anchored_id).unwrap();
+                assert_eq!(
+                    pushable.piston_push_reaction(game),
+                    Some(PushReaction::PushPull)
+                );
+                assert_eq!(pushable.is_hanging(game), Some(false));
+                assert_eq!(
+                    anchored.piston_push_reaction(game),
+                    Some(PushReaction::IgnoreEntity)
+                );
+                assert_eq!(anchored.is_hanging(game), Some(false));
+
+                // Stale handle (wrong epoch) returns None.
+                let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 40);
+                assert_eq!(stale.piston_push_reaction(game), None);
+                assert_eq!(stale.is_hanging(game), None);
+
+                // No restricted-scope block here: these reads delegate to
+                // `native_entity_target`, whose tick-item narrowing
+                // (`scoped_native_entity_target`) only refuses entities with a
+                // pending tick proposal, exactly as for every sibling read.
+            });
+        });
     }
 }
 
@@ -1454,6 +2529,7 @@ mod detonate_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.tnts.push(super::super::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -1463,15 +2539,18 @@ mod detonate_tests {
                 velocity: Vec3::ZERO,
                 fuse: 80,
                 on_ground: false,
+                support: Default::default(),
                 in_water: false,
                 stuck: Vec3::ZERO,
                 fall_distance: 0.0,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             });
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
@@ -1504,6 +2583,7 @@ mod fuse_tests {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
             game.tnts.push(super::super::tnt::PrimedTnt {
+                ticks: 0,
                 attachment_lifetime: Default::default(),
                 rotation: [0.0, 0.0],
                 join: Default::default(),
@@ -1513,15 +2593,18 @@ mod fuse_tests {
                 velocity: Vec3::ZERO,
                 fuse: 80,
                 on_ground: false,
+                support: Default::default(),
                 in_water: false,
                 stuck: Vec3::ZERO,
                 fall_distance: 0.0,
                 owner: None,
                 guest: None,
+                primer: None,
                 no_gravity: false,
                 power: 4.0,
                 used_portal: false,
                 block_state: None,
+                size_answer: None,
             });
             game.native_joins_flush(false, 0);
             game.native_joins_flush(false, 0);
@@ -1568,5 +2651,345 @@ mod fuse_tests {
         assert_eq!(blaze_ref.is_on_fire(&game), Some(false));
         assert_eq!(zombie_ref.is_under_water(&game), Some(false));
         assert_eq!(blaze_ref.is_under_water(&game), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::super::native_entity_refs::tests::{bind_local_player, with_game};
+    use super::super::native_guest_turn_tests::with_guests;
+    use horizon_client::entities::ArmorStand;
+    use horizon_client::lan::hub::guest_body;
+    use horizon_client::mobs::{Mob, sync};
+    use horizon_client::motion::PlayerMotion;
+    use horizon_client::pose::Pose as PlayerPose;
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::entity_data::{Value, serializer};
+    use mod_api::{EntityRef, Pose, WorldEpoch};
+
+    #[test]
+    #[ignore = "daily"]
+    fn set_pose_updates_mob_pose_dimensions_and_sync_and_refuses_unsupported() {
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            let cow_kind = game.res.mob_types().get("minecraft:cow").unwrap().clone();
+            let mut cow = Mob::new(42, cow_kind.clone(), Vec3::ZERO, 0.0);
+            cow.needs_sync = false;
+            game.mobs.push(cow);
+            let cow_ref = game.entity(42).unwrap();
+
+            // Standing cow: 0.9 x 1.4, eyes 1.3.
+            assert_eq!(cow_ref.pose(game), Some("standing"));
+            let [w, h] = cow_ref.dimensions(game).unwrap();
+            assert!((w - 0.9).abs() < 1e-5 && (h - 1.4).abs() < 1e-5);
+            assert!((cow_ref.eye_height(game).unwrap() - 1.3).abs() < 1e-5);
+
+            // Set crouching: pose and crouching predicate follow, sync flagged.
+            assert!(cow_ref.set_pose(game, Pose::Crouching, false));
+            assert_eq!(cow_ref.pose(game), Some("crouching"));
+            assert_eq!(cow_ref.is_crouching(game), Some(true));
+            assert_eq!(sync::pose_id(&game.mobs[0]), sync::CROUCHING);
+            assert!(game.mobs[0].needs_sync);
+
+            // Set sleeping: dimensions shrink to 0.2 x 0.2, eyes 0.2.
+            game.mobs[0].needs_sync = false;
+            assert!(cow_ref.set_pose(game, Pose::Sleeping, false));
+            assert_eq!(cow_ref.pose(game), Some("sleeping"));
+            let [w, h] = cow_ref.dimensions(game).unwrap();
+            assert!((w - 0.2).abs() < 1e-5 && (h - 0.2).abs() < 1e-5);
+            assert!((cow_ref.eye_height(game).unwrap() - 0.2).abs() < 1e-5);
+            assert_eq!(sync::pose_id(&game.mobs[0]), sync::SLEEPING);
+            assert!(game.mobs[0].needs_sync);
+
+            // Applying synced DATA_POSE to a client mob reproduces pose and sleeping box.
+            let mut client_cow = Mob::new(42, cow_kind, Vec3::ZERO, 0.0);
+            let values = [(
+                6u8,
+                serializer::POSE,
+                Value::Id(i32::from(sync::pose_id(&game.mobs[0]))),
+            )];
+            crate::game::remote_mob_data::apply(
+                &mut client_cow,
+                &values,
+                &horizon_protocol::registry::Builtin::default(),
+                0,
+            );
+            assert_eq!(client_cow.pose(), Pose::Sleeping);
+            let (cw, ch, ce) = client_cow.dims();
+            assert!((cw - 0.2).abs() < 1e-5 && (ch - 0.2).abs() < 1e-5 && (ce - 0.2).abs() < 1e-5);
+
+            // Back to standing restores cow dimensions.
+            assert!(cow_ref.set_pose(game, Pose::Standing, false));
+            assert_eq!(cow_ref.pose(game), Some("standing"));
+            let [w, h] = cow_ref.dimensions(game).unwrap();
+            assert!((w - 0.9).abs() < 1e-5 && (h - 1.4).abs() < 1e-5);
+
+            // Refused species: warden, breeze, camel, sniffer, sleeping villager, mannequin.
+            for (id, kind_id, pose) in [
+                (43, "minecraft:warden", Pose::Sleeping),
+                (44, "minecraft:breeze", Pose::Sleeping),
+                (45, "minecraft:camel", Pose::Sleeping),
+                (46, "minecraft:mannequin", Pose::Sleeping),
+                (49, "minecraft:sniffer", Pose::Digging),
+            ] {
+                let kind = game.res.mob_types().get(kind_id).unwrap().clone();
+                game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
+                let r = game.entity(id).unwrap();
+                assert!(!r.set_pose(game, pose, false), "should refuse {kind_id}");
+            }
+            let villager_kind = game
+                .res
+                .mob_types()
+                .get("minecraft:villager")
+                .unwrap()
+                .clone();
+            let mut villager = Mob::new(47, villager_kind, Vec3::ZERO, 0.0);
+            villager.extra.ints[1] = 1; // sleeping in bed
+            game.mobs.push(villager);
+            let villager_ref = game.entity(47).unwrap();
+            assert!(!villager_ref.set_pose(game, Pose::Standing, false));
+
+            // Refused non-mob kind (armor stand) and stale handle.
+            game.armor_stands.push(ArmorStand::new(48, Vec3::ZERO, 0.0));
+            let stand_ref = game.entity(48).unwrap();
+            assert!(!stand_ref.set_pose(game, Pose::Crouching, false));
+
+            let stale = EntityRef::new(WorldEpoch::new(999_999), 42);
+            assert!(!stale.set_pose(game, Pose::Sleeping, false));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn set_pose_updates_player_and_guest_pose_and_hold_survives_turn() {
+        with_guests(|game| {
+            // Host player: set swimming with hold, read back pose & dimensions.
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            bind_local_player(game, 20, 123);
+            let host_ref = game.entity(20).unwrap();
+
+            assert!(host_ref.set_pose(game, Pose::Swimming, true));
+            assert_eq!(host_ref.pose(game), Some("swimming"));
+            // The host player's dimensions are its server body's (`EntityRef::dimensions`
+            // reads the client copy's box, which this fixture has no remote for).
+            let p = game.player.as_ref().unwrap();
+            assert!(
+                (p.dimensions.width - 0.6).abs() < 1e-5 && (p.dimensions.height - 0.6).abs() < 1e-5
+            );
+            assert!((host_ref.eye_height(game).unwrap() - 0.4).abs() < 1e-5);
+            assert!(game.player.as_ref().unwrap().held_pose);
+
+            // Mob-only poses are refused on players without disturbing state.
+            assert!(!host_ref.set_pose(game, Pose::Roaring, true));
+            assert!(!host_ref.set_pose(game, Pose::Sitting, false));
+            assert!(!host_ref.set_pose(game, Pose::Dying, false));
+            assert_eq!(host_ref.pose(game), Some("swimming"));
+            assert!(game.player.as_ref().unwrap().held_pose);
+
+            // Stale handle is refused.
+            let stale = EntityRef::new(WorldEpoch::new(999_999), 20);
+            assert!(!stale.set_pose(game, Pose::Crouching, true));
+
+            // Guest player: give guest 12 a live PlayerMotion body.
+            let body = Box::new(PlayerMotion::new(game.motion, Vec3::new(3.0, 64.0, 5.0)).unwrap());
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| g.motion = Some(body))
+                .unwrap();
+            let guest_ref = game.entity(12).unwrap();
+
+            assert!(guest_ref.set_pose(game, Pose::Swimming, true));
+            assert_eq!(guest_ref.pose(game), Some("swimming"));
+            let [w, h] = guest_ref.dimensions(game).unwrap();
+            assert!((w - 0.6).abs() < 1e-5 && (h - 0.6).abs() < 1e-5);
+            assert!((guest_ref.eye_height(game).unwrap() - 0.4).abs() < 1e-5);
+            {
+                let g = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert_eq!(g.pose(), PlayerPose::Swimming);
+                assert_eq!(guest_body(g).held_pose, Some(PlayerPose::Swimming));
+            }
+
+            // Sleeping pose updates box to 0.2 x 0.2, eyes 0.2.
+            assert!(guest_ref.set_pose(game, Pose::Sleeping, true));
+            let [w, h] = guest_ref.dimensions(game).unwrap();
+            assert!((w - 0.2).abs() < 1e-5 && (h - 0.2).abs() < 1e-5);
+            assert!((guest_ref.eye_height(game).unwrap() - 0.2).abs() < 1e-5);
+            assert_eq!(
+                game.lan.as_ref().unwrap().hub.guest(12).unwrap().pose(),
+                PlayerPose::Sleeping
+            );
+
+            // Hold lives on PlayerMotion, so it survives moving the body across a guest turn.
+            let taken = game
+                .lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| g.motion.take())
+                .unwrap()
+                .unwrap();
+            assert!(taken.held_pose);
+            assert_eq!(taken.pose, PlayerPose::Sleeping);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .update_guest(12, |g| g.motion = Some(taken))
+                .unwrap();
+
+            // Releasing the hold (hold = false) sets the new pose and clears held_pose.
+            assert!(guest_ref.set_pose(game, Pose::Crouching, false));
+            assert_eq!(guest_ref.pose(game), Some("crouching"));
+            let [w, h] = guest_ref.dimensions(game).unwrap();
+            assert!((w - 0.6).abs() < 1e-5 && (h - 1.5).abs() < 1e-5);
+            {
+                let g = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+                assert!(!g.motion.as_ref().unwrap().held_pose);
+                assert_eq!(guest_body(g).held_pose, None);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod sitting_tests {
+    use super::super::{
+        native_client_session::tests::logged_client,
+        native_entity_refs::tests::{with_client_game, with_game},
+    };
+    use horizon_client::mobs::{Mob, camel, fox, panda};
+    use horizon_client::motion::PlayerMotion;
+    use horizon_core::geometry::Vec3;
+    use horizon_protocol::packets::play;
+    use mod_api::EntityRef;
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_is_sitting_reads_each_mobs_own_test_on_server_and_client() {
+        with_game(|game| {
+            let spawn = |game: &mut super::Game<'_>, id: u32, kind_id: &str| {
+                let kind = game.res.mob_types().get(kind_id).unwrap().clone();
+                game.mobs.push(Mob::new(id, kind, Vec3::ZERO, 0.0));
+                game.entity(id).unwrap()
+            };
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            super::super::native_entity_refs::tests::bind_local_player(game, 10, 123);
+            let player = game.entity(10).unwrap();
+            let wolf = spawn(game, 11, "minecraft:wolf");
+            let fox_ref = spawn(game, 12, "minecraft:fox");
+            let panda_ref = spawn(game, 13, "minecraft:panda");
+            let camel_ref = spawn(game, 14, "minecraft:camel");
+            let cow = spawn(game, 15, "minecraft:cow");
+
+            let host = &*game as &dyn mod_api::ServerHost;
+            assert_eq!(player.is_sitting(host), None);
+            assert_eq!(cow.is_sitting(host), None);
+            for handle in [wolf, fox_ref, panda_ref, camel_ref] {
+                assert_eq!(handle.is_sitting(host), Some(false));
+            }
+
+            // Fox crouching is not sitting.
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 12)
+                .unwrap()
+                .extra
+                .ints[0] = fox::CROUCHING;
+            assert_eq!(
+                fox_ref.is_sitting(&*game as &dyn mod_api::ServerHost),
+                Some(false)
+            );
+
+            // Set each species' own sitting flag.
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 11)
+                .unwrap()
+                .extra
+                .sitting_pose = true;
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 12)
+                .unwrap()
+                .extra
+                .ints[0] = fox::SITTING;
+            panda::set_flags(
+                game.mobs.iter_mut().find(|m| m.id == 13).unwrap(),
+                panda::FLAG_SIT,
+            );
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 14)
+                .unwrap()
+                .extra
+                .camel_sitting = true;
+
+            let host = &*game as &dyn mod_api::ServerHost;
+            for handle in [wolf, fox_ref, panda_ref, camel_ref] {
+                assert_eq!(handle.is_sitting(host), Some(true));
+            }
+            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 11);
+            assert_eq!(stale.is_sitting(host), None);
+
+            // A removal-queued mob is stale on the server too.
+            game.mobs.iter_mut().find(|m| m.id == 11).unwrap().removed = true;
+            assert_eq!(wolf.is_sitting(&*game as &dyn mod_api::ServerHost), None);
+        });
+
+        with_client_game(|game| {
+            let _server = logged_client(game);
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            let local = game.entity(7).unwrap();
+            game.spawn_entity(21, 21, "minecraft:wolf", [1.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(22, 22, "minecraft:fox", [2.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(23, 23, "minecraft:panda", [3.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(24, 24, "minecraft:camel", [4.0, 0.0, 0.0], [0.0; 3]);
+            game.spawn_entity(25, 25, "minecraft:cow", [5.0, 0.0, 0.0], [0.0; 3]);
+            let wolf = game.entity(21).unwrap();
+            let fox_ref = game.entity(22).unwrap();
+            let panda_ref = game.entity(23).unwrap();
+            let camel_ref = game.entity(24).unwrap();
+            let cow = game.entity(25).unwrap();
+
+            let host = &*game as &dyn mod_api::ClientHost;
+            assert_eq!(local.is_sitting(host), None);
+            assert_eq!(cow.is_sitting(host), None);
+            for handle in [wolf, fox_ref, panda_ref, camel_ref] {
+                assert_eq!(handle.is_sitting(host), Some(false));
+            }
+
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 21)
+                .unwrap()
+                .extra
+                .sitting_pose = true;
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == 22)
+                .unwrap()
+                .extra
+                .ints[0] = fox::SITTING;
+            panda::set_flags(
+                game.mobs.iter_mut().find(|m| m.id == 23).unwrap(),
+                panda::FLAG_SIT,
+            );
+            camel::set_synced_pose_tick(game.mobs.iter_mut().find(|m| m.id == 24).unwrap(), -1);
+
+            let host = &*game as &dyn mod_api::ClientHost;
+            for handle in [wolf, fox_ref, panda_ref, camel_ref] {
+                assert_eq!(handle.is_sitting(host), Some(true));
+            }
+            let stale = EntityRef::new(mod_api::WorldEpoch::new(0), 21);
+            assert_eq!(stale.is_sitting(host), None);
+
+            game.handle_packet(play::Clientbound::RemoveEntities(play::RemoveEntities {
+                ids: vec![21],
+            }))
+            .unwrap();
+            assert_eq!(wolf.is_sitting(&*game as &dyn mod_api::ClientHost), None);
+        });
     }
 }

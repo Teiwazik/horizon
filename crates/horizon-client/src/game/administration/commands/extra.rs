@@ -12,13 +12,17 @@ use horizon_client::{
     snbt,
     text::{self, ClickEvent, InlineObject, Style, Text},
 };
-use horizon_core::nbt::{JavaString, Tag};
+use horizon_core::{identifier::Identifier, nbt::Tag};
 use horizon_gameplay::commands::profiler::filename_date_time;
 use horizon_protocol::packets::{
     Empty,
     play::{self, Clientbound as C, DialogHolder},
 };
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    io::Write,
+    time::{Duration, Instant},
+};
 
 /// A `/fetchprofile` lookup in flight: what it resolves, the message ids it
 /// answers with (`commands.fetchprofile.<kind>.success|failure`), the
@@ -28,6 +32,42 @@ pub(in crate::game) struct ProfileFetch {
     kind: &'static str,
     argument: Text,
     source: Option<super::execute::Source>,
+}
+
+/// A running `/perf` recording (`ActiveMetricsRecorder`): it ends by
+/// itself ten seconds after it began, or at `/perf stop` — which only
+/// sets `kill` (`end()`'s kill switch); the finish itself, with its
+/// lines, happens at the tick's end (`endTick`).
+pub(in crate::game) struct PerfRecording {
+    started: Instant,
+    ticks: u64,
+    source: super::execute::Source,
+    /// The recording was started from the dedicated server's console:
+    /// its lines go to the console log, wherever they are told at the
+    /// tick's end, not to a player's chat.
+    console: bool,
+    /// Started over RCON (`RconConsoleSource`): its buffer is cleared
+    /// per command, so the tick-end lines are lost, as vanilla loses
+    /// them — the recording and its report still happen.
+    rcon: bool,
+    kill: bool,
+}
+
+/// A `/perf start` waiting for its tick (`willStartRecordingMetrics`):
+/// the source that asked, and whether it was the console or RCON.
+pub(in crate::game) struct PerfStart {
+    source: super::execute::Source,
+    console: bool,
+    rcon: bool,
+}
+
+/// `PerfCommand.saveResults`' two failures: allocating the report name
+/// (`FileUtil.findAvailableName`'s `IOException`, the one its catch
+/// answers with `commands.perf.reportFailed`) and writing the zip
+/// (uncaught there).
+enum PerfReportError {
+    NameAllocation,
+    Write(String),
 }
 
 /// `ResolvableProfile.CODEC` of a resolved profile as NBT (`id` as an int
@@ -126,7 +166,14 @@ pub(in crate::game) struct CommandExtras {
     pub profile_fetches: Vec<ProfileFetch>,
     /// The `/jfr start` recording: when it started and the tick count then.
     pub jfr: Option<(Instant, u64, String)>,
-    /// Waypoint icons changed by `/waypoint modify`.
+    /// `/perf start` (`MinecraftServer.willStartRecordingMetrics`): the
+    /// recording starts with the next tick, from the source that asked.
+    pub perf_delay: Option<PerfStart>,
+    /// The running `/perf` recording: when it started (the tick it began
+    /// on), the tick count then, and the source its stopped and report
+    /// lines go to (`PerfCommand`'s captured consumers).
+    pub perf: Option<PerfRecording>,
+    /// Local player and entity icons. Guests carry their own across region transfers.
     pub waypoint_icons: HashMap<Target, Icon>,
     /// `/datapack disable vanilla` took the built-in pack out of the selection.
     pub vanilla_disabled: bool,
@@ -248,6 +295,26 @@ impl Game<'_> {
             self.cmds.profiler_delay = false;
             self.cmds.profiler = Some((Instant::now(), self.ticks));
         }
+        // `MinecraftServer.createProfiler`: a `/perf start` begins with
+        // this tick (`willStartRecordingMetrics`).
+        if let Some(start) = self.cmds.perf_delay.take() {
+            self.cmds.perf = Some(PerfRecording {
+                started: Instant::now(),
+                ticks: self.ticks,
+                source: start.source,
+                console: start.console,
+                rcon: start.rcon,
+                kill: false,
+            });
+        }
+        // `ActiveMetricsRecorder.endTick`: the recording ends here, at
+        // the tick's end — its ten seconds (`PROFILING_MAX_DURATION_SECONDS`)
+        // run out, or `/perf stop` set the kill switch (`end()`).
+        if self.cmds.perf.as_ref().is_some_and(|rec| {
+            rec.kill || rec.started.elapsed() >= Duration::from_secs(10)
+        }) {
+            self.finish_perf_recording();
+        }
         self.tick_profile_fetches();
         self.tick_camera();
         self.tick_waypoints();
@@ -319,23 +386,26 @@ impl Game<'_> {
     /// joins tracked when transmitting; a changed range takes effect when the
     /// entity next ticks (`LivingEntity.onAttributeUpdated`), and
     /// `/waypoint modify` re-tracks its waypoint whatever its range.
-    fn waypoint_transmitters(&mut self) -> Vec<Target> {
-        if self.cmds.waypoints.is_none() {
-            let tracked = if self.transmit_range(Target::Player) > 0.0 {
+    fn refresh_waypoint_transmitters(&mut self) {
+        let mut tracked = self.cmds.waypoints.take().unwrap_or_else(|| {
+            if self.transmit_range(Target::Player) > 0.0 {
                 vec![self.waypoint_target(Target::Player)]
             } else {
                 Vec::new()
-            };
-            self.cmds.waypoints = Some(tracked);
-        }
-        let tracked = self.cmds.waypoints.clone().unwrap_or_default();
-        let alive: Vec<Target> = tracked
-            .into_iter()
-            .filter(|t| self.target_position(*t).is_some())
-            .collect();
-        self.cmds.waypoints = Some(alive.clone());
-        alive
-            .into_iter()
+            }
+        });
+        tracked.retain(|t| self.target_position(*t).is_some());
+        self.cmds.waypoints = Some(tracked);
+    }
+
+    fn waypoint_transmitters(&mut self) -> Vec<Target> {
+        self.refresh_waypoint_transmitters();
+        self.cmds
+            .waypoints
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .copied()
             .map(|t| match t {
                 Target::Guest(conn) if self.lan_acting == Some(conn) => Target::Player,
                 _ => t,
@@ -349,7 +419,7 @@ impl Game<'_> {
         if dirty.is_empty() {
             return;
         }
-        self.waypoint_transmitters();
+        self.refresh_waypoint_transmitters();
         for t in dirty {
             let on = self.transmit_range(t) > 0.0;
             if let Some(tracked) = self.cmds.waypoints.as_mut() {
@@ -361,17 +431,12 @@ impl Game<'_> {
         }
     }
     pub(in crate::game) fn waypoint_icon(&self, t: Target) -> Icon {
-        self.cmds
-            .waypoint_icons
-            .get(&self.waypoint_target(t))
-            .cloned()
-            // The player's own icon comes back from their saved `locator_bar_icon`.
-            .or_else(|| {
-                (t == Target::Player)
-                    .then(|| Self::waypoint_icon_from_saved(self.level.player_extra.as_ref()))
-                    .flatten()
-            })
-            .unwrap_or_default()
+        match self.waypoint_target(t) {
+            Target::Guest(conn) => self.command_guest(conn).map(|g| &g.waypoint_icon),
+            other => self.cmds.waypoint_icons.get(&other),
+        }
+        .cloned()
+        .unwrap_or_default()
     }
     /// `WaypointArgument.getWaypoint`.
     fn waypoint_arg(&mut self, ctx: &Context) -> R<Target> {
@@ -448,12 +513,12 @@ impl Game<'_> {
         let style_literal = ctx.literals.iter().any(|l| l == "style");
         let message = if style_literal {
             icon.style = if ctx.literals.iter().any(|l| l == "reset") {
-                "minecraft:default".into()
+                Icon::default().style
             } else {
-                match ctx.get("style") {
-                    Some(Arg::Resource(s)) => s.clone(),
-                    _ => "minecraft:default".into(),
-                }
+                let Some(Arg::Resource(style)) = ctx.get("style") else {
+                    return Err(err("argument.id.invalid", &[]));
+                };
+                Identifier::parse(style).map_err(|_| err("argument.id.invalid", &[]))?
             };
             Text::translate("commands.waypoint.modify.style", &[])
         } else if ctx.literals.iter().any(|l| l == "reset") {
@@ -488,12 +553,20 @@ impl Game<'_> {
     }
     /// `WaypointCommand.mutateIcon`: untrack, change, track again.
     pub(in crate::game) fn set_waypoint_icon(&mut self, t: Target, icon: Icon) {
-        if t == Target::Player {
-            Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
-        }
         let t = self.waypoint_target(t);
-        self.cmds.waypoint_icons.insert(t, icon);
-        self.waypoint_transmitters();
+        if let Target::Guest(conn) = t {
+            // The guest's saved compound is lent out during a turn. Project the live
+            // icon when saving the guest, not into whichever compound is here now.
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |g| g.waypoint_icon = icon);
+            }
+        } else {
+            if t == Target::Player {
+                Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
+            }
+            self.cmds.waypoint_icons.insert(t, icon);
+        }
+        self.refresh_waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
             tracked.push(t);
@@ -723,8 +796,14 @@ impl Game<'_> {
         let mut targets = self.entities(ctx, "targets", true).unwrap_or_default();
         // A connectionless player a mod made (`Host::fake_player`) is no
         // selector's player (`PlayerList`), though `/kick` reaches it as it
-        // reaches a guest.
-        if let Some(s) = &selector {
+        // reaches a guest. For a named target this is only a fallback: when
+        // the selector already found a real player of that name, a fake
+        // sharing the name is a different identity and is not kicked too.
+        let named_hit = selector
+            .as_ref()
+            .is_some_and(|s| s.player_name.is_some())
+            && !targets.is_empty();
+        if let (Some(s), false) = (&selector, named_hit) {
             targets.extend(
                 self.lan
                     .iter()
@@ -782,7 +861,11 @@ impl Game<'_> {
             {
                 continue;
             }
-            if let Some(lan) = self.lan.as_mut() {
+            if self.is_dedicated_server() {
+                // The dedicated server's kick event, as its console recorded
+                // it (`Game::kick_conn`).
+                self.kick_conn(conn, tag.clone());
+            } else if let Some(lan) = self.lan.as_mut() {
                 lan.hub.kick(conn, tag.clone());
             }
             // `KickCommand.kickPlayers` names them by `Player.getDisplayName`.
@@ -1109,6 +1192,218 @@ impl Game<'_> {
         horizon_gameplay::commands::profiler::jfr(self, ctx)
     }
 
+    /// `/perf start|stop` (PerfCommand, dedicated servers). Both return 0.
+    /// `startProfilingDedicatedServer` asks only whether a recording is
+    /// active (`isRecordingMetrics`): one still waiting for its first tick
+    /// has not begun, so starting again merely replaces its consumers, and
+    /// `stopProfilingDedicatedServer` before that tick fails notRunning
+    /// while the pending start stands. `stopProfilingDedicatedServer`
+    /// calls `finishRecordingMetrics`, whose `end()` only sets the kill
+    /// switch: the recording — kill switch set or its stop asked twice —
+    /// is still active until the tick's end finishes it, so a same-tick
+    /// `/perf start` still fails alreadyRunning and a second stop still
+    /// answers 0. The recording itself runs on the tick profiler's
+    /// timing (Horizon has no metric samplers); the tick-end finish
+    /// reports the run and saves the `debug/profiling` zip to the source
+    /// that started it.
+    pub(super) fn cmd_perf(&mut self, id: &str) -> R<i32> {
+        if id == "perf.start" {
+            if self.cmds.perf.is_some() {
+                return Err(err("commands.perf.alreadyRunning", &[]));
+            }
+            // A guest's typed command runs with the guest's body swapped
+            // in and `lan_acting` set, but no `command_source`: capture
+            // falls back to the player-shaped source, so the recording
+            // names the guest from `lan_acting` itself — the tick-end
+            // lines go to that guest's connection, not the local chat.
+            // Only then: an explicit source already names its guest —
+            // `/execute as <guest B> run perf start` under guest A's turn
+            // forks `with_source(Guest(B))` without entering B's turn,
+            // and clobbering it with `lan_acting` (A) would send B's
+            // lines to A. (A quiet guest's silent source behaves the
+            // same: captured as-is, its lines stay suppressed.)
+            let source = match self.command_source {
+                Some(explicit) => explicit,
+                None => {
+                    let mut source = self.player_source();
+                    if let Some(conn) = self.lan_acting {
+                        source.entity = Some(Target::Guest(conn));
+                    }
+                    source
+                }
+            };
+            self.cmds.perf_delay = Some(PerfStart {
+                source,
+                console: self.console_broadcast.is_some(),
+                rcon: self.rcon_source,
+            });
+            self.feedback(Text::translate("commands.perf.started", &[]));
+            return Ok(0);
+        }
+        let Some(rec) = self.cmds.perf.as_mut() else {
+            return Err(err("commands.perf.notRunning", &[]));
+        };
+        rec.kill = true;
+        Ok(0)
+    }
+
+    /// `ActiveMetricsRecorder.endTick`'s finish: `PerfCommand.whenStopped`
+    /// then `saveResults`, at the tick's end. The lines are gathered
+    /// under the starting source and then delivered on its own channel —
+    /// there is no command running now to carry them: the console log
+    /// for a console start, the guest's connection for a guest's, and
+    /// the player's chat (an outer capture, else the local chat) for a
+    /// player's. `commands.perf.reportFailed` is only for allocating
+    /// the report name (`saveResults`' catch); a zip that cannot be
+    /// written goes nowhere, as its exception propagates in vanilla.
+    fn finish_perf_recording(&mut self) {
+        let Some(rec) = self.cmds.perf.take() else {
+            return;
+        };
+        let seconds = rec.started.elapsed().as_nanos() as f64 / 1.0e9;
+        let ticks = self.ticks.saturating_sub(rec.ticks) as f64;
+        let outer_source = self.command_source.replace(rec.source);
+        let outer_capture = self.chat_capture.take();
+        self.chat_capture = Some(Vec::new());
+        // A console source accepts success whatever `send_command_feedback`
+        // says (`console_line_telling` marks it for the command's run);
+        // at the tick's end the mark has to be set again to gather its lines.
+        let outer_console = rec
+            .console
+            .then(|| self.console_broadcast.replace(true))
+            .flatten();
+        self.feedback(Text::translate(
+            "commands.perf.stopped",
+            &[
+                Text::literal(horizon_core::java_number::format_fixed(seconds, 2)),
+                num(ticks as i64),
+                Text::literal(horizon_core::java_number::format_fixed(
+                    ticks / seconds,
+                    2,
+                )),
+            ],
+        ));
+        match self.save_perf_report(seconds, ticks) {
+            Ok(name) => self.feedback(Text::translate(
+                "commands.perf.reportSaved",
+                &[Text::literal(name)],
+            )),
+            Err(PerfReportError::NameAllocation) => {
+                self.command_failure(Text::translate("commands.perf.reportFailed", &[]))
+            }
+            Err(PerfReportError::Write(e)) => {
+                log::error!("Horizon: could not save the perf report: {e}");
+            }
+        }
+        let lines = self.chat_capture.take().unwrap_or_default();
+        self.chat_capture = outer_capture;
+        self.command_source = outer_source;
+        if rec.console {
+            self.console_broadcast = outer_console;
+        }
+        self.deliver_perf_lines(&rec, lines);
+    }
+
+    /// The tick-end finish lines on the starting source's channel: see
+    /// [`finish_perf_recording`](Self::finish_perf_recording).
+    fn deliver_perf_lines(&mut self, rec: &PerfRecording, lines: Vec<Text>) {
+        use horizon_protocol::packets::play::{Clientbound as C, SystemChat};
+
+        if rec.rcon {
+            // `RconConsoleSource` clears its buffer per command: the
+            // tick-end lines were told to it after its command ended,
+            // and are lost — the finish and its report still happened.
+            return;
+        }
+        if rec.console {
+            // `console_run_line` logs a console command's captured lines
+            // the same way; at the tick's end no command owns the capture.
+            for line in &lines {
+                crate::game::dedicated::log(
+                    "INFO",
+                    &format!("System chat: {}", line.plain()),
+                );
+            }
+            return;
+        }
+        if let Some(Target::Guest(conn)) = rec.source.entity
+            && self.lan_acting != Some(conn)
+            && let Some(host) = &self.lan
+        {
+            for line in &lines {
+                host.hub.send_to(
+                    conn,
+                    &C::SystemChat(SystemChat {
+                        content: horizon_client::lan::data::component_nbt(&line.component()),
+                        overlay: false,
+                    }),
+                );
+            }
+            return;
+        }
+        match self.chat_capture.as_mut() {
+            Some(capture) => capture.extend(lines),
+            None => {
+                for line in lines {
+                    self.system_message_local(line);
+                }
+            }
+        }
+    }
+
+    /// `PerfCommand.saveResults`: `debug/profiling/<date>-<level>-<version>.zip`,
+    /// the name from `FileUtil.findAvailableName` (sanitized — dots
+    /// included — with the ` (n)` counter), holding `system.txt` and the
+    /// run's timing, and the file's name back. Horizon records no metric
+    /// samplers, so the timing stands in for the recorder's file, as
+    /// `/jfr`'s dump stands in for a JFR file; and `system.txt` carries
+    /// `/version`'s lines where vanilla writes its `SystemReport`.
+    fn save_perf_report(&self, seconds: f64, ticks: f64) -> Result<String, PerfReportError> {
+        use horizon_core::version::VERSION_ID;
+
+        let dir = std::env::current_dir()
+            .map_err(|_| PerfReportError::NameAllocation)?
+            .join("debug")
+            .join("profiling");
+        std::fs::create_dir_all(&dir).map_err(|_| PerfReportError::NameAllocation)?;
+        let base = format!(
+            "{}-{}-{VERSION_ID}",
+            filename_date_time(),
+            self.level.name
+        );
+        let name = crate::title::world_folder::available_file_name(&base, ".zip", |f| {
+            dir.join(f).exists()
+        })
+        .ok_or(PerfReportError::NameAllocation)?;
+        let mut system = String::new();
+        for line in self.version_lines() {
+            system.push_str(&line.plain());
+            system.push('\n');
+        }
+        let timing = serde_json::json!({
+            "environment": "server",
+            "seconds": seconds,
+            "ticks": ticks as u64,
+        })
+        .to_string();
+        let write = |zip: &mut zip::ZipWriter<std::fs::File>| -> Result<(), String> {
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("system.txt", options)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(system.as_bytes()).map_err(|e| e.to_string())?;
+            zip.start_file("metrics.json", options)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(timing.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let mut zip = zip::ZipWriter::new(
+            std::fs::File::create(dir.join(&name)).map_err(|e| PerfReportError::Write(e.to_string()))?,
+        );
+        write(&mut zip).map_err(PerfReportError::Write)?;
+        zip.finish().map_err(|e| PerfReportError::Write(e.to_string()))?;
+        Ok(name)
+    }
+
     /// `VersionCommand.dumpVersion`'s lines: Horizon reports the version it
     /// implements.
     pub(in crate::game) fn version_lines(&self) -> Vec<Text> {
@@ -1215,40 +1510,23 @@ impl Game<'_> {
         }
     }
 }
+
 impl Game<'_> {
-    /// `LivingEntity.readAdditionalSaveData`'s `locator_bar_icon`
-    /// (`Waypoint.Icon.CODEC`: a required `style` and an optional int `color`).
-    /// None when the key is missing or does not decode, which is the default icon.
-    fn waypoint_icon_from_saved(entity: Option<&Tag>) -> Option<Icon> {
-        let icon = entity?.get("locator_bar_icon")?;
-        let Some(Tag::String(style)) = icon.get("style") else {
-            return None;
-        };
-        let color = match icon.get("color") {
-            Some(Tag::Int(rgb)) => Some(*rgb),
-            _ => None,
-        };
-        Some(Icon {
-            style: style.to_string_lossy(),
-            color,
-        })
+    /// `LivingEntity.readAdditionalSaveData`: a missing or invalid icon leaves the default.
+    pub(in crate::game) fn waypoint_icon_from_saved(entity: Option<&Tag>) -> Option<Icon> {
+        Icon::from_nbt(entity?.get(Icon::SAVE_KEY)?)
     }
-    /// `LivingEntity.addAdditionalSaveData`'s `locator_bar_icon`: written only
-    /// when the icon `hasData`, so any other icon takes the key out.
+
+    /// `LivingEntity.addAdditionalSaveData`: resetting the owner's icon removes the
+    /// key without creating a player compound just to hold the default.
     fn save_waypoint_icon(icon: &Icon, entity: &mut Option<Tag>) {
-        if icon.style == "minecraft:default" && icon.color.is_none() {
-            if let Some(Tag::Compound(map)) = entity {
-                map.remove(&JavaString::from("locator_bar_icon"));
+        if let Some(value) = icon.to_nbt() {
+            let tag = entity.get_or_insert_with(|| Tag::Compound(Default::default()));
+            if let Tag::Compound(map) = tag {
+                map.insert(Icon::SAVE_KEY.into(), value);
             }
-            return;
-        }
-        let mut fields = vec![("style", Tag::String(icon.style.as_str().into()))];
-        if let Some(rgb) = icon.color {
-            fields.push(("color", Tag::Int(rgb)));
-        }
-        if let Tag::Compound(map) = entity.get_or_insert_with(|| Tag::Compound(Default::default()))
-        {
-            map.insert("locator_bar_icon".into(), Tag::compound(fields));
+        } else if let Some(Tag::Compound(map)) = entity {
+            map.remove(&Icon::SAVE_KEY.into());
         }
     }
 }
@@ -1260,7 +1538,7 @@ mod waypoint_icon_save_tests {
 
     fn icon(style: &str, color: Option<i32>) -> Icon {
         Icon {
-            style: style.into(),
+            style: Identifier::parse(style).unwrap(),
             color,
         }
     }
@@ -1331,12 +1609,40 @@ mod waypoint_icon_save_tests {
         let no_style =
             Tag::compound([("locator_bar_icon", Tag::compound([("color", Tag::Int(5))]))]);
         assert_eq!(Game::waypoint_icon_from_saved(Some(&no_style)), None);
+        // Invalid saved style text fails decode so loading falls back to the default icon.
+        for bad_style in ["minecraft:UPPER", "..:default", "bad style"] {
+            let bad = Tag::compound([(
+                "locator_bar_icon",
+                Tag::compound([
+                    ("style", Tag::String(bad_style.into())),
+                    ("color", Tag::Int(5)),
+                ]),
+            )]);
+            assert_eq!(
+                Game::waypoint_icon_from_saved(Some(&bad)),
+                None,
+                "invalid saved style {bad_style:?} should fall back to default"
+            );
+        }
+        // Unqualified saved style normalizes to the default namespace.
+        let unqualified = Tag::compound([(
+            "locator_bar_icon",
+            Tag::compound([("style", Tag::String("bowtie".into()))]),
+        )]);
+        assert_eq!(
+            Game::waypoint_icon_from_saved(Some(&unqualified)),
+            Some(icon("minecraft:bowtie", None))
+        );
     }
 }
 
 #[cfg(test)]
 #[path = "spectate_tests.rs"]
 mod spectate_tests;
+
+#[cfg(test)]
+#[path = "perf_command_tests.rs"]
+mod perf_command_tests;
 
 #[cfg(test)]
 mod kick_selector_tests;

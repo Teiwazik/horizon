@@ -8,7 +8,7 @@ Everything `horizon-server` offers a host or a tool: its commands, every `server
 `horizon-server help` prints:
 
 ```text
-horizon-server: host a Horizon (Minecraft Java Edition 26.3) server
+horizon-server: host a Horizon (Minecraft Java Edition 26.4.1) server
 
 Usage: horizon-server [--dir DIR] <command>
 
@@ -40,6 +40,9 @@ Usage: horizon-server [--dir DIR] <command>
               Put a backup's world in place (the current one is kept in backups/); a running
               server restarts with it. --dimension (like minecraft:the_nether) brings back only
               that dimension and leaves the rest of the world as it is
+  convert [--world PATH] --into native|anvil [--verify] [--keep-staging]
+              Experimental: convert the stopped server's world (or PATH) between Anvil and native
+              chunk storage using the server's configured game binary and resources; keeps backups
   service install|uninstall|print [--system]
               Start the server at boot or login: a systemd unit on Linux (--system: for every user,
               with sudo), a launchd agent on macOS, a task at logon on Windows

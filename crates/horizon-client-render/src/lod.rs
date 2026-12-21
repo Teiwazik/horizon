@@ -397,7 +397,20 @@ impl PartialEq<Vec<Span>> for Spans {
         self.as_slice() == other.as_slice()
     }
 }
-type ReduceEvent = (i16, (BlockStateId, u16, u16), i32);
+/// One end of a column span in the sweep, and whether the span is rooted:
+/// part of a run attached to the footprint's ground.
+#[derive(Clone, Copy)]
+struct ReduceEvent {
+    material: (BlockStateId, u16, u16),
+    /// +1 where the span starts, -1 where it ends.
+    change: i32,
+    y: i16,
+    /// The span's run is grounded: it starts on the footprint's floor, above
+    /// a gap the footprint covers (a cave, an island's lower layers), or is
+    /// itself most of the footprint at its start (a roof, a dense layer), or
+    /// it touches a rooted span below it.
+    rooted: bool,
+}
 type ReduceVote = ((BlockStateId, u16), i32);
 
 /// Output buffer for [`reduce_spans_into`], letting standalone reductions stay
@@ -430,40 +443,208 @@ impl SpanSink for Spans {
 }
 
 /// Sweep-line reduction of a `width x width` footprint starting at `(x, z)`,
-/// appending merged spans directly into `out`.
+/// appending merged spans directly into `out`. `sorted` is scratch for the
+/// counting sort below; it swaps buffers with `events`, so both stay reused
+/// across cells just as `events`/`votes` are.
+///
+/// A height is drawn in two cases: most of the footprint holds a block there,
+/// or most of the columns that hold one are rooted in the ground. A run is
+/// rooted when it starts on the footprint's floor, above a gap the footprint
+/// covers (a cave under it, an island's lower layers), or is itself most of
+/// the footprint at its start (a roof over a footprint-wide cave, a dense
+/// terrace): that is the terrain's own rock, a slope's peak, or a trunk on the
+/// ground, and the spans touching it above keep its root. A gap open to the
+/// air leaves a run floating: a tree crown over grass, leaves over a void, an
+/// overhang. Material is still voted among the occupied columns; when
+/// floating foliage at a height outvotes a rooted trunk, pillar or peak that
+/// shares it, the rooted material is kept on its own, so a crown never cuts
+/// its support in pieces. Sparse floating occupancy is neither most of the
+/// footprint nor rooted, so it does not fill the cell: one tree in a wide cell
+/// used to paint the whole cell at crown height and close a cherry grove into
+/// pink slabs. Rooted occupancy keeps slopes and peaks, pillars, and a lone
+/// trunk (one column of 16 or 256) attached to the crown it holds up, at every
+/// width; a run over open air is kept only when it covers most of the cell.
+/// The footprint's span ends are sorted twice (coverage profile and material
+/// events), once each, and swept once; no column is rescanned per gap.
 fn reduce_spans_into<'a>(
     get_spans: impl Fn(usize, usize) -> &'a [Span],
     x: usize,
     z: usize,
     width: usize,
     events: &mut Vec<ReduceEvent>,
+    sorted: &mut Vec<ReduceEvent>,
     votes: &mut Vec<ReduceVote>,
+    rooted_votes: &mut Vec<ReduceVote>,
+    coverage: &mut Vec<(i16, i32)>,
     out: &mut impl SpanSink,
 ) {
     events.clear();
     votes.clear();
+    rooted_votes.clear();
+    coverage.clear();
+    // The footprint's floor: the world floor when any column reaches it,
+    // otherwise the lowest span of columns floating above a void. The same
+    // pass collects the span ends for the coverage profile below.
+    let columns = (width * width) as i32;
+    let mut floor = i16::MAX;
     for dz in z..z + width {
         for dx in x..x + width {
-            for span in get_spans(dx, dz) {
-                let material = (span.state, span.biome, span.light);
-                events.push((span.min, material, 1));
-                events.push((span.max, material, -1));
+            let spans = get_spans(dx, dz);
+            if let Some(first) = spans.first() {
+                floor = floor.min(first.min);
+            }
+            for span in spans {
+                coverage.push((span.min, 1));
+                coverage.push((span.max, -1));
             }
         }
     }
-    events.sort_unstable_by_key(|event| event.0);
+    // Turn the span ends into a coverage profile: how many columns hold a
+    // block from each event height up to the next. A gap whose block just
+    // below a run (`y`) is covered is underground — a cave under a trunk or a
+    // terrace, the lower layers of a floating island — so the run above it is
+    // ground; a gap open to the air leaves the run floating (a crown over
+    // grass, an overhang's underside). A run that is itself most of the
+    // footprint at its start is a roof or a dense layer, ground too, even when
+    // the cave under it fills the footprint. A crown whose leaves are its
+    // lowest span over a void is neither covered, so it is not rooted. One
+    // sort answers every run start; rescanning the columns per gap would be
+    // quadratic at the widest cells.
+    coverage.sort_unstable_by_key(|&(y, _)| y);
+    let mut occupied_so_far = 0;
+    let mut kept = 0;
+    let mut index = 0;
+    while index < coverage.len() {
+        let y = coverage[index].0;
+        let mut change = 0;
+        while index < coverage.len() && coverage[index].0 == y {
+            change += coverage[index].1;
+            index += 1;
+        }
+        occupied_so_far += change;
+        coverage[kept] = (y, occupied_so_far);
+        kept += 1;
+    }
+    coverage.truncate(kept);
+    let covered = |y: i16| -> bool {
+        let occupied = match coverage.binary_search_by_key(&y, |&(height, _)| height) {
+            Ok(index) => coverage[index].1,
+            Err(0) => 0,
+            Err(index) => coverage[index - 1].1,
+        };
+        occupied * 2 > columns
+    };
+    let mut lo = i16::MAX;
+    let mut hi = i16::MIN;
+    for dz in z..z + width {
+        for dx in x..x + width {
+            let mut previous: Option<(i16, bool)> = None;
+            for span in get_spans(dx, dz) {
+                let rooted = match previous {
+                    None => span.min == floor || covered(span.min - 1) || covered(span.min),
+                    Some((max, previous_rooted)) if max == span.min => previous_rooted,
+                    // The run starts above a gap: underground when the
+                    // footprint is solid under it, or when the run is itself
+                    // most of the footprint at its start (a roof).
+                    Some(_) => covered(span.min - 1) || covered(span.min),
+                };
+                let material = (span.state, span.biome, span.light);
+                events.push(ReduceEvent {
+                    material,
+                    change: 1,
+                    y: span.min,
+                    rooted,
+                });
+                events.push(ReduceEvent {
+                    material,
+                    change: -1,
+                    y: span.max,
+                    rooted,
+                });
+                lo = lo.min(span.min).min(span.max);
+                hi = hi.max(span.min).max(span.max);
+                previous = Some((span.max, rooted));
+            }
+        }
+    }
+    // The sweep only reads events grouped by y in ascending order: a segment
+    // is emitted before any event at its top y is applied, and the vote,
+    // light and rooted updates within one y commute (all are additive), so
+    // any intra-y order yields the same spans. Terrain spans live in a few
+    // hundred y values, so for a large footprint a counting sort over that
+    // range replaces the unstable sort's comparisons and moves; small
+    // footprints keep the sort.
+    let range = (i32::from(hi) - i32::from(lo) + 1) as usize;
+    if events.len() >= 128 && (1..=512).contains(&range) {
+        let mut starts = [0u32; 512];
+        for event in events.iter() {
+            starts[(i32::from(event.y) - i32::from(lo)) as usize] += 1;
+        }
+        let mut next = 0u32;
+        for slot in &mut starts[..range] {
+            let count = *slot;
+            *slot = next;
+            next += count;
+        }
+        sorted.clear();
+        sorted.resize(
+            events.len(),
+            ReduceEvent {
+                material: (BlockStateId(0), 0, 0),
+                change: 0,
+                y: 0,
+                rooted: false,
+            },
+        );
+        for &event in events.iter() {
+            let slot = &mut starts[(i32::from(event.y) - i32::from(lo)) as usize];
+            sorted[*slot as usize] = event;
+            *slot += 1;
+        }
+        std::mem::swap(events, sorted);
+    } else {
+        events.sort_unstable_by_key(|event| event.y);
+    }
     let mut emitted = false;
     let mut sky = [0i32; 16];
     let mut block = [0i32; 16];
     let mut occupied = 0;
+    let mut rooted = 0;
     let mut bottom = MIN_Y as i16;
-    for &(y, material, change) in events.iter() {
+    for event in events.iter() {
+        let (y, material, change) = (event.y, event.material, event.change);
         if bottom < y {
-            if occupied > 0
-                && let Some(&((state, biome), _)) = votes.iter().max_by_key(|&(material, count)| {
-                    (*count, std::cmp::Reverse((material.0.0, material.1)))
-                })
-            {
+            let chosen = if occupied == 0 {
+                None
+            } else if occupied * 2 > columns || rooted * 2 > occupied {
+                votes
+                    .iter()
+                    .max_by_key(|&(material, count)| {
+                        (*count, std::cmp::Reverse((material.0.0, material.1)))
+                    })
+                    .map(|&((state, biome), _)| (state, biome))
+            } else if rooted > 0 {
+                // Floating foliage at this height can outvote a rooted trunk,
+                // pillar or peak that shares it. Keep the rooted material when
+                // nothing unrooted uses it, so a crown never cuts its support
+                // into pieces; a crown on its own (nothing rooted here) still
+                // takes the majority gate above and is dropped when sparse.
+                rooted_votes
+                    .iter()
+                    .filter(|&&((state, biome), count)| {
+                        count > 0
+                            && votes
+                                .iter()
+                                .all(|&(other, total)| other != (state, biome) || total == count)
+                    })
+                    .max_by_key(|&(material, count)| {
+                        (*count, std::cmp::Reverse((material.0.0, material.1)))
+                    })
+                    .map(|&((state, biome), _)| (state, biome))
+            } else {
+                None
+            };
+            if let Some((state, biome)) = chosen {
                 // Lighting must not split votes for the same material.
                 // Reduction can expose buried faces; retain the brightest
                 // actual light in this occupied footprint, per channel.
@@ -492,9 +673,19 @@ fn reduce_spans_into<'a>(
             bottom = y;
         }
         occupied += change;
+        if event.rooted {
+            rooted += change;
+        }
         sky[usize::from((material.2 >> 4) & 15)] += change;
         block[usize::from((material.2 >> 12) & 15)] += change;
         let material = (material.0, material.1);
+        if event.rooted {
+            if let Some(vote) = rooted_votes.iter_mut().find(|vote| vote.0 == material) {
+                vote.1 += change;
+            } else {
+                rooted_votes.push((material, change));
+            }
+        }
         if let Some(vote) = votes.iter_mut().find(|vote| vote.0 == material) {
             vote.1 += change;
         } else {
@@ -1128,21 +1319,42 @@ pub struct Column {
 }
 impl Column {
     /// Reduce an entire horizontal footprint, rather than inflating its corner
-    /// column. A height is drawn where any column of the footprint holds a
-    /// block there, in the material most of them hold: anything joined to
-    /// the ground stays joined at every width. Drawing only heights most of
-    /// the footprint held dropped trunks (one column of 16 or 256) under the
-    /// crowns they hold up, and the crowns hung in the air as slabs.
+    /// column. A height is drawn where most of the footprint holds a block
+    /// there, or where most of the occupied columns hold one rooted in the
+    /// ground, in the material most occupied columns hold: a run on the
+    /// footprint's floor, above a gap the footprint covers (a cave under a
+    /// trunk, an island's lower layers), or most of the footprint at its start
+    /// (a roof over a footprint-wide cave, a dense terrace) is rooted, so
+    /// terrain, terraces, pillars and a lone trunk (one column of 16 or 256)
+    /// stay joined to the ground and to the crown they hold up at every width.
+    /// When floating foliage at a height outvotes a rooted trunk, pillar or
+    /// peak that shares it, the rooted material is kept on its own. Sparse
+    /// floating occupancy — a tree crown over grass, leaves over a void, an
+    /// overhang open to the air — is not rooted and not most of the footprint,
+    /// so it no longer fills a wide cell and joins separate trees into slabs.
+    /// Drawing only heights most of the footprint held dropped trunks under
+    /// their crowns, and the crowns hung in the air as slabs.
     pub fn reduced(columns: &[Column; 256], x: usize, z: usize, width: usize) -> Self {
         if width == 1 {
             return columns[z * 16 + x].clone();
         }
         let mut spans = Spans::new();
+        // Size the sweep buffers once from the footprint's span count
+        // instead of paying realloc-and-copy growth on every cell.
+        let mut total = 0usize;
+        for dz in z..z + width {
+            for dx in x..x + width {
+                total += columns[dz * 16 + dx].spans.len();
+            }
+        }
         reduce_spans_into(
             |dx, dz| columns[dz * 16 + dx].spans.as_slice(),
             x,
             z,
             width,
+            &mut Vec::with_capacity(total * 2),
+            &mut Vec::new(),
+            &mut Vec::with_capacity(8),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut spans,
@@ -1382,13 +1594,8 @@ fn unpack_section_light<'a>(
     light: &'a crate::chunk::Light,
     buf: &'a mut [u8; 4096],
 ) -> &'a [u8; 4096] {
-    match light {
-        crate::chunk::Light::Full(a) => a,
-        other => {
-            other.copy_run(0, buf);
-            buf
-        }
-    }
+    light.copy_run(0, buf);
+    buf
 }
 
 #[inline]
@@ -1402,7 +1609,6 @@ fn below_boundary<'a>(
     } else {
         match &sections[sy - 1].light {
             crate::chunk::Light::Uniform(v) => BoundaryLight::Uniform(*v),
-            crate::chunk::Light::Full(a) => BoundaryLight::Slice(&a.as_chunks::<256>().0[15]),
             light => {
                 light.copy_run(15 << 8, buf);
                 BoundaryLight::Slice(buf)
@@ -1422,7 +1628,6 @@ fn above_boundary<'a>(
     } else {
         match &sections[sy + 1].light {
             crate::chunk::Light::Uniform(v) => BoundaryLight::Uniform(*v),
-            crate::chunk::Light::Full(a) => BoundaryLight::Slice(&a.as_chunks::<256>().0[0]),
             light => {
                 light.copy_run(0, buf);
                 BoundaryLight::Slice(buf)
@@ -1441,13 +1646,8 @@ fn below_light_slice<'a>(
         buf.fill(0);
         buf
     } else {
-        match &sections[sy - 1].light {
-            crate::chunk::Light::Full(a) => &a.as_chunks::<256>().0[15],
-            light => {
-                light.copy_run(15 << 8, buf);
-                buf
-            }
-        }
+        sections[sy - 1].light.copy_run(15 << 8, buf);
+        buf
     }
 }
 
@@ -1461,13 +1661,8 @@ fn above_light_slice<'a>(
         buf.fill(0xF0);
         buf
     } else {
-        match &sections[sy + 1].light {
-            crate::chunk::Light::Full(a) => &a.as_chunks::<256>().0[0],
-            light => {
-                light.copy_run(0, buf);
-                buf
-            }
-        }
+        sections[sy + 1].light.copy_run(0, buf);
+        buf
     }
 }
 
@@ -1614,7 +1809,7 @@ fn summarize_global_section(
     let mut below_buf = [0u8; 256];
     let mut above_buf = [0u8; 256];
     section.blocks.unpack(&mut blocks);
-    section.biomes.unpack(&mut biomes);
+    section.quart_biomes(&mut biomes);
     let block_layers = blocks.as_chunks::<256>().0;
     if let crate::chunk::Light::Uniform(v) = section.light {
         let below = below_boundary(sections, sy, &mut below_buf);
@@ -1765,7 +1960,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
                             }
                         }
                     } else {
-                        section.biomes.unpack(&mut biomes);
+                        section.quart_biomes(&mut biomes);
                         for (col, column) in columns.iter_mut().enumerate() {
                             let l0 = pack_span_light(max_light(v, below.get(col)), emission);
                             let l15 = pack_span_light(max_light(v, above.get(col)), emission);
@@ -1795,7 +1990,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
                         }
                     }
                 } else {
-                    section.biomes.unpack(&mut biomes);
+                    section.quart_biomes(&mut biomes);
                     let light_slice = unpack_section_light(&section.light, &mut light_buf);
                     let below = below_light_slice(sections, sy, &mut below_buf);
                     let above = above_light_slice(sections, sy, &mut above_buf);
@@ -1812,7 +2007,7 @@ fn summarize_sections(min_y: i32, sections: &[Arc<Section>], kinds: &[u8]) -> Ar
             }
             SectionBlocks::Paletted => {
                 section.blocks.unpack_ids_mapped(&mut ids, &IDENTITY_256);
-                section.biomes.unpack(&mut biomes);
+                section.quart_biomes(&mut biomes);
                 let id_layers = ids.as_chunks::<256>().0;
                 if let crate::chunk::Light::Uniform(v) = section.light {
                     let below = below_boundary(sections, sy, &mut below_buf);
@@ -2573,7 +2768,10 @@ impl ReducedColumns {
                 let mut offsets = Vec::with_capacity(count + 1);
                 offsets.push(0u32);
                 let mut events = Vec::new();
+                let mut sorted = Vec::new();
                 let mut votes = Vec::new();
+                let mut rooted_votes = Vec::new();
+                let mut coverage = Vec::new();
                 for z in 0..side {
                     for x in 0..side {
                         reduce_spans_into(
@@ -2582,7 +2780,10 @@ impl ReducedColumns {
                             z * width,
                             width,
                             &mut events,
+                            &mut sorted,
                             &mut votes,
+                            &mut rooted_votes,
+                            &mut coverage,
                             &mut spans,
                         );
                         offsets.push(spans.len() as u32);
@@ -2851,6 +3052,7 @@ fn summarize_observed(
 /// bounded set of visited summaries are retained.
 pub struct Lod {
     shared: Arc<Shared>,
+    source: Option<Arc<dyn LodSource>>,
     thread: Option<thread::JoinHandle<()>>,
     mesh_threads: Vec<thread::JoinHandle<()>>,
     results: mpsc::Receiver<Done>,
@@ -2968,6 +3170,38 @@ pub struct Lod {
     /// `LodSource::keeps_observed`: tiles sampled without an observed chunk
     /// are sampled again (`resample_over`).
     keeps_observed: bool,
+    counters: Counters,
+    /// `HORIZON_LOD_MESH_DIGEST=1`: a hash of each accepted tile mesh, for
+    /// `Lod::mesh_digest` (tests of changes that must not change a mesh).
+    mesh_hashes: Option<FxHashMap<TileKey, u64>>,
+}
+/// Every side of a tile's footprint (`mark_data_changed`).
+const ALL_SIDES: u8 = 0b1111;
+/// The sides of a tile (bit 0 west, 1 east, 2 north, 3 south) that cell `index`
+/// lies on. A neighbouring mesh reads only the cells across its own edge.
+fn border_sides(index: usize) -> u8 {
+    let (x, z) = (index % CELLS, index / CELLS);
+    u8::from(x == 0)
+        | u8::from(x == CELLS - 1) << 1
+        | u8::from(z == 0) << 2
+        | u8::from(z == CELLS - 1) << 3
+}
+fn digest_mesh(mesh: &SectionMesh) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytemuck::cast_slice::<_, u8>(&mesh.solid).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&mesh.translucent).hash(&mut h);
+    mesh.packed.hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&mesh.solid_looks).hash(&mut h);
+    bytemuck::cast_slice::<_, u8>(&mesh.translucent_looks).hash(&mut h);
+    h.finish()
+}
+/// Work the far pipeline has done, for `status` (`Lod::counters`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counters {
+    pub tile_samples: u64,
+    pub detail_chunks: u64,
+    pub mesh_jobs: u64,
 }
 impl Lod {
     /// Tiles meshed from now on carry their quads' looks for a shader pack that reads them
@@ -2983,6 +3217,16 @@ impl Lod {
     pub fn new(source: Arc<dyn LodSource>, context: Arc<WorkerContext>) -> Self {
         Self::assemble(Some(source), Some(context), true)
     }
+    pub fn source_invalidated(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.invalidated())
+    }
+    pub fn source_validation_accepted(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.validation_accepted())
+    }
     /// Scheduler-only instance for tests: no worker threads, so a test can
     /// pop the jobs it queued and finish samples itself.
     #[cfg(test)]
@@ -2997,6 +3241,7 @@ impl Lod {
         let keeps_observed = source
             .as_ref()
             .is_some_and(|source| source.keeps_observed());
+        let source_for_status = source.clone();
         let cores = horizon_threads::worker_count();
         let waiting = source.as_ref().and_then(|source| source.waiting_samplers());
         let sampler_threads = sampler_threads(cores, waiting);
@@ -3239,6 +3484,7 @@ impl Lod {
 
         Self {
             shared,
+            source: source_for_status,
             thread: handle,
             mesh_threads,
             results,
@@ -3304,6 +3550,8 @@ impl Lod {
             returning: Vec::new(),
             returned_at: std::time::Instant::now(),
             keeps_observed,
+            counters: Counters::default(),
+            mesh_hashes: std::env::var_os("HORIZON_LOD_MESH_DIGEST").map(|_| FxHashMap::default()),
         }
     }
     /// The solid ground at block column (x, z): its top face's height and
@@ -3370,6 +3618,38 @@ impl Lod {
                 (wanted + CELLS * CELLS, refined + mask)
             })
     }
+    pub fn counters(&self) -> Counters {
+        self.counters
+    }
+    /// Order-free hash of the newest accepted mesh of every active tile
+    /// (`HORIZON_LOD_MESH_DIGEST=1`), with the tile count; None when off.
+    pub fn mesh_digest(&self) -> Option<(u64, usize)> {
+        let hashes = self.mesh_hashes.as_ref()?;
+        if let Some(path) = std::env::var_os("HORIZON_LOD_MESH_DUMP") {
+            let mut lines: Vec<_> = self
+                .active
+                .iter()
+                .filter_map(|key| Some((key.level, key.x, key.z, hashes.get(key)?)))
+                .collect();
+            lines.sort_unstable();
+            let text: String = lines
+                .iter()
+                .map(|(level, x, z, hash)| format!("{level} {x} {z} {hash:016x}\n"))
+                .collect();
+            let _ = std::fs::write(path, text);
+        }
+        let mut digest = 0u64;
+        let mut tiles = 0;
+        for key in &self.active {
+            if let Some(hash) = hashes.get(key) {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                std::hash::Hash::hash(&(key.x, key.z, key.level, hash), &mut h);
+                digest = digest.wrapping_add(std::hash::Hasher::finish(&h));
+                tiles += 1;
+            }
+        }
+        Some((digest, tiles))
+    }
     pub fn refined_samples(&self) -> usize {
         self.active
             .iter()
@@ -3424,15 +3704,20 @@ impl Lod {
                 self.mark_mesh(node);
             }
         }
-        self.mark_side_neighbors_of(key);
+        self.mark_side_neighbors_of(key, ALL_SIDES);
         self.mark_active_descendants(key);
     }
     /// The tile's columns changed but its footprint did not. A fallback
     /// ancestor clips around footprints, not column values, so only the tile
     /// and the neighbours whose edge columns read it need remeshing.
-    fn mark_data_changed(&mut self, key: TileKey) {
+    ///
+    /// `sides`: the footprint's sides whose border columns changed (bit 0 the
+    /// west, 1 east, 2 north, 3 south: `border_changes`). A neighbour's mesh
+    /// reads only the one column across its edge (`Snapshot::mesh_input`), so a
+    /// change inside the tile leaves its neighbours' meshes as they are.
+    fn mark_data_changed(&mut self, key: TileKey, sides: u8) {
         self.mark_mesh(key);
-        self.mark_side_neighbors_of(key);
+        self.mark_side_neighbors_of(key, sides);
         if self.active.contains(&key) {
             self.mark_active_descendants(key);
         }
@@ -3455,23 +3740,23 @@ impl Lod {
     }
     /// Neighbours only along the sides this footprint touches: a large
     /// changed tile otherwise marks the whole world.
-    fn mark_side_neighbors_of(&mut self, key: TileKey) {
+    fn mark_side_neighbors_of(&mut self, key: TileKey, sides: u8) {
         let [kx, _, kz] = key.origin();
         let size = key.size();
         let mut node = key;
         loop {
             let [nx, _, nz] = node.origin();
             let extent = node.size();
-            if kx == nx {
+            if kx == nx && sides & 1 != 0 {
                 self.mark_side_neighbors(node, 0, key);
             }
-            if kx + size == nx + extent {
+            if kx + size == nx + extent && sides & 2 != 0 {
                 self.mark_side_neighbors(node, 1, key);
             }
-            if kz == nz {
+            if kz == nz && sides & 4 != 0 {
                 self.mark_side_neighbors(node, 2, key);
             }
-            if kz + size == nz + extent {
+            if kz + size == nz + extent && sides & 8 != 0 {
                 self.mark_side_neighbors(node, 3, key);
             }
             if node.level == MAX_LEVEL {
@@ -3583,6 +3868,9 @@ impl Lod {
                     self.cancel_mesh(node);
                     self.mesh_version.remove(&node);
                     self.shown_version.remove(&node);
+                    if let Some(hashes) = &mut self.mesh_hashes {
+                        hashes.remove(&node);
+                    }
                     self.meshed.remove(&node);
                     self.unmeshed.remove(&node);
                     self.dirty.remove(&node);
@@ -3607,7 +3895,7 @@ impl Lod {
     fn refresh_ready(&mut self, key: TileKey, existed: bool) {
         self.refresh_path(key);
         if existed {
-            self.mark_data_changed(key);
+            self.mark_data_changed(key, ALL_SIDES);
         }
     }
     pub fn invalidate_chunk(&mut self, x: i32, z: i32) {
@@ -3786,6 +4074,12 @@ impl Lod {
     pub fn sampling(&self) -> bool {
         !self.pending.is_empty()
     }
+    /// Whether tiles that left the selection are still waiting on replacement
+    /// meshes (`removed_pending`) or ready to be drained (`removed`) before the
+    /// renderer can drop them.
+    pub fn has_pending_removals(&self) -> bool {
+        !self.removed_pending.is_empty() || !self.removed.is_empty()
+    }
     /// Keeps a visited chunk's summary, unless it is unchanged; still restores
     /// cached detail when the column's current fine tile lost it across a replan.
     fn finish_observed(&mut self, key: (i32, i32), columns: ReducedColumns) {
@@ -3876,6 +4170,7 @@ impl Lod {
         self.refresh_ready(fine, existed);
     }
     fn apply_detail(&mut self, (cx, cz): (i32, i32), columns: &ReducedColumns) {
+        self.counters.detail_chunks += 1;
         self.apply_fine((cx, cz), &columns.columns);
         let mut modified = Vec::new();
         // A single generated chunk cannot describe a larger cell's area
@@ -3906,6 +4201,7 @@ impl Lod {
             }
             let mask = self.detail_masks.entry(key).or_default();
             let mut changed = 0usize;
+            let mut sides = 0u8;
             let mut only_changed = 0usize;
             let mut same_len = true;
             for z in z0..z1 {
@@ -3919,6 +4215,7 @@ impl Lod {
                     if !samples.column_matches(index, col_spans, None) {
                         changed += 1;
                         only_changed = index;
+                        sides |= border_sides(index);
                         if samples.spans(index).len() != col_spans.len() {
                             same_len = false;
                         }
@@ -3984,12 +4281,12 @@ impl Lod {
                         *samples = Arc::new(updated);
                     }
                 }
-                modified.push(key);
+                modified.push((key, sides));
             }
         }
-        for key in modified {
+        for (key, sides) in modified {
             self.sync_sample(key);
-            self.mark_data_changed(key);
+            self.mark_data_changed(key, sides);
         }
     }
     #[cfg(test)]
@@ -4009,6 +4306,7 @@ impl Lod {
             return;
         };
         self.retry.remove(&key);
+        self.counters.tile_samples += 1;
         if self.plan.nodes.contains(&key) {
             let tile = match (self.ready.get(&key), self.detail_masks.get(&key)) {
                 (Some(old), Some(mask)) if mask.iter().any(|&bits| bits != 0) => {
@@ -4369,7 +4667,7 @@ impl Lod {
             self.refresh_path(key);
         }
         for key in gone {
-            self.mark_side_neighbors_of(key);
+            self.mark_side_neighbors_of(key, ALL_SIDES);
         }
     }
     /// Whether a tile of cells a chunk wide or less lies over a covered column.
@@ -4473,6 +4771,9 @@ impl Lod {
         self.mesh_version.retain(|key, _| self.active.contains(key));
         self.shown_version
             .retain(|key, _| self.active.contains(key));
+        if let Some(hashes) = &mut self.mesh_hashes {
+            hashes.retain(|key, _| self.active.contains(key));
+        }
         self.dirty.retain(|key, _| self.active.contains(key));
         self.meshed.retain(|key| self.active.contains(key));
         self.unmeshed.retain(|key| self.active.contains(key));
@@ -4587,6 +4888,9 @@ impl Lod {
             return;
         }
         self.shown_version.insert(key, version);
+        if let Some(hashes) = &mut self.mesh_hashes {
+            hashes.insert(key, digest_mesh(&mesh));
+        }
         meshes.push((key, mesh));
         self.meshed.insert(key);
         // Only the newest revision settles the tile; an older one fills the
@@ -4864,6 +5168,7 @@ impl Lod {
             self.mesh_cancel.insert(key, canceled);
         }
         self.outstanding_meshes += count;
+        self.counters.mesh_jobs += count as u64;
         self.shared.mesh_wake.notify_all();
     }
     /// Brings `mesh_samples` up to date for `key` after its `active` or `ready` changed.
@@ -5528,6 +5833,7 @@ mod tests {
     fn no_block_facts() -> BlockFacts {
         BlockFacts {
             states: Vec::new(),
+            contacts: Default::default(),
             air: BlockStateId(0),
             woods: Default::default(),
             sign_texts: Default::default(),
@@ -6175,8 +6481,12 @@ mod tests {
         assert_eq!(kelp.surface.unwrap().water, Some((63, BlockStateId(2))));
         assert_eq!(kelp.surface.unwrap().height, 40);
     }
+    /// A crown that covers the cell fills it and keeps the lone trunk under
+    /// it; the same crown over one corner of a cell sixteen times wider
+    /// covers only 16 of its 256 columns, so it does not fill that cell, and
+    /// its trunk still stands.
     #[test]
-    fn coarse_voxels_keep_what_any_column_holds_so_crowns_stay_on_trunks() {
+    fn coarse_voxels_keep_a_crown_that_covers_the_cell_and_its_trunk() {
         let span = |min, max, state| Span {
             min,
             max,
@@ -6208,8 +6518,383 @@ mod tests {
         assert_eq!(reduced.get(4, 8, 4), [span(0, 4, 1)]);
         assert_eq!(
             reduced.get(0, 0, 16),
+            [span(0, 4, 1), span(4, 12, 2)],
+            "a crown over one corner of a 16-wide cell covers 16 of 256 columns: it does not fill the cell, and its trunk stays"
+        );
+    }
+    /// A tree standing apart from its neighbours covers only a few columns of
+    /// a wide cell. Its floating crown must not fill the whole cell (that
+    /// joined a cherry grove into pink slabs); the lone trunk beneath it
+    /// stays, so a crown drawn at a finer width keeps its support.
+    #[test]
+    fn sparse_canopy_over_grass_does_not_fill_a_wide_footprint() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        // 16x16 footprint, grass everywhere, one tree in its top-left cell:
+        // trunk at (0, 0), leaves on 4 columns of the 16 there (and of the
+        // 256 in the whole footprint): three over grass and one, at (2, 2),
+        // over a void with no ground span at all. The crown is split into two
+        // spans, as shaded leaves can be, so an upper layer cannot ride on
+        // the lower; the void column must not count as rooted just because
+        // its leaves are its lowest span.
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        columns[0].spans.push(span(4, 12, 2));
+        for (x, z) in [(0, 0), (1, 0), (0, 1)] {
+            let column = &mut columns[z * 16 + x];
+            column.spans.push(span(12, 13, 3));
+            column.spans.push(span(13, 14, 3));
+        }
+        columns[2 * 16 + 2].spans = vec![span(12, 13, 3), span(13, 14, 3)].into();
+        assert_eq!(
+            Column::reduced(&columns, 4, 0, 4).spans,
+            [span(0, 4, 1)],
+            "grass without a tree stays grass"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2)],
+            "4 leaf columns of 16 must not fill the cell; the lone trunk stays"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 16).spans,
+            [span(0, 4, 1), span(4, 12, 2)],
+            "4 leaf columns of 256 must not fill the cell; the lone trunk stays"
+        );
+    }
+    /// A crown covering most of its cell still fills it, leaves and all; the
+    /// boundary is a strict majority of the footprint's columns.
+    #[test]
+    fn a_crown_covering_most_of_a_cell_keeps_its_leaves_and_trunk() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        columns[0].spans.push(span(4, 12, 2));
+        // 9 of the cell's 16 columns hold leaves.
+        for (x, z) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (0, 2),
+            (2, 2),
+            (3, 3),
+        ] {
+            columns[z * 16 + x].spans.push(span(12, 14, 3));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
             [span(0, 4, 1), span(4, 12, 2), span(12, 14, 3)],
-            "a crown over one corner of a wide cell still sits on its trunk"
+            "a crown on 9 columns of 16 fills the cell"
+        );
+        // 8 of 16 is half the cell, not most of it: only the trunk stays.
+        columns[3 * 16 + 3].spans = vec![span(0, 4, 1)].into();
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2)],
+            "8 leaf columns of 16 are not a majority"
+        );
+    }
+    /// Heights most of a cell does not hold still stand when they are joined
+    /// to the ground: a knoll's top three columns are drawn, as any terrain
+    /// was before, instead of being flattened to the majority height.
+    #[test]
+    fn sloped_ground_keeps_minority_peaks() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        for (x, z) in [(1, 1), (2, 1), (1, 2)] {
+            columns[z * 16 + x].spans[0] = span(0, 8, 1);
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 8, 1)],
+            "three high columns of sixteen still stand on the ground"
+        );
+    }
+    /// A cave under a trunk does not unroot it: the trunk is a run above a
+    /// gap the rest of the footprint covers, so it is ground, and the crown on
+    /// it is rooted too. A majority crown fills the cell over its trunk; a
+    /// sparse crown is dropped, yet the lone trunk above the cave (one column
+    /// of 16) is still emitted, and no crown is left hanging.
+    #[test]
+    fn a_cave_under_a_trunk_keeps_the_trunk_and_its_majority_crown() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let floor = MIN_Y as i16;
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(floor, 4, 1)].into(),
+        });
+        // The trunk column: ground, a cave at -10..-6, ground to the surface,
+        // then the trunk.
+        columns[0].spans = vec![span(floor, -10, 1), span(-6, 4, 1), span(4, 12, 2)].into();
+        // 9 leaf columns of the 16, the trunk's own included: a majority.
+        for (x, z) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (0, 2),
+            (1, 2),
+            (3, 3),
+        ] {
+            columns[z * 16 + x].spans.push(span(12, 14, 3));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(floor, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk above a cave stays under its majority crown"
+        );
+        // 8 leaves: no majority crown; the trunk above the cave still stands.
+        columns[3 * 16 + 3].spans = vec![span(floor, 4, 1)].into();
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(floor, 4, 1), span(4, 12, 2)],
+            "a lone trunk above a cave is still emitted; the sparse crown is dropped"
+        );
+    }
+    /// A cave that fills the whole footprint: every column has ground, the
+    /// cave air, then a roof. The roof run is most of the footprint at its own
+    /// start, so it is rooted; the trunk above it inherits that root and the
+    /// majority crown stands on it instead of hanging over a gap. A sparse
+    /// crown is dropped, and the rooted trunk still stands.
+    #[test]
+    fn a_cave_under_the_whole_footprint_keeps_the_roof_trunk_and_crown() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let floor = MIN_Y as i16;
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(floor, -10, 1), span(-6, 4, 1)].into(),
+        });
+        columns[0].spans.push(span(4, 12, 2));
+        for (x, z) in [
+            (0, 0),
+            (1, 0),
+            (2, 0),
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (0, 2),
+            (1, 2),
+            (3, 3),
+        ] {
+            columns[z * 16 + x].spans.push(span(12, 14, 3));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [
+                span(floor, -10, 1),
+                span(-6, 4, 1),
+                span(4, 12, 2),
+                span(12, 14, 3)
+            ],
+            "a roof, trunk and majority crown over a footprint-wide cave"
+        );
+        // 8 leaves: no majority crown; the trunk over the roof still stands.
+        columns[3 * 16 + 3].spans = vec![span(floor, -10, 1), span(-6, 4, 1)].into();
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(floor, -10, 1), span(-6, 4, 1), span(4, 12, 2)],
+            "a sparse crown over a footprint-wide cave is dropped; the rooted trunk stands"
+        );
+    }
+    /// Floating foliage at the same height as a rooted trunk used to outvote
+    /// the trunk: the height was neither most of the footprint nor mostly
+    /// rooted, so it was dropped and the trunk was cut into pieces around the
+    /// leaves. The rooted material is kept when nothing unrooted shares it; a
+    /// sparse floating crown on its own is still not drawn.
+    #[test]
+    fn floating_leaves_do_not_cut_a_rooted_trunk() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        // One trunk runs from the ground to 16; three other columns hold
+        // leaves at 8..12, at the trunk's own height.
+        columns[0].spans.push(span(4, 16, 2));
+        for (x, z) in [(1, 1), (2, 1), (3, 1)] {
+            columns[z * 16 + x].spans.push(span(8, 12, 3));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 16, 2)],
+            "the rooted trunk stays whole through the height its neighbours' leaves share"
+        );
+        // A rooted knoll top under the same floating leaves is kept too; the
+        // leaves beside it are not.
+        columns[0].spans = vec![span(0, 12, 1)].into();
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 12, 1)],
+            "the rooted top at the leaves' height is kept and the leaves are not"
+        );
+    }
+    /// A floating island with an uneven bottom (the End's islands, an
+    /// overworld floating island): a terrace's first run starts above the
+    /// footprint's floor, but the footprint covers the gap under it, so the
+    /// terrace is rooted and its minority top stays drawn.
+    #[test]
+    fn a_floating_islands_terraces_stay_rooted() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(50, 60, 1)].into(),
+        });
+        // Four columns rise higher and start higher (bottom 55).
+        for (x, z) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            columns[z * 16 + x].spans = vec![span(55, 62, 1)].into();
+        }
+        // [50, 55) is covered by the 12 lower columns; [60, 62) is the
+        // terrace top, held by the 4 high columns alone, rooted because the
+        // footprint is solid at 54.
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(50, 62, 1)],
+            "a higher terrace over the island's lower layers stays rooted"
+        );
+    }
+    /// A run over open air is kept only when it covers most of the cell: an
+    /// overhang's underside is a gap the footprint does not cover, so a
+    /// minority overhang no longer paints the whole cell; a wide one still
+    /// does. (Before, one overhanging column filled the cell.)
+    #[test]
+    fn an_overhang_over_open_air_is_drawn_only_when_it_covers_the_cell() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 60, 1)].into(),
+        });
+        for (x, z) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1)] {
+            columns[z * 16 + x].spans.push(span(65, 70, 2));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 60, 1)],
+            "five overhanging columns of sixteen no longer fill the cell"
+        );
+        // Nine of sixteen do.
+        for (x, z) in [(2, 1), (0, 2), (1, 2), (2, 2)] {
+            columns[z * 16 + x].spans.push(span(65, 70, 2));
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 60, 1), span(65, 70, 2)],
+            "a majority overhang still fills the cell"
+        );
+    }
+    /// A crown wider than one cell covers several cells beside its trunk.
+    /// A cell whose share of the crown is most of it (9+ columns) draws that
+    /// part of the canopy, with or without the trunk in it: a 7x7 crown at
+    /// the corner of the 4x4 cell grid draws its trunk cell and the three
+    /// neighbouring cells as a 2x2-cell crown at crown height (the crown is
+    /// continuous there, and the trunk cell is one of the four). A cell the
+    /// crown only clips (8 of 16) stays grass, so a 6x6 crown is one cell wide.
+    #[test]
+    fn a_wide_crown_draws_its_majority_cells_and_not_the_cells_it_clips() {
+        let span = |min, max, state| Span {
+            min,
+            max,
+            state: BlockStateId(state),
+            biome: 0,
+            light: 240,
+        };
+        let mut columns: [Column; 256] = std::array::from_fn(|_| Column {
+            surface: None,
+            spans: vec![span(0, 4, 1)].into(),
+        });
+        columns[0].spans.push(span(4, 12, 2));
+        // A 7x7 crown over columns 0..7 of the chunk. Its trunk cell (0, 0)
+        // covers 16 columns, and the cell at (4, 0) covers 3x4 = 12.
+        for z in 0..7 {
+            for x in 0..7 {
+                columns[z * 16 + x].spans.push(span(12, 14, 3));
+            }
+        }
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk cell of a 7x7 crown"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 4, 0, 4).spans,
+            [span(0, 4, 1), span(12, 14, 3)],
+            "the neighbouring majority canopy cell is drawn beside the trunk cell; no trunk here"
+        );
+        // Clip the crown to 6x6: the cell at (4, 0) takes 2x4 = 8 columns,
+        // not most of it, and is grass; the trunk cell still covers it.
+        for z in 0..7 {
+            columns[z * 16 + 6].spans = vec![span(0, 4, 1)].into();
+        }
+        for x in 0..6 {
+            columns[6 * 16 + x].spans = vec![span(0, 4, 1)].into();
+        }
+        assert_eq!(
+            Column::reduced(&columns, 4, 0, 4).spans,
+            [span(0, 4, 1)],
+            "a 6x6 crown clips the neighbouring cell by 8 of 16 columns: grass"
+        );
+        assert_eq!(
+            Column::reduced(&columns, 0, 0, 4).spans,
+            [span(0, 4, 1), span(4, 12, 2), span(12, 14, 3)],
+            "the trunk cell still has all 16 columns of the 6x6 crown"
         );
     }
     /// A chunk is reduced to the one cell width that reads it, when it does.
@@ -7027,14 +7712,22 @@ mod tests {
                 .map(|span| (span.min, span.max, span.state))
                 .collect::<Vec<_>>()
         };
-        // Reduction keeps a block held by any column of the footprint, so
-        // this single-column build survives the cached two-block reduction.
+        // Reduction keeps a run on the footprint's floor: this single-column
+        // build is the only span in the cell, rooted as its lowest span, so it
+        // survives the cached four-block reduction.
         assert_eq!(reduced_spans(&lod), vec![(120, 121, stone)]);
         let old = lod.saved[&(-1, -1)].clone();
         lod.observe(&chunk, &facts);
         receive_observed(&mut lod);
         assert!(Arc::ptr_eq(&lod.saved[&(-1, -1)], &old));
-        chunk.set(0, 130, 0, stone.0);
+        // A 3x3 platform above it: most of the 4x4 footprint at that height,
+        // so the four-block reduction keeps it as well; a lone floating block
+        // there is neither a majority nor rooted and is now dropped.
+        for z in 0..3 {
+            for x in 0..3 {
+                chunk.set(x, 130, z, stone.0);
+            }
+        }
         lod.observe(&chunk, &facts);
         receive_observed(&mut lod);
         assert_eq!(lod.ready[&fine].surface(0).unwrap().height, 131);
@@ -7799,7 +8492,7 @@ mod tests {
         assert!(!dirty.contains(&near) && !dirty.contains(&west));
         // New column data does not move footprints: no fallback ancestor.
         lod.dirty.clear();
-        lod.mark_data_changed(key);
+        lod.mark_data_changed(key, ALL_SIDES);
         let dirty: FxHashSet<_> = lod.dirty.keys().copied().collect();
         assert!(dirty.contains(&key));
         assert!(dirty.contains(&near_child), "edge columns still change");
@@ -7807,6 +8500,32 @@ mod tests {
             !dirty.contains(&grand),
             "a fallback ancestor's clipping did not"
         );
+        // Only the changed border reaches the neighbour across it: a change
+        // inside the tile, or on its east side, leaves the west neighbour's
+        // mesh as it was.
+        for (sides, west_dirty) in [(0b0000, false), (0b1110, false), (0b0001, true)] {
+            lod.dirty.clear();
+            lod.mark_data_changed(key, sides);
+            let dirty: FxHashSet<_> = lod.dirty.keys().copied().collect();
+            assert!(dirty.contains(&key), "the tile itself, sides {sides:04b}");
+            assert_eq!(dirty.contains(&near_child), west_dirty, "sides {sides:04b}");
+        }
+    }
+
+    #[test]
+    fn border_sides_name_the_footprint_sides_a_cell_touches() {
+        assert_eq!(border_sides(0), 0b0101, "north-west corner");
+        assert_eq!(border_sides(CELLS - 1), 0b0110, "north-east corner");
+        assert_eq!(
+            border_sides(CELLS * (CELLS - 1)),
+            0b1001,
+            "south-west corner"
+        );
+        assert_eq!(border_sides(CELLS * CELLS - 1), 0b1010, "south-east corner");
+        assert_eq!(border_sides(5 * CELLS), 0b0001, "west edge");
+        assert_eq!(border_sides(7 * CELLS + 7), 0, "interior");
+        let all = (0..CELLS * CELLS).fold(0, |sides, index| sides | border_sides(index));
+        assert_eq!(all, ALL_SIDES);
     }
 
     #[test]
@@ -8041,15 +8760,25 @@ mod tests {
         lod.active.insert(child);
         lod.unmeshed.insert(child);
         lod.removed_pending.insert(parent);
+        assert!(lod.has_pending_removals());
         lod.release_removed();
         assert!(
             lod.removed().is_empty(),
             "removed before the replacement was meshed"
         );
+        assert!(
+            lod.has_pending_removals(),
+            "blocked removal must keep pending-removals gate active"
+        );
         lod.meshed.insert(child);
         lod.unmeshed.remove(&child);
         lod.release_removed();
+        assert!(
+            lod.has_pending_removals(),
+            "undrained removed list still counts as pending until taken"
+        );
         assert_eq!(lod.removed(), [parent]);
+        assert!(!lod.has_pending_removals());
         // Out of range: nothing overlaps it, so it may fade out at once.
         let gone = TileKey {
             x: 100,

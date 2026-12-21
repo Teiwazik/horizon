@@ -30,6 +30,26 @@ pub trait NetworkServerHost {
         player: PlayerRef,
         packet: ClientboundPlayPacket,
     ) -> Result<(), SendPacketError>;
+    /// Side: server.
+    /// Sends `packets` to that player's client in order, validating the whole list before
+    /// anything is sent: if any packet is refused, none is sent. Only presentation packets
+    /// are allowed: entities, sounds, particles, text and titles, Tab-list, teams,
+    /// objectives and scores, boss bars, time, maps, waypoints, and block updates/events.
+    /// Disconnect, keep-alive, respawn, start-configuration, bundle-delimiter and
+    /// custom-payload packets, and any other unlisted packet, are refused as
+    /// `Packet { error: UnknownPacket }`. When `bundle` is true, a list of two or more
+    /// packets is wrapped in bundle delimiters (empty and single lists need none), and a
+    /// list over 4096 packets is refused as `BundleTooLong` before per-packet validation.
+    /// There is no same-frame delivery promise; how the client handles the delimiters is the
+    /// client's. Nothing on the server changes. `NotConnected` for a stale, offline or fake
+    /// player and on a client.
+    #[access(WorldOnly)]
+    fn player_send_packets(
+        &mut self,
+        player: PlayerRef,
+        packets: Vec<ClientboundPlayPacket>,
+        bundle: bool,
+    ) -> Result<(), SendPacketsError>;
 }
 /// The client host's methods of the `network` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -51,6 +71,23 @@ pub trait NetworkClientHost {
     /// nesting limits; rejected text is not added.
     #[access(WorldOnly)]
     fn chat_line(&mut self, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Adds `line` to this client's chat HUD and history under `tag`, scoped to
+    /// the calling mod. If this mod already has a line under `tag` in chat, its
+    /// text is replaced in place (keeping its position, refreshing its fade tick,
+    /// and rewrapping). Otherwise it is added as `chat_line` adds it. Outside a
+    /// mod call it falls back to `chat_line`. Returns an error if the text
+    /// exceeds the boundary's size or nesting limits; rejected text is not added
+    /// or applied.
+    #[access(WorldOnly)]
+    fn chat_line_tagged(&mut self, tag: &str, line: Text) -> Result<(), TextFormError>;
+    /// Side: client.
+    /// Removes the calling mod's lines under `tag` from the HUD and its scrollback,
+    /// returning the number removed (0 if none or outside a mod call). Lines added
+    /// with `chat_line` and other mods' lines are never removed. Replacement and
+    /// removal do not erase earlier receipts from logs or control events.
+    #[access(WorldOnly)]
+    fn chat_remove_tagged(&mut self, tag: &str) -> usize;
     /// Side: client.
     /// A mod's chat line or command (`/` first), sent as `send_chat` sends
     /// it (ClientPacketListener.sendChat / sendCommand), to any server: no

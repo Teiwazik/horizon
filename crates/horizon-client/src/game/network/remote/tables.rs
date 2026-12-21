@@ -17,7 +17,14 @@ impl Game<'_> {
                 .get(registry)?
                 .iter()
                 .map(|(name, members)| {
-                    let members = members.iter().filter_map(|&id| ids.name(id));
+                    // A synced custom item has no builtin entry: its name
+                    // comes from the dynamic registry, or the tag loses it
+                    // and every positional list built from the tag shifts
+                    // (#21924).
+                    let members = members.iter().filter_map(|&id| {
+                        ids.name(id)
+                            .or_else(|| registries.name(registry, id))
+                    });
                     (name.clone(), members.map(str::to_owned).collect())
                 });
             Some(tags.collect())
@@ -167,6 +174,45 @@ mod tests {
         assert!(!game.world_movement().get(oak_fence).unwrap().fence);
     }
 
+    /// #21924: a server-synced custom item in an item tag keeps its place:
+    /// resolving tag members through the builtin registry alone dropped it,
+    /// shifting every positional list built from the tag.
+    #[test]
+    #[ignore = "daily"]
+    fn a_servers_custom_item_tag_member_survives() {
+        let mut resources = None;
+        let mut game = client(&mut resources);
+        let builtin = game.remote.as_ref().unwrap().builtin.clone();
+        let base = builtin.get("minecraft:item").unwrap().names.len() as i32;
+        let mut entries: Vec<(String, Option<horizon_core::nbt::Tag>)> =
+            (0..base as usize)
+                .map(|_| ("minecraft:air".to_string(), None))
+                .collect();
+        entries.push(("custom:thing".to_string(), None));
+        let mut registries = std::collections::HashMap::new();
+        registries.insert("minecraft:item".to_string(), entries);
+        game.remote.as_mut().unwrap().registries =
+            std::sync::Arc::new(horizon_protocol::registry::Dynamic {
+                registries,
+                ..Default::default()
+            });
+        game.remote_update_tags(&UpdateTags {
+            registries: vec![RegistryTags {
+                registry: "minecraft:item".into(),
+                tags: vec![TagEntry {
+                    name: "minecraft:planks".into(),
+                    ids: vec![base],
+                }],
+            }],
+        });
+        let items = game.items();
+        assert_eq!(
+            items.item_tag_order["minecraft:planks"],
+            ["custom:thing"],
+            "the custom member resolves through the dynamic registry"
+        );
+    }
+
     /// A remote client whose server syncs overridden or custom `minecraft:instrument`
     /// entries predicts the pack's sound, range, cooldown, and held-up duration.
     #[test]
@@ -199,7 +245,28 @@ mod tests {
                 ),
             ],
         );
-        game.set_registries(std::sync::Arc::new(registries));
+        game.set_registries(std::sync::Arc::new(registries))
+            .unwrap();
+        // A predicted horn is bound to the local player, not a positional sound.
+        let mut player = horizon_client::motion::PlayerMotion::new(
+            game.motion,
+            horizon_core::geometry::Vec3::ZERO,
+        )
+        .unwrap();
+        player.entity_id = 42;
+        game.player = Some(player);
+        let remote = game.remote.as_mut().unwrap();
+        remote.entity_id = 42;
+        remote.logged_in = true;
+        game.audio.engine.loaded = true;
+        game.audio.engine.registry.add_file(
+            "test",
+            br#"{
+                "ponder_override": {"sounds": ["test:ponder"]},
+                "custom_horn": {"sounds": ["test:custom"]}
+            }"#,
+            &|_, _| true,
+        );
         game.right = true;
 
         for (id, expected_sound, expected_volume, expected_ticks) in [
@@ -218,14 +285,21 @@ mod tests {
             game.inventory[game.selected] = Some(stack.clone());
             game.cooldowns.remove("minecraft:goat_horn");
             game.using = None;
-            game.audio.capture = Some(Vec::new());
-
+            // Client playback never enters the server's outbound sound queue.
+            let before = game.audio.engine.active_instances();
             game.remote_use_instrument_body(&stack);
 
-            let sounds = game.audio.capture.take().unwrap_or_default();
+            let sounds: Vec<_> = game
+                .audio
+                .engine
+                .active_instances()
+                .into_iter()
+                .filter(|id| !before.contains(id))
+                .collect();
             assert_eq!(sounds.len(), 1, "{id}: expected one predicted horn sound");
-            assert_eq!(sounds[0].event, expected_sound, "{id}");
-            assert_eq!(sounds[0].volume, expected_volume, "{id}");
+            let sound = game.audio.engine.instance(sounds[0]).unwrap();
+            assert_eq!(sound.identifier, expected_sound, "{id}");
+            assert_eq!(sound.volume, expected_volume, "{id}");
             let cooldown = game
                 .cooldowns
                 .remaining()

@@ -742,7 +742,9 @@ impl Game<'_> {
                 m.ignite_for_ticks(160);
             }
 
+            let id = m.id;
             m.damage(crate::game::entity::damage_level_of!(self), 5.0, damage);
+            self.settle_creaking_hurt(id);
         }
         for entity in powered {
             self.native_creeper_power(entity, [at[0], at[1], at[2]]);
@@ -1502,6 +1504,7 @@ mod tests {
                 armor_toughness: 0.0,
                 knockback_resistance: 0.0,
                 jump_strength: 0.42,
+                spawn_reinforcements: 0.0,
                 attributes: Default::default(),
                 item_stack_limits: Default::default(),
                 attribute_bounds: Default::default(),

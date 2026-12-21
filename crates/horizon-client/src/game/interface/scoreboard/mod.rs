@@ -200,7 +200,7 @@ impl Game<'_> {
                 &path,
                 Tag::compound([
                     ("data", self.border.pack()),
-                    ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                    ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
                 ]),
             )
         {
@@ -285,7 +285,7 @@ impl Game<'_> {
             &path,
             Tag::compound([
                 ("data", board.pack()),
-                ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
+                ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
             ]),
         ) {
             log::warn!("the scoreboard was not written: {e}");
@@ -312,7 +312,7 @@ impl Game<'_> {
             .filter(|(_, locks)| locks.get(PLAYER_NAME) == Some(&false))
             .map(|(o, _)| o.clone())
             .collect();
-        reg.teams = board.teams.iter().map(|t| t.name.clone()).collect();
+        reg.teams = board.teams_streamed().iter().map(|t| t.name.clone()).collect();
         reg.tracked = board.tracked();
         reg.storages = self.score.storage.keys();
         reg.stopwatches = self.score.stopwatches.ids();

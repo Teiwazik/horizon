@@ -249,6 +249,7 @@ fn roar(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             from,
             kind: "minecraft:mob_attack",
             attack: false,
+            wielder: None,
         }));
         events.push(w.route_player_event(MobEvent::Push {
             target: Who::Player,
@@ -349,6 +350,9 @@ pub fn anim(m: &Mob, s: &State, p: &mut Poses) {
 #[cfg(test)]
 #[path = "ravager_crush_tests.rs"]
 mod ravager_crush_tests;
+#[cfg(test)]
+#[path = "ravager_steering_tests.rs"]
+mod ravager_steering_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

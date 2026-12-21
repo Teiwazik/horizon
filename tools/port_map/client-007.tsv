@@ -70,9 +70,9 @@ ElytraModel.setupAnim	port	crates/horizon-client/src/game/interface/perspective.
 ShieldModel.createLayer	skip:data		layer baked into entity-models.json, loaded by key
 LeashKnotModel.createBodyLayer	skip:data		layer baked into entity-models.json, loaded by key
 ArrowModel.createBodyLayer	skip:data		layer baked into entity-models.json, loaded by key
-ArrowModel.setupAnim	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	the root rolls while the shake timer runs
-ShulkerBulletModel.createBodyLayer	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	the model is the baked shulker_bullet#main, drawn there as the tumbling orb
-ShulkerBulletModel.setupAnim	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::mob_geometry	yaw and pitch toward the flight, the tumble turned by its age, scaled -0.5
+ArrowModel.setupAnim	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_geometry	the root rolls while the shake timer runs
+ShulkerBulletModel.createBodyLayer	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_geometry	the model is the baked shulker_bullet#main, drawn there as the tumbling orb
+ShulkerBulletModel.setupAnim	inline	crates/horizon-client/src/game/mobs/creatures/mod.rs::Game::projectile_geometry	yaw and pitch toward the flight, the tumble turned by its age, scaled -0.5
 TridentModel.createLayer	skip:data		layer baked into entity-models.json, loaded by key
 WindChargeModel.createBodyLayer	skip:data		layer baked into entity-models.json, loaded by key
 WindChargeModel.setupAnim	port	crates/horizon-client/src/game/interface/wind.rs::Game::wind_charge_geometry	wind and wind_charge parts spin in opposite directions
@@ -91,7 +91,7 @@ PlayerModel.setupAnim	port	crates/horizon-client/src/mobs/anim.rs::setup	the hat
 PlayerModel.translateToHand	port	crates/horizon-client/src/mobs/render.rs::hand_base	gap: minor: slim-arm 0.5 pixel hand offset not applied
 BlockModelLighter.prepareQuadAmbientOcclusion	port	crates/horizon-client-render/src/mesher/lighting.rs::ambient_occlusion	per-vertex AO brightness and smooth light from the corner samples
 BlockModelLighter.prepareQuadFlat	port	crates/horizon-client-render/src/mesher/lighting.rs::flat_shaped	light only; the directional colour is applied in Mesher::face
-BlockModelLighter.prepareQuadShape	port	crates/horizon-client-render/src/mesher/lighting.rs::shape	face bounds, partial and cubic flags
+BlockModelLighter.prepareQuadShape	port	crates/horizon-client-render/src/models/catalog.rs::QuadShape::new	face bounds, partial and cubic flags
 BlockModelLighter.getDirectionalBrightness	port	crates/horizon-client-render/src/mesher/lighting.rs::cardinal	face shade; the shade direction override is read in Mesher::face
 BlockModelLighter.Cache.getLightCoords	port	crates/horizon-client-render/src/mesher/lighting.rs::coords	packed light for a position
 BlockModelLighter.Cache.getShadeBrightness	port	crates/horizon-client-render/src/mesher.rs::MeshTables::new	shade per block state (Info.shade), not cached per position

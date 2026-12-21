@@ -197,8 +197,7 @@ pub const MIN_SECTIONS: usize = 1600;
 
 /// Whether flat draws exist: vertex shaders can read storage buffers large
 /// enough for an index page. A shader pack's terrain draws flat wherever they
-/// do, since only there does it read each quad's face normal and `mc_Entity`;
-/// frames without one draw flat only where `for_vanilla` says.
+/// do; frames without one draw flat only where `for_vanilla` says.
 /// `HORIZON_FLAT_DRAWS=1` draws every frame flat, `0` none.
 pub fn wanted(adapter: &wgpu::Adapter, device: &wgpu::Device) -> bool {
     std::env::var("HORIZON_FLAT_DRAWS").as_deref() != Ok("0") && supported(adapter, device)
@@ -368,7 +367,6 @@ fn fill_block_ids(scratch: &mut Vec<u32>, id: u32, vertices: u64) {
     scratch.resize(count, id);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plan(
     draws: &[[u32; 5]],
     pages: &[(u32, Option<u32>)],
@@ -475,7 +473,6 @@ fn plan(
 /// those whose section `keep` turns down by the draw's first instance) as quads, whole, from
 /// index `total` on, after every index `plan` laid out; their ranges a
 /// segment of their own, padded as `plan` pads them. Returns the new total.
-#[allow(clippy::too_many_arguments)]
 fn mirror_plan(
     draws: &[[u32; 5]],
     pages: &[(u32, Option<u32>)],
@@ -750,7 +747,6 @@ impl Flat {
     /// Makes the blocks of `vertices` vertices from `start` of the page keyed `page` name
     /// `id`: a section's other range (its translucent quads, in the translucent arena), or
     /// a range that moved.
-    #[allow(clippy::too_many_arguments)]
     pub fn place(
         &mut self,
         device: &wgpu::Device,
@@ -820,6 +816,57 @@ impl Flat {
             list.clear();
         }
         self.block_ids_scratch.clear();
+    }
+    /// A world left (`Renderer::release_world_memory`): as `clear`, and the frame's grown
+    /// buffers and scratch give the room back to the sizes `new` made (#19332); the next
+    /// world's frames fill and grow them again. A buffer the device has no room to replace
+    /// keeps its grown size, as `reset_world_buffers` leaves the buffers it cannot replace.
+    /// A dimension change runs `clear` alone: the world stays, and its buffers keep their
+    /// room.
+    pub fn release(&mut self, device: &wgpu::Device) {
+        self.clear();
+        self.unbind();
+        self.origin_data.clear();
+        self.origin_data.shrink_to_fit();
+        self.range_data.clear();
+        self.range_data.shrink_to_fit();
+        self.segments.clear();
+        self.segments.shrink_to_fit();
+        self.phase2_call_data.clear();
+        self.phase2_call_data.shrink_to_fit();
+        for (_, list) in &mut self.by_source_scratch {
+            list.shrink_to_fit();
+        }
+        self.by_source_scratch.shrink_to_fit();
+        self.block_ids_scratch.shrink_to_fit();
+        let storage = wgpu::BufferUsages::STORAGE;
+        if let Some(origins) = grown(device, "Section origins by id", 16, storage) {
+            self.origins = origins;
+            self.origin_capacity = 1;
+        }
+        if let Some(indices) = grown(
+            device,
+            "Flat section indices",
+            16,
+            wgpu::BufferUsages::INDEX | storage,
+        ) {
+            self.indices = indices;
+            self.index_capacity = 4;
+        }
+        if let Some(ranges) = grown(device, "Flat section ranges", 16, storage) {
+            self.ranges = ranges;
+            self.range_capacity = 1;
+        }
+        let phase2_usage = storage
+            | if self.indirect_execution {
+                wgpu::BufferUsages::INDIRECT
+            } else {
+                wgpu::BufferUsages::empty()
+            };
+        if let Some(calls) = grown(device, "Flat section draw calls, phase 2", 20, phase2_usage) {
+            self.phase2_calls = calls;
+            self.phase2_call_capacity = 1;
+        }
     }
     /// Takes over `from`'s block tables and section ids, with the arenas they describe
     /// (`Renderer::take_world`). Their bind groups name `from`'s origins: `bind_pages` makes
@@ -910,7 +957,6 @@ impl Flat {
     /// draws `skip`, drawn indirectly, are left out. `mirror`: the water mirror draws this
     /// frame, and gets phase 2's draws whole in `mirror_calls`, but those of the sections it
     /// turns down by the draw's first instance (wholly below the water, which it cuts away).
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -1406,6 +1452,71 @@ impl Flat {
             pass.set_bind_group(super::looks::GROUP, looks, &[]);
         }
     }
+    /// A `Flat` whose pipelines draw nothing, for tests of its buffers and of
+    /// `Visbuffer`'s sizes.
+    #[cfg(test)]
+    pub(super) fn test_flat(
+        device: &wgpu::Device,
+        terrain_layout: &wgpu::BindGroupLayout,
+        page_vertices: u64,
+        indirect_execution: bool,
+    ) -> Option<Self> {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Flat test pipelines"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }
+                 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }"
+                    .into(),
+            ),
+        });
+        let pipeline = |layout: &wgpu::PipelineLayout,
+                        label: &str,
+                        _: &str,
+                        _: &str,
+                        _: Option<wgpu::BlendState>,
+                        _: Option<wgpu::Face>,
+                        _: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline_ref = &pipeline;
+        let solid =
+            |layout: &wgpu::PipelineLayout, label: &str, _: &str, _: &str, _: wgpu::Face| {
+                SolidPipeline {
+                    plain: pipeline_ref(layout, label, "", "", None, None, true),
+                    hdr: None,
+                    msaa: None,
+                }
+            };
+        Self::new(
+            device,
+            terrain_layout,
+            page_vertices,
+            0,
+            indirect_execution,
+            pipeline_ref,
+            solid,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1880,14 +1991,20 @@ mod tests {
         };
         // First pass needs three storage buffers, second pass needs four.
         // Limit a real device to exercise the same optional setup failure.
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits {
-                max_storage_buffers_per_shader_stage: 3,
-                ..wgpu::Limits::downlevel_defaults()
+        let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits {
+                    max_storage_buffers_per_shader_stage: 3,
+                    max_storage_buffers_in_vertex_stage: 3,
+                    max_storage_buffers_in_fragment_stage: 3,
+                    ..wgpu::Limits::downlevel_defaults()
+                },
+                ..Default::default()
             },
-            ..Default::default()
-        }))
-        .expect("GPU test device with three storage buffers");
+        ) else {
+            return;
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[],
@@ -1920,14 +2037,13 @@ mod tests {
     #[test]
     fn flatten_writes_the_indices_of_the_per_section_draws() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let instance = crate::gfx::test_gpu::instance();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
         else {
-            eprintln!("no GPU device: skipped");
             return;
         };
         use wgpu::util::DeviceExt;
@@ -2261,5 +2377,158 @@ mod tests {
             assert_eq!(scratch.capacity(), cap);
             assert_eq!(scratch.as_ptr(), ptr);
         }
+    }
+
+    /// A world that left gives its flat buffers back (#19332): `release` returns the
+    /// origins, index list, ranges and phase 2 calls the world grew to the sizes `new`
+    /// made, and the next world's frame grows them again.
+    #[test]
+    fn a_world_that_left_gives_its_flat_buffers_back() {
+        use super::super::upload::Uploads;
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        // The peak frame stages `phase2_calls` with `INDIRECT`, which the device refuses
+        // without indirect execution (production adds that usage only when the flag is set).
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION)
+        {
+            crate::gfx::test_gpu::skip_or_fail("no indirect draws");
+            return;
+        }
+        let Some((device, queue)) =
+            crate::gfx::test_gpu::request_device(&adapter, &Default::default())
+        else {
+            return;
+        };
+        let terrain_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Flat test terrain layout"),
+            entries: &[],
+        });
+        let Some(mut flat) = Flat::test_flat(&device, &terrain_layout, 4 * GRAIN, true) else {
+            crate::gfx::test_gpu::skip_or_fail("flat pipelines unavailable");
+            return;
+        };
+        let (origins_start, indices_start, ranges_start, calls_start) = (
+            flat.origins.size(),
+            flat.indices.size(),
+            flat.ranges.size(),
+            flat.phase2_calls.size(),
+        );
+        let phase2 = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test phase 2 draws"),
+            size: 8 * 20,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sorted = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test sorted indices"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        // Eight solid draws: four in phase 1, then four phase 2 draws on alternating pages
+        // (four calls, so the phase 2 call table grows too).
+        let draws: Vec<[u32; 5]> = (0..8u32).map(|i| [6, 1, 0, i * 6, 0]).collect();
+        let pages = [
+            (0u32, None),
+            (0, None),
+            (0, None),
+            (0, None),
+            (0, None),
+            (1, None),
+            (0, None),
+            (1, None),
+        ];
+        let origins = [
+            (0u32, [1.0f32; 4]),
+            (1, [2.0; 4]),
+            (2, [3.0; 4]),
+            (3, [4.0; 4]),
+        ];
+        let mut uploads = Uploads::new(&device);
+        let frame = |flat: &mut Flat, uploads: &mut Uploads, grow: bool| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let prepared = flat.prepare(
+                &device,
+                &mut encoder,
+                uploads,
+                &draws,
+                &pages,
+                4,
+                8,
+                [0; MARKS],
+                [0; 3],
+                0..0,
+                Some(&phase2),
+                None,
+                false,
+                // A world with no sections' origins still holds the four it grew by; the
+                // second world starts from the empty store and writes its own.
+                origins[..if grow { 4 } else { 2 }].iter().copied(),
+                |_| sorted.clone(),
+                None,
+            );
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            prepared
+        };
+        assert!(
+            frame(&mut flat, &mut uploads, true),
+            "a peak view draws flat"
+        );
+        assert_eq!(flat.origin_capacity, 4);
+        assert_eq!(flat.origins.size(), 4 * 16);
+        assert_eq!(flat.index_capacity, 64);
+        assert_eq!(flat.indices.size(), 64 * 4);
+        assert!(flat.range_capacity > 1, "the ranges grew");
+        assert_eq!(flat.ranges.size(), flat.range_capacity * 16);
+        assert_eq!(flat.phase2_call_capacity, 4);
+        assert_eq!(flat.phase2_calls.size(), 4 * 20);
+        assert!(
+            flat.phase2_group.is_some(),
+            "the frame's flat groups are bound"
+        );
+        flat.release(&device);
+        assert_eq!(
+            (flat.origin_capacity, flat.origins.size()),
+            (1, origins_start),
+            "origins back to the start"
+        );
+        assert_eq!(
+            (flat.index_capacity, flat.indices.size()),
+            (4, indices_start),
+            "the index list back to the start"
+        );
+        assert_eq!(
+            (flat.range_capacity, flat.ranges.size()),
+            (1, ranges_start),
+            "the ranges back to the start"
+        );
+        assert_eq!(
+            (flat.phase2_call_capacity, flat.phase2_calls.size()),
+            (1, calls_start),
+            "phase 2 calls back to the start"
+        );
+        assert!(
+            flat.pages.is_empty()
+                && flat.groups.is_empty()
+                && flat.phase2_group.is_none()
+                && flat.calls.is_empty(),
+            "no world's pages, bind groups or calls stay"
+        );
+        // The next world's frame grows the buffers from the start again.
+        assert!(frame(&mut flat, &mut uploads, false));
+        assert_eq!(flat.origin_capacity, 2);
+        assert_eq!(flat.origins.size(), 2 * 16);
+        assert_eq!(flat.index_capacity, 64);
+        assert!(flat.range_capacity > 1);
+        assert_eq!(flat.phase2_call_capacity, 4);
+        assert!(flat.phase2_group.is_some());
     }
 }

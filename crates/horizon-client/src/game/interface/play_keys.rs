@@ -4,6 +4,39 @@ use super::*;
 use winit::event::MouseButton;
 
 impl Game<'_> {
+    /// Opens the player's own inventory (`Screen::Creative` in creative mode,
+    /// `Screen::Inventory` otherwise), refreshing creative tabs and saved
+    /// hotbars when creative.
+    pub(super) fn open_player_inventory(&mut self) {
+        self.open_player_inventory_inner(false);
+    }
+
+    /// Direct variant for `ScreenOpening::Vanilla(ScreenTarget::Inventory)`:
+    /// closes any open server/container menu first and applies the inventory
+    /// screen without re-firing `screen_opening`.
+    pub(super) fn open_player_inventory_direct(&mut self) {
+        self.close_container();
+        self.open_player_inventory_inner(true);
+    }
+
+    fn open_player_inventory_inner(&mut self, direct: bool) {
+        if self.creative {
+            if direct {
+                self.apply_screen_with_mod_book(Screen::Creative, None);
+            } else {
+                self.set_screen(Screen::Creative);
+            }
+            self.refresh_creative_tabs();
+            self.creative_screen.reopen();
+            self.refresh_saved_hotbars();
+        } else if direct {
+            self.apply_screen_with_mod_book(Screen::Inventory, None);
+        } else {
+            self.set_screen(Screen::Inventory);
+        }
+        self.capture(false);
+    }
+
     /// A key press while a world is open (keyboard or control socket). `key`
     /// is the vanilla default the pressed mapping translates to, `raw` the
     /// physical key as pressed (the same where the caller had no window key):
@@ -35,9 +68,8 @@ impl Game<'_> {
             }
             return Ok(false);
         }
-        if self.sort_key_press(key)
-            || horizon_client::keybinds::key_name(key)
-                .is_some_and(|name| self.hud_editor_key_press(name))
+        if horizon_client::keybinds::key_name(key)
+            .is_some_and(|name| self.hud_editor_key_press(name))
         {
             return Ok(false);
         }
@@ -49,7 +81,7 @@ impl Game<'_> {
         }
         match key {
             KeyCode::Escape => match self.screen {
-                Screen::EmoteWheel => self.close_emote_wheel(None),
+                Screen::Overlay(_) => self.overlay_escape(),
                 Screen::Options => self.options_key(KeyCode::Escape, None)?,
                 Screen::Playing => {
                     if self.replay.playing() && self.captured {
@@ -61,20 +93,16 @@ impl Game<'_> {
                     self.pause_menu = true;
                     self.capture(false);
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    self.mod_browser_closed();
-                    self.carried = None;
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Paused | Screen::Inventory => {
+                Screen::Paused | Screen::Inventory | Screen::Creative => {
                     // RecipeBookComponent.keyPressed: a narrow window's open
                     // book takes Escape to close itself, not the screen.
                     if self.screen == Screen::Inventory && self.recipe_book_escape() {
                         return Ok(false);
                     }
-                    self.close_container();
+                    // Only AbstractContainerScreen.onClose calls LocalPlayer.closeContainer.
+                    if self.screen != Screen::Paused {
+                        self.close_container();
+                    }
                     self.pause_focus = None;
                     self.set_screen(Screen::Playing);
                     self.pause_menu = true;
@@ -144,7 +172,19 @@ impl Game<'_> {
             _ if self.screen == Screen::Creative
                 && self.creative_screen.tab().search
                 && self.search_tab_hotbar_key(key) => {}
-            KeyCode::KeyT if self.screen == Screen::Inventory => self.recipe_focus_search(),
+            KeyCode::KeyT if self.screen == Screen::Inventory => {
+                self.recipe_focus_search();
+                // The search box is the keyboard's field target too: Tab
+                // goes on from it, and Space or Enter type into it instead
+                // of pressing the recipe the focus was left on.
+                if let Some(field) = self
+                    .recipe_book_targets()
+                    .into_iter()
+                    .find(|t| t.kind == horizon_client::widgets::Kind::Field)
+                {
+                    self.pad.menu.focus = Some(field);
+                }
+            }
             KeyCode::KeyT if self.screen == Screen::Playing => self.open_chat_method(""),
             // CreativeModeInventoryScreen.keyPressed: the chat key opens the
             // search tab from another tab, and `ignoreTextInput` drops the
@@ -180,24 +220,9 @@ impl Game<'_> {
                 self.release_use_for_keybind_screen();
             }
             KeyCode::KeyL if self.screen == Screen::Advancements => self.close_advancements(),
-            // key.emote (Horizon's): the emote wheel, a tap again closes it.
-            KeyCode::KeyB if self.screen == Screen::Playing && super::cosmetics::enabled() => {
-                self.open_emote_wheel();
-            }
-            KeyCode::KeyB if self.screen == Screen::EmoteWheel => self.close_emote_wheel(None),
-            KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::Digit4
-            | KeyCode::Digit5
-            | KeyCode::Digit6
-            | KeyCode::Digit7
-            | KeyCode::Digit8
-                if self.screen == Screen::EmoteWheel =>
-            {
-                let slot = (key as u32).wrapping_sub(KeyCode::Digit1 as u32) as usize;
-                self.close_emote_wheel(Some(slot));
-            }
+            // A registered overlay screen takes its trigger key (opening it
+            // from play, its own key while open) and the digit keys while open.
+            _ if self.overlay_key(key) => {}
             // key.quickActions: only open if a datapack provides dialog actions.
             KeyCode::KeyG if self.screen == Screen::Playing => {
                 if self.has_quick_actions() {
@@ -231,26 +256,10 @@ impl Game<'_> {
                         if self.tutorial.open_inventory() {
                             self.persist_tutorial_step();
                         }
-                        if self.creative {
-                            self.set_screen(Screen::Creative);
-                            self.refresh_creative_tabs();
-                            self.creative_screen.reopen();
-                            self.refresh_saved_hotbars();
-                        } else {
-                            self.set_screen(Screen::Inventory);
-                        }
-                        self.capture(false);
+                        self.open_player_inventory();
                     }
                 }
-                Screen::Creative => {
-                    self.pad_clear_focus();
-                    if let Some(c) = self.carried.take() {
-                        let _ = self.add_stack_to_inventory(c);
-                    }
-                    self.set_screen(Screen::Playing);
-                    self.capture(true);
-                }
-                Screen::Inventory => {
+                Screen::Creative | Screen::Inventory => {
                     self.close_container();
                     self.set_screen(Screen::Playing);
                     self.capture(true);
@@ -299,20 +308,7 @@ impl Game<'_> {
                     KeyCode::Digit8 => 7,
                     _ => 8,
                 };
-                // Minecraft.handleKeybinds: a spectator's number keys drive
-                // the spectator menu, not the hotbar; a creative player
-                // holding the load or save toolbar key loads or saves a
-                // toolbar instead (load first when both are held).
-                let load = self.mapped_key_down("key.loadToolbarActivator");
-                if self.spectator() {
-                    self.spectator_hotbar_key(slot as i32);
-                } else if self.creative
-                    && (load || self.mapped_key_down("key.saveToolbarActivator"))
-                {
-                    self.hotbar_load_or_save(slot, load);
-                } else {
-                    self.hotbar_presses.push(slot);
-                }
+                self.press_hotbar_slot(slot);
             }
             _ if self.screen == Screen::Paused && self.pause_menu => {
                 self.pause_key(key)?;
@@ -349,6 +345,33 @@ impl Game<'_> {
         }
         false
     }
+
+    /// Handle a hotbar number key (`0..9`) while playing. Physical/gamepad presses queue into
+    /// `physical_hotbar_presses` (ascending `0..9`, once per key per tick), while a mod's
+    /// `ClientHost::click_mapping` (`mod_hotbar_click`) queues into `hotbar_presses` (FIFO,
+    /// 64/drain, 1,024 max).
+    fn press_hotbar_slot(&mut self, slot: usize) {
+        // Minecraft.handleKeybinds: a spectator's number keys drive
+        // the spectator menu, not the hotbar; a creative player
+        // holding the load or save toolbar key loads or saves a
+        // toolbar instead (load first when both are held).
+        let load = self.mapped_key_down("key.loadToolbarActivator");
+        if self.spectator() {
+            self.spectator_hotbar_key(slot as i32);
+        } else if self.creative && (load || self.mapped_key_down("key.saveToolbarActivator")) {
+            self.hotbar_load_or_save(slot, load);
+        } else if self.mod_hotbar_click {
+            self.hotbar_presses.push((self.hotbar_seq, slot));
+            self.hotbar_seq += 1;
+        } else {
+            let before = self.physical_hotbar_presses.count(slot);
+            self.physical_hotbar_presses.push(slot);
+            if self.physical_hotbar_presses.count(slot) > before {
+                self.physical_hotbar_stamps[slot].push_back(self.hotbar_seq);
+                self.hotbar_seq += 1;
+            }
+        }
+    }
     /// handlePlayerAction SWAP_ITEM_WITH_OFFHAND for the window's own player
     /// with no server: the mods hear it as a server's players
     /// (`player_swap_hands`), and may stop it or change what each hand gets.
@@ -380,7 +403,7 @@ impl Game<'_> {
         };
         self.player_on_equip("offhand", old_off, offhand.as_ref());
         self.player_on_equip("mainhand", old_main, main.as_ref());
-        self.using = None;
+        self.stop_active_item_use();
     }
 }
 
@@ -487,7 +510,7 @@ mod swap_hands_tests {
             // in the last inventory the client was sent.
             let press = |game: &mut crate::game::Game<'_>| {
                 let swap = S::PlayerAction(play::PlayerAction {
-                    action: 7,
+                    action: 8,
                     pos: [0; 3],
                     direction: 0,
                     sequence: 0,
@@ -670,6 +693,178 @@ mod global_mouse_tests {
             assert!(
                 game.global_mouse_press(MouseButton::Other(7)),
                 "screenshot is taken while Options waits for a binding"
+            );
+        });
+    }
+
+    /// `MouseHandler.onButton` calls `handleGlobalKeyPress` whatever screen
+    /// or overlay is up, as the keyboard's globals do above the loading and
+    /// pending-save gates in `handle_window_event_inner`: a mouse-bound
+    /// fullscreen press fires while a world entry is still pending (the
+    /// gate takes every other mouse press there), and a mouse-bound
+    /// screenshot press is taken there too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_fires_while_a_world_entry_is_pending() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.settings.keys.set("key.screenshot", "key.mouse.8");
+            game.pending_entry = Some(crate::game::PendingWorldEntry::StudioReplay(
+                std::path::PathBuf::from("trip.mcpr"),
+            ));
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "the press toggles fullscreen while an entry is pending"
+            );
+            assert_eq!(game.drag_button, Some(MouseButton::Other(6)));
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(7)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, !was,
+                "the screenshot press toggles nothing"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(7)),
+                "the screenshot press is taken while an entry is pending"
+            );
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Released, MouseButton::Other(7)),
+            );
+            assert_eq!(
+                game.drag_button, None,
+                "a release while an entry is pending still ends the drag"
+            );
+        });
+    }
+
+    /// Vanilla's `MouseHandler.onButton` calls `handleGlobalKeyPress` only
+    /// when `overlay() == null` (`KeyboardHandler` has no such guard, so
+    /// the keyboard's globals still fire): while the pack reload's
+    /// `LoadingOverlay` is up, a mouse-bound global key does not fire, but
+    /// the press is still the drag button, as vanilla sets its active
+    /// button before that check.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_waits_out_a_pack_reload() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.test_pack_reload();
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, was,
+                "no fullscreen while the overlay is up"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(6)),
+                "the press is still tracked as the drag button"
+            );
+
+            game.pack_reload = None;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "once the overlay is gone the press fires again"
+            );
+        });
+    }
+
+    /// A mod that hid the overlay in `reload_overlay` (`reload_overlay_hidden`,
+    /// set on the last frame it was consulted) keeps input live while the
+    /// reload is still in flight: a mouse-bound global key fires as if the
+    /// overlay were gone, drag/button tracking included.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_global_press_fires_while_the_reload_overlay_is_hidden() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.test_pack_reload();
+            game.reload_overlay_hidden = true;
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "the press fires while a mod hid the overlay"
+            );
+            assert_eq!(
+                game.drag_button,
+                Some(MouseButton::Other(6)),
+                "the press is still tracked as the drag button"
+            );
+
+            game.reload_overlay_hidden = false;
+            assert!(game.reload_overlay_shown());
+        });
+    }
+
+    /// `MouseHandler.onButton`'s `KeyMapping.set(mouseKey, pressed)` runs
+    /// above the loading and pending-save gates, as the keyboard's debug
+    /// keys do: a mouse-bound debug modifier pressed while a world entry
+    /// is pending suppresses the next mouse-bound global press, and its
+    /// release while still pending lets that press fire again.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mouse_bound_debug_modifier_tracks_its_button_while_an_entry_is_pending() {
+        with_scratch_game(|game, _dir| {
+            game.settings.keys.set("key.debug.modifier", "key.mouse.4");
+            game.settings.keys.set("key.fullscreen", "key.mouse.7");
+            game.pending_entry = Some(crate::game::PendingWorldEntry::StudioReplay(
+                std::path::PathBuf::from("trip.mcpr"),
+            ));
+            let was = game.settings.fullscreen;
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(3)),
+            );
+            assert!(
+                game.debug_keys.modifier_down,
+                "the modifier press registers above the pending-entry gate"
+            );
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_eq!(
+                game.settings.fullscreen, was,
+                "fullscreen is suppressed while the mouse-bound modifier is held"
+            );
+
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Released, MouseButton::Other(3)),
+            );
+            assert!(
+                !game.debug_keys.modifier_down,
+                "the modifier release registers above the gate"
+            );
+            game.handle_window_event_inner(
+                &Loop,
+                mouse(ElementState::Pressed, MouseButton::Other(6)),
+            );
+            assert_ne!(
+                game.settings.fullscreen, was,
+                "fullscreen fires again once the modifier is let go"
             );
         });
     }

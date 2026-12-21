@@ -374,7 +374,7 @@ public final class VanillaMobAiOracle {
 
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, GameRules rules, Services services) {
             super(thread, access, packs, stem, Optional.of(rules), Proxy.NO_PROXY, DataFixers.getDataFixer(), services,
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), 0L);
         }
 
         @Override
@@ -527,7 +527,18 @@ public final class VanillaMobAiOracle {
                     CommonListenerCookie cookie = CommonListenerCookie.createInitial(new GameProfile(PLAYER_UUID, "horizon-ai"), false);
                     player = new ServerPlayer(this, level, cookie.gameProfile(), cookie.clientInformation());
                     Connection connection = new Connection(PacketFlow.SERVERBOUND);
-                    new EmbeddedChannel(connection);
+                    // Entity events go to tracking connections, not PlayerList.broadcast.
+                    new EmbeddedChannel(new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                        @Override
+                        public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg,
+                                          io.netty.channel.ChannelPromise promise) throws Exception {
+                            if (msg instanceof net.minecraft.network.protocol.game.ClientboundEntityEventPacket p
+                                    && (byte) get(p, "eventId") == 66) {
+                                SOUNDS.add("entity 66");
+                            }
+                            ctx.write(msg, promise);
+                        }
+                    }, connection);
                     this.getPlayerList().placeNewPlayer(connection, player, cookie);
                     // A client that has finished loading: otherwise the player stays invulnerable
                     // until 60 of the server ticks between scenarios have passed, so whether mobs can
@@ -666,6 +677,11 @@ public final class VanillaMobAiOracle {
                         case "hand" -> {
                             String[] ic = v.split("\\*");
                             mob.setItemSlot(net.minecraft.world.entity.EquipmentSlot.MAINHAND, new net.minecraft.world.item.ItemStack(
+                                BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(ic[0])), Integer.parseInt(ic[1])));
+                        }
+                        case "offhand" -> {
+                            String[] ic = v.split("\\*");
+                            mob.setItemSlot(net.minecraft.world.entity.EquipmentSlot.OFFHAND, new net.minecraft.world.item.ItemStack(
                                 BuiltInRegistries.ITEM.getValue(net.minecraft.resources.Identifier.parse(ic[0])), Integer.parseInt(ic[1])));
                         }
                         case "cooldown" -> {
@@ -852,6 +868,14 @@ public final class VanillaMobAiOracle {
                     int made = created.indexOf(e);
                     if (made >= 0) {
                         // A heart's creaking: seeded when it was created.
+                        if (s.name.equals("heart_hurt")) {
+                            // The scripted player never ticks or acknowledges chunk sends.
+                            // Subscribe it directly to the heart's newly tracked protector.
+                            var tracked = (Map<?, ?>) get(level.getChunkSource().chunkMap, "entityMap");
+                            @SuppressWarnings("unchecked")
+                            var viewers = (java.util.Set<Object>) get(tracked.get(e.getId()), "seenBy");
+                            viewers.add(player.connection);
+                        }
                         LABELS.put(e, index);
                         ENTS.add(e);
                         seeds.add(1000L + made);
@@ -890,7 +914,11 @@ public final class VanillaMobAiOracle {
                         .stream().mapToInt(item -> item.getItem().getCount()).sum();
                     out.println(t + " leads " + leads);
                 }
-                for (String sound : SOUNDS) out.println(t + " sound " + sound);
+                for (String event : SOUNDS) {
+                    if (event.startsWith("entity ")) {
+                        if (s.name.equals("heart_hurt")) out.println(t + " " + event);
+                    } else out.println(t + " sound " + event);
+                }
                 for (var w : watched.entrySet()) {
                     BlockState now = level.getBlockState(w.getKey());
                     if (now != w.getValue()) {
@@ -1148,6 +1176,19 @@ public final class VanillaMobAiOracle {
                 // NeutralMob anger left (the angry texture), -1 when calm.
                 long end = wolf.getPersistentAngerEndTime();
                 sb.append("	wolf ").append(end > 0 ? end - wolf.level().getGameTime() : -1);
+            }
+            var mainHand = m.getMainHandItem();
+            var offHand = m.getOffhandItem();
+            if (mainHand.is(net.minecraft.world.item.Items.CROSSBOW)
+                    || offHand.is(net.minecraft.world.item.Items.CROSSBOW)) {
+                // Charged-projectile counts per hand (the `charged_projectiles`
+                // component), so the comparison verifies which crossbow the
+                // goal charged (`getWeaponHoldingHand`).
+                var mainCharged = mainHand.get(net.minecraft.core.component.DataComponents.CHARGED_PROJECTILES);
+                var offCharged = offHand.get(net.minecraft.core.component.DataComponents.CHARGED_PROJECTILES);
+                sb.append("\tcrossbow ")
+                    .append(mainCharged == null ? 0 : mainCharged.size()).append(' ')
+                    .append(offCharged == null ? 0 : offCharged.size());
             }
             if (m instanceof net.minecraft.world.entity.animal.bee.Bee bee) {
                 // Flags (roll 2, stung 4, nectar 8), anger left, ticks without nectar, flower cooldown, flower.

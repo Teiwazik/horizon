@@ -26,7 +26,7 @@ EnchantmentAttributeEffect.onChangedBlock	inline	crates/horizon-client/src/game/
 EnchantmentAttributeEffect.onDeactivated	inline	crates/horizon-client/src/game/items/enchant_effects.rs::Game::tick_soul_speed	modifiers switch off there (Soul Speed only)
 EnchantmentAttributeEffect.makeAttributeMap	skip:java		multimap builder for one modifier
 EnchantmentHelper.updateEnchantments	port	crates/horizon-items/src/item_data.rs::ItemStack::enchant	gap: minor: sets one enchantment; no bulk consumer form
-EnchantmentHelper.processAmmoUse	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::bow_enchantments	Infinity as a flag; the ammo count change is decided by the caller
+EnchantmentHelper.processAmmoUse	port	crates/horizon-client/src/game/items/enchant_effects.rs::Game::process_ammo_use	evaluated minecraft:ammo_use over 1 as an int; the ammo count change is decided by the caller
 EnchantmentHelper.processBlockExperience	inline	crates/horizon-client/src/game.rs::Game::break_block_as_player	Silk Touch zeroes the XP at the call site; spawners keep it
 EnchantmentHelper.processMobExperience	skip:other		no enchantment in the data uses mob_experience, so the amount never changes
 EnchantmentHelper.createBook	inline	crates/horizon-client/src/creative.rs::from_json	the search tab comes from creative-inventory.json, whose export carries the 171 enchanted book stacks (vanilla CreativeModeTabs generates them)
@@ -93,7 +93,7 @@ Level.loadedAndEntityCanStandOnFace	inline	crates/horizon-client/src/mobs/shulke
 Level.getWorldBorderAdjustedRespawnData	missing		unsure: respawn clamp to the world border not found
 Level.hasEntities	missing		unsure: no entity-in-box test found for this use
 Level.getClockTimeTicks	port	crates/horizon-client/src/game/blocks/level_access.rs::GameLevel::day_time	day time; no separate clock time
-Level.getThunderLevel	port	crates/horizon-client-render/src/world.rs::World::levels	thunder scaled by rain
+Level.getThunderLevel	port	crates/horizon-client-render/src/world.rs::Weather::levels	thunder scaled by rain
 Level.setThunderLevel	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	weather game event sets the thunder level
 Level.setRainLevel	port	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	weather game event sets the rain level
 Level.fillReportDetails	skip:debug		crash-report details

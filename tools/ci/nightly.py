@@ -33,6 +33,7 @@ the release, and the tag nightly-source/<date>-<short>, which no prune deletes. 
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import hashlib
 import json
@@ -122,7 +123,8 @@ def notes(today: str, chosen: Ref, main: Ref, picked: list[dict], left_out: list
             f"- {ns.plain(e['title'])} (#{e['number']}) by {e['author']}, at {e['head'][:7]}, picked by {e['asked_by']}"
             for e in picked))
     if left_out:
-        parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why)}" for why in left_out))
+        # Each reason's title is already cut (build_set), so a long one never cuts the reason itself.
+        parts.append(f"### Left out ({len(left_out)})\n" + "\n".join(f"- {ns.plain(why, None)}" for why in left_out))
     if issues:
         parts.append("### Known issues\n" + "\n".join(issues))
     contributors = sorted({pr["author"] for pr in shown if pr["author"] and pr["author"] != train.MAINTAINER})
@@ -146,7 +148,7 @@ def refresh(entries: list[dict], get, patterns: list[str]) -> tuple[list[dict], 
     for e in entries:
         pr = get(e["number"])
         if pr is not None and pr.state == "merged":
-            left_out.append(f"#{e['number']} {e['title']}: merged, so it's in main")
+            left_out.append(f"#{e['number']} {ns.plain(e['title'])}: merged, so it's in main")
         elif why := ns.check(pr, e["number"], patterns):
             left_out.append(f"{why}: left out")
         else:
@@ -181,10 +183,11 @@ def build_set(main: Ref, prs: list[dict], left_out: list[str], today: str, force
     gone = set(ns.fetch_heads([(e["number"], e["head"]) for e in prs]))
     kept = []
     for e in prs:
+        title = ns.plain(e["title"])
         if e["number"] in gone:
-            left_out.append(f"#{e['number']} {e['title']}: its head {e['head'][:7]} is gone; ask for it again")
+            left_out.append(f"#{e['number']} {title}: its head {e['head'][:7]} is gone; ask for it again")
         elif bad := [f for f in ns.changed_files(main.sha, e["head"]) if ns.guarded(f, patterns)]:
-            left_out.append(f"#{e['number']} {e['title']}: changes `{bad[0]}`, which only Ludovic merges")
+            left_out.append(f"#{e['number']} {title}: changes `{bad[0]}`, which only the council merges (CODEOWNERS)")
         else:
             kept.append(e)
     try:
@@ -238,19 +241,43 @@ def package_format() -> int:
 
 # The SDK's packing legs (prebuilt-game-build.yml's matrix): each target, and the Linux server's side.
 SDK_LEGS = (("x86_64-unknown-linux-gnu", ""), ("x86_64-unknown-linux-gnu", "-server"),
-            ("x86_64-pc-windows-gnu", ""), ("aarch64-apple-darwin", ""))
+            ("x86_64-pc-windows-gnu", ""), ("aarch64-apple-darwin", ""), ("x86_64-apple-darwin", ""))
 # The SDK's assets beside its index: each packing leg's three slices, one build data and surface (gathered once,
 # tools/prebuilt_game.py gather) and the API source (tools/sdk_api_source.py). What the publish job refuses to
 # release without (`nightly.py sdk-archives`), and what a mod tool's fetch needs.
 SDK_ARCHIVES = tuple(f"{kind}-{target}{side}.tar.xz" for target, side in SDK_LEGS
                      for kind in ("runtime", "api", "engine")) + ("api-source.tar.xz", "build-data.tar.xz", "surface.json", "calls.json")
-# SDKs published before the calls boundary became an asset remain usable as historical baselines. Their calls are
-# reconstructed from the source commit when a surface comparison needs them.
-LEGACY_SDK_ARCHIVES = tuple(name for name in SDK_ARCHIVES if name != "calls.json")
+INTEL_ARCHIVES = tuple(name for name in SDK_ARCHIVES if name.endswith("-x86_64-apple-darwin.tar.xz"))
+PRE_INTEL_ARCHIVES = tuple(name for name in SDK_ARCHIVES if name not in INTEL_ARCHIVES)
+# Only surface comparisons accept releases from before calls.json.
+LEGACY_SDK_ARCHIVES = tuple(name for name in PRE_INTEL_ARCHIVES if name != "calls.json")
 # Beside them in the release: the index and the signed sums (`horizon_mod_package::sdk::BESIDE_ASSETS`).
 SDK_INDEX = "sdk.json"
 SDK_ASSETS = SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
 LEGACY_SDK_ASSETS = LEGACY_SDK_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig")
+
+
+def sdk_has_intel(sha: str) -> bool:
+    """Match the selected commit's validate-release, never infer its contract from a possibly incomplete release.
+
+    Read only the literal SDK_LEGS declaration as data. Never import or run the selected source here, or take
+    runner labels from it. Unknown layouts and lookup failures must stop both the build and reuse paths.
+    """
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise SystemExit("SDK inventory requires a full commit SHA")
+    source = gh("api", "-H", "Accept: application/vnd.github.raw+json",
+                f"repos/{train.REPO}/contents/tools/ci/nightly.py?ref={sha}")
+    try:
+        declaration, = (node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                        and any(isinstance(name, ast.Name) and name.id == "SDK_LEGS" for name in node.targets))
+        legs = ast.literal_eval(declaration)
+    except (SyntaxError, ValueError, TypeError) as error:
+        raise SystemExit(f"Cannot read SDK_LEGS at {sha}: {error}") from error
+    if legs == SDK_LEGS:
+        return True
+    if legs == tuple(leg for leg in SDK_LEGS if leg != ("x86_64-apple-darwin", "")):
+        return False
+    raise SystemExit(f"Unsupported SDK_LEGS at {sha}")
 
 
 def sdk_shas(required: tuple[str, ...]) -> set[str]:
@@ -271,9 +298,11 @@ def legacy_sdk_shas() -> set[str]:
     return sdk_shas(LEGACY_SDK_ASSETS)
 
 
-def sdk_ready(sha: str) -> bool:
+def sdk_ready(sha: str, *, intel: bool = True) -> bool:
     """A fresh check, never cached across selection and publication."""
-    return sha in ready_sdk_shas()
+    if intel:
+        return sha in ready_sdk_shas()
+    return sha in sdk_shas(PRE_INTEL_ARCHIVES + (SDK_INDEX, "SHA256SUMS", "SHA256SUMS.sig"))
 
 
 def listed(name: str, data: bytes, sums: str) -> bool:
@@ -328,7 +357,7 @@ def reconstruct_calls(sha: str) -> bytes:
         source.mkdir()
         subprocess.run(["tar", "-xf", str(archive)], cwd=source, stdout=sys.stderr, stderr=sys.stderr, check=True)
         calls = folder / "calls.json"
-        subprocess.run(["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-mod-api-gen", "--bin",
+        subprocess.run(["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-stage", "--bin",
                         "horizon-stage", "--", "surface", str(source), str(folder / "surface.json"), "--calls",
                         str(calls)], cwd=root, stdout=sys.stderr, stderr=sys.stderr, check=True)
         return calls.read_bytes()
@@ -341,7 +370,7 @@ def previous_calls(sha: str) -> bytes:
     return reconstruct_calls(sha)
 
 
-def checked_index(sha: str, index: bytes) -> dict:
+def checked_index(sha: str, index: bytes, *, intel: bool = True) -> dict:
     """sdk-<sha>'s sdk.json, once it names this build, this package format and every asset the release must hold;
     anything else stops the Nightly, naming why."""
     try:
@@ -353,16 +382,18 @@ def checked_index(sha: str, index: bytes) -> dict:
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} is for build {commit}")
     if layout != package_format():
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} has package format {layout}, not this source's {package_format()}")
-    missing = sorted(set(SDK_ARCHIVES) - assets)
+    if not intel and assets.intersection(INTEL_ARCHIVES):
+        raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} lists unexpected Intel Mac slices")
+    missing = sorted(set(SDK_ARCHIVES if intel else PRE_INTEL_ARCHIVES) - assets)
     if missing:
         raise SystemExit(f"sdk-{sha}'s {SDK_INDEX} does not list {', '.join(missing)}")
     return document
 
 
-def published_index(sha: str) -> bytes:
+def published_index(sha: str, *, intel: bool) -> bytes:
     """sdk-<sha>'s sdk.json as published, checked ([`released`], [`checked_index`])."""
     index = released(sha, SDK_INDEX)
-    checked_index(sha, index)
+    checked_index(sha, index, intel=intel)
     return index
 
 
@@ -379,9 +410,10 @@ def previous_sdk(sha: str) -> str:
 
 def require_sdk(sha: str) -> None:
     """Refuse before rotating/publishing Nightly if its SDK disappeared or its index is not this build's."""
-    if not sdk_ready(sha):
+    intel = sdk_has_intel(sha)
+    if not sdk_ready(sha, intel=intel):
         raise SystemExit(f"Nightly publication refused: {sha} has no complete published sdk-{sha} release")
-    published_index(sha)
+    published_index(sha, intel=intel)
 
 
 def green_base(repo: str, issue: str, base: str = "") -> Ref:
@@ -609,6 +641,7 @@ def main() -> None:
     sub.add_parser("pick").add_argument("--force", action="store_true")
     sub.add_parser("rotate")
     sub.add_parser("require-sdk").add_argument("sha")
+    sub.add_parser("sdk-intel").add_argument("sha")
     sub.add_parser("sdk-archives")
     sub.add_parser("sdk-assets")
     sub.add_parser("base").add_argument("sha")
@@ -629,6 +662,8 @@ def main() -> None:
         pick(args.force)
     elif args.cmd == "require-sdk":
         require_sdk(args.sha)
+    elif args.cmd == "sdk-intel":
+        print("true" if sdk_has_intel(args.sha) else "false")
     elif args.cmd == "sdk-archives":
         print("\n".join(SDK_ARCHIVES))
     elif args.cmd == "sdk-assets":
@@ -636,7 +671,7 @@ def main() -> None:
     elif args.cmd == "base":
         print(green_base(os.environ.get("GITHUB_REPOSITORY", ""), "", args.sha.strip()).sha)
     elif args.cmd == "sdk-index":
-        args.out.write_bytes(published_index(args.sha))
+        args.out.write_bytes(published_index(args.sha, intel=sdk_has_intel(args.sha)))
     elif args.cmd == "sdk-previous":
         if build := previous_sdk(args.sha):
             args.surface.write_bytes(released(build, "surface.json"))

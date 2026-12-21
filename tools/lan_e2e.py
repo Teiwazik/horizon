@@ -86,7 +86,8 @@ address. The script then checks, from both sides, what a guest's game used to ge
              made and paper, takes the zoomed-out map, and the server has a new map for it (#868);
 - feedback:  the guest's command feedback names the guest and shows the numbers;
 - chat:      a line the host sends reaches the guest's event log (`wait-for chat`), and on the
-             server thread the host window's too;
+             server thread the host window's too; a guest's `execute if ... run say` is heard once
+             by each window when its condition holds and by none when it fails;
 - styles:    a styled tellraw reaches the host and the guest (each its own) with its colour, bold, click and hover
              events; each player's /give tells them of the Diamonds! advancement before the give's
              own message, and never echoes their command back to them as `[Name: ...]`;
@@ -336,6 +337,7 @@ address. The script then checks, from both sides, what a guest's game used to ge
              repeat) and Enter press the focused offer button again and refill the payment slot.
 - parrot_follows_mob: a wild parrot (FollowMobGoal) flies to a cow standing 6 blocks away and hovers within 3.5 blocks of it (a parrot that only wanders stays about 4.5 blocks off).
 - riptide_rain: the host and the guest each launch with a Riptide trident in rain, with an elytra worn or not (#3458).
+- hero-gifts: a librarian throws a book to a visible Hero of the Village, but not to an ordinary player (#25247).
 - hero-trading: the host and the guest each trade 20 wheat for an emerald, paying 14 with Hero I
               and 12 with Hero III; clearing the effect restores the ordinary price (#1365).
 - cure-discount: the host and the guest each cure a zombie villager with a golden apple and pay 14
@@ -398,7 +400,7 @@ CHECKS = ['tab', 'self', 'armour', 'nametags', 'walls', 'placement', 'chest', 'm
           'piston-push', 'piston-entities', 'piston-slime', 'piston-slide', 'eat', 'eat-on-block', 'cauldron', 'eating', 'xp', 'objects', 'projectiles', 'thrown', 'sparks', 'hud', 'sidebar', 'border', 'particles',
           'worn', 'blast', 'blast-projectiles', 'barter', 'piglin_offspring', 'deflect', 'fireball', 'light', 'time', 'swings', 'cracks', 'plates', 'plate-projectiles', 'effects',
           'portals', 'distance', 'growth', 'doors', 'flight', 'ladder', 'boats', 'boat_ice_reboard', 'boat_shoved', 'minecarts', 'frames', 'hands',
-          'lightning', 'riding', 'occupied_horse', 'mounts', 'worldspawn', 'beds', 'shield', 'deathmining', 'contacts', 'absorption',
+          'lightning', 'riding', 'occupied_horse', 'mounts', 'mount-chest-replace', 'worldspawn', 'beds', 'shield', 'deathmining', 'contacts', 'absorption',
           'breath', 'lava', 'levels', 'drops', 'underwater', 'fireworks', 'rocket-walls', 'rocket-ceilings', 'tag-query', 'server-profile']
 
 
@@ -583,6 +585,8 @@ def check_chest(host, guest, out):
     guest('command', command=f'setblock {chest[0]} {chest[1]} {chest[2]} minecraft:chest')
     guest.wait(10)
     grab(host)
+    sounds = ('minecraft:block.chest.open', 'minecraft:block.chest.close')
+    before = {g.name: [heard(g, sound) for sound in sounds] for g in (host, guest)}
     guest.raw('interact', *chest)
     screen = guest.raw('wait-for', 'screen', 'container', '--timeout', 10)
     guest.wait(20)
@@ -599,7 +603,10 @@ def check_chest(host, guest, out):
     assert screen, 'no container screen on the guest'
     assert opened['guest'] > 0.9 and opened['host'] > 0.9, f'lid while open: {opened}'
     assert closed['guest'] < 0.1 and closed['host'] < 0.1, f'lid after closing: {closed}'
-    return {'open': opened, 'closed': closed}
+    edges = {g.name: [heard(g, sound) - before[g.name][i] for i, sound in enumerate(sounds)]
+             for g in (host, guest)}
+    assert all(pair == [1, 1] for pair in edges.values()), f'expected one open and one close: {edges}'
+    return {'open': opened, 'closed': closed, 'sounds': edges}
 
 
 def check_menu_transfer(host, guest, out):
@@ -2300,7 +2307,9 @@ def check_stonecutter(host, guest, out):
     guest.raw('click-slot', hotbar_slot(guest, 'minecraft:stone'), 'shift')
     guest.wait(10)
     recipes = guest.raw('menu')['info']['recipes']
-    index = recipes.index('minecraft:stone_slab_from_stone_stonecutting')
+    # A server's recipes come without ids; the menu then lists each by its result item.
+    slab = 'minecraft:stone_slab_from_stone_stonecutting'
+    index = recipes.index(slab if slab in recipes else 'minecraft:stone_slab')
     # StonecutterScreen's recipe grid: four columns of 16x18 cells from (52, 14).
     guest.raw('click-gui', 52 + index % 4 * 16 + 8, 14 + index // 4 * 18 + 9)
     guest.wait(10)
@@ -3436,6 +3445,23 @@ def check_chat(host, guest, out):
     seen = {g.name: g.raw('wait-for', 'chat', line, '--timeout', 10, '--since', 0).get('ok')
             for g in (guest, host)}
     guest.shot(out, 'chat')
+    # A guest's `execute ... run say` goes through the dispatcher (#18570): with its condition
+    # holding, each window hears the line once; failing, no window hears anything.
+    stamp = int(time.time())
+    said, quiet = f'execute said {stamp}', f'execute quiet {stamp}'
+    since = {g.name: g.raw('events')['last'] for g in (host, guest)}
+    guest('command', command=f'execute if dimension minecraft:the_end run say {quiet}')
+    guest('command', command=f'execute if dimension minecraft:overworld run say {said}')
+    for g in (host, guest):
+        g.raw('wait-for', 'chat', said, '--timeout', 10, '--since', since[g.name])
+        g.wait(20)
+    heard = {}
+    for g in (host, guest):
+        chat = g.raw('messages', 20)['chat']
+        heard[g.name] = {'said': sum(said in l for l in chat), 'quiet': sum(quiet in l for l in chat)}
+    for name, got in heard.items():
+        assert got == {'said': 1, 'quiet': 0}, f'{name} heard the execute says: {got}'
+    seen['execute say'] = heard
     return seen
 
 
@@ -6834,6 +6860,53 @@ def check_mounts(host, guest, out):
     return result
 
 
+def check_mount_chest_replace(host, guest, out):
+    """Equipping a chest closes a guest's open donkey window; reopening shows the new slots."""
+    x, y, z = pos_of(host)
+    host('command', command=f'tp {GUEST_NAME} {x + 1.5} {y} {z}')
+    host('command', command='item replace entity @s weapon.mainhand with minecraft:chest')
+    guest('command', command='clear @s')
+    guest('command', command='give @s minecraft:diamond')
+    host('command', command=f'summon minecraft:donkey {x} {y} {z + 2.5} {{Tame:1b,NoAI:1b,Tags:["mount_chest_replace"]}}')
+    try:
+        host.wait(5)
+        mob = min((m for m in host.raw('mobs', 10).get('near', [])
+                   if m['kind'].endswith('donkey') and m['health'] > 0),
+                  key=lambda m: sum((a - b) ** 2 for a, b in zip(m['pos'], (x, y, z + 2.5))),
+                  default=None)
+        assert mob, 'found no donkey to equip'
+        aim = (mob['pos'][0], mob['pos'][1] + HEIGHTS['donkey'] / 2, mob['pos'][2])
+
+        def open_donkey():
+            guest.raw('look-at', *aim)
+            guest.script(['key shift down', 'wait 3', 'mouse right click', 'wait 5', 'key shift up'])
+            slots = mount_screen(guest)
+            assert slots is not None, 'guest opened no donkey inventory'
+            return slots
+
+        before = open_donkey()
+        assert 710 not in before, f'expected no chest slots before equipping: {before}'
+        host.raw('look-at', *aim)
+        host.raw('mouse', 'right', 'click')
+        guest.until(lambda: guest('state').get('screen'), lambda screen: screen == 'playing', ticks=40)
+        after = open_donkey()
+        assert 710 in after, f'new window is missing its chest slots: {after}'
+        guest.raw('click-slot', hotbar_slot(guest, 'minecraft:diamond'), 'shift')
+        guest.wait(5)
+        stored = mount_screen(guest)
+        assert stored and stored.get(710) == 'minecraft:diamond', 'fresh window could not store cargo'
+        host('command', command='data merge entity @e[tag=mount_chest_replace,limit=1] {Silent:1b}')
+        guest.until(lambda: guest('state').get('screen'), lambda screen: screen == 'playing', ticks=40)
+        reloaded = open_donkey()
+        assert reloaded.get(710) == 'minecraft:diamond', f'reloaded inventory lost its cargo: {reloaded}'
+        return {'old_window_closed': True, 'same_size_reload_closed_window': True,
+                'reloaded_first_chest_slot': 'minecraft:diamond'}
+    finally:
+        back_to_game(guest)
+        host('command', command='kill @e[type=minecraft:donkey,tag=mount_chest_replace]')
+        guest('command', command='clear @s')
+
+
 def check_lightning(host, guest, out):
     """A bolt summoned beside each player: both sides get the bolt entity and flash the sky (the
     host's window too on its server thread, FEATURES 4z(f))."""
@@ -7332,6 +7405,7 @@ CHECK_FNS = {'tab': check_tab, 'self': check_self, 'armour': check_armour,
              'arrows': check_arrows, 'projectile-vehicles': check_projectile_vehicles, 'flame-arrows': check_flame_arrows, 'predict': check_predict, 'ladder': check_ladder,
              'boats': check_boats, 'boat_ice_reboard': check_boat_ice_reboard, 'boat_shoved': check_boat_shoved, 'minecarts': check_minecarts, 'frames': check_frames, 'hands': check_hands,
              'lightning': check_lightning, 'riding': check_riding, 'occupied_horse': check_occupied_horse, 'mounts': check_mounts,
+             'mount-chest-replace': check_mount_chest_replace,
              'worldspawn': check_world_spawn, 'beds': check_beds, 'shield': check_shield, 'deathmining': check_death_mining,
              'contacts': check_contacts, 'absorption': check_absorption, 'breath': check_breath,
              'lava': check_lava, 'levels': check_levels, 'drops': check_drops,
@@ -9214,6 +9288,55 @@ for _kind in ('sculk', 'dispenser'):
         CHECK_FNS[_name] = lambda h, g, o, kind=_kind, role=_role: check_fixture_input(h, g, o, kind, role)
 
 
+def check_hero_gifts(host, guest, out):
+    """GiveGiftToHero sees the integrated player's effect independently of the other guest's."""
+    spots = apart(host, guest)
+    tag = 'hero_librarian'
+
+    def game_time():
+        line = server_reply(host, 'time query gametime', 'time is')
+        return int(re.search(r'time is (\d+)', line).group(1))
+
+    def has_book(game):
+        drops = game.raw('entities', 5, 'minecraft:item')['entities']
+        return (any((e.get('item') or {}).get('item') == 'minecraft:book' for e in drops)
+                or server_count(game, 'book') > 0)
+
+    try:
+        host('command', command='time set 1000')
+        for game in (host, guest):
+            x, y, z = spots[game.name]
+            game('command', command='gamemode survival')
+            game('command', command='kill @e[type=minecraft:item,distance=..5]')
+            game('command', command='clear @s')
+            game('command', command='effect clear @s')
+            # Separate pens keep each librarian in range of just one player.
+            host('command', command=f'fill {x - 2} {y - 1} {z - 2} {x + 2} {y + 3} {z + 2} minecraft:stone hollow')
+            host('command', command=f'summon minecraft:villager {x + 1.5} {y} {z + 0.5} {{Tags:["{tag}"],'
+                 'PersistenceRequired:1b,Xp:20,VillagerData:{type:"minecraft:plains",'
+                 'profession:"minecraft:librarian",level:2}}')
+            data = server_reply(game, f'data get entity @e[tag={tag},distance=..4,limit=1] VillagerData',
+                                'following entity data')
+            assert 'minecraft:librarian' in data and not has_book(game), (game.name, data)
+        host('command', command='effect give @s minecraft:hero_of_the_village 600 0 true')
+        # The countdown takes 600 eligible server ticks, then the throw takes another 20.
+        host('command', command='tick rate 100')
+        start = game_time()
+        deadline = time.monotonic() + 120
+        while game_time() - start < 800:
+            assert time.monotonic() < deadline, 'librarian gift server clock stalled'
+            host.wait(20)
+        books = {game.name: has_book(game) for game in (host, guest)}
+        assert books == {'host': True, 'guest': False}, books
+        return books
+    finally:
+        host('command', command='tick rate 20')
+        host('command', command='effect clear @s')
+        host('command', command=f'kill @e[tag={tag}]')
+        for x, y, z in spots.values():
+            host('command', command=f'fill {x - 2} {y} {z - 2} {x + 2} {y + 3} {z + 2} minecraft:air')
+
+
 def check_hero_trading(host, guest, out):
     """Villager.updateSpecialPrices keeps the trading player's Hero effect: the offer sent to the
     client and the server's payment consumption agree, independently of the other player's effect."""
@@ -9735,8 +9858,8 @@ def check_parrot_follows_mob(host, guest, out):
 CHECKS += ['parrot_follows_mob']
 CHECK_FNS['parrot_follows_mob'] = check_parrot_follows_mob
 
-CHECKS += ['hero-trading']
-CHECK_FNS.update({'hero-trading': check_hero_trading})
+CHECKS += ['hero-gifts', 'hero-trading']
+CHECK_FNS.update({'hero-gifts': check_hero_gifts, 'hero-trading': check_hero_trading})
 
 
 def check_cure_discount(host, guest, out):

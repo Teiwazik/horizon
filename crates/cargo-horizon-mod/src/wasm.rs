@@ -228,11 +228,18 @@ fn std_member(target_dir: &Path, toolchain: &Toolchain) -> Result<Vec<u8>, Strin
     .map_err(|e| e.to_string())
 }
 
+const WASM_STD_SPEC: crate::cli::Spec = crate::cli::Spec {
+    command: "wasm-std",
+    usage: "cargo horizon-mod wasm-std <out.wasm>",
+    flags: &[],
+    positionals: crate::cli::Positionals::exact(1),
+    passthrough: false,
+};
+
 /// `wasm-std <out>`: the std member the game ships beside its executable.
 pub fn wasm_std(args: &[String]) -> Result<(), String> {
-    let out = args
-        .first()
-        .ok_or("cargo horizon-mod wasm-std <out.wasm>")?;
+    let parsed = WASM_STD_SPEC.parse(args)?;
+    let out = parsed.positionals()[0];
     let toolchain = toolchain()?;
     let target = std::env::current_dir()
         .map_err(|e| e.to_string())?
@@ -242,7 +249,7 @@ pub fn wasm_std(args: &[String]) -> Result<(), String> {
 
 /// Parse the member's manifest as the package will, so a refused one (`[[inject]]` among them)
 /// fails before the build.
-fn validate(manifest: &toml_edit::DocumentMut) -> Result<(), String> {
+fn validate(manifest: &toml_edit::DocumentMut) -> Result<horizon_mod_package::Manifest, String> {
     let mut parsed = manifest.clone();
     if !parsed.contains_key("wasm") {
         let mut wasm = toml_edit::Table::new();
@@ -250,7 +257,7 @@ fn validate(manifest: &toml_edit::DocumentMut) -> Result<(), String> {
         wasm["toolchain"] = toml_edit::value("pending");
         parsed["wasm"] = toml_edit::Item::Table(wasm);
     }
-    horizon_mod_package::Manifest::parse(&parsed.to_string()).map(drop)
+    horizon_mod_package::Manifest::parse(&parsed.to_string())
 }
 
 pub fn build(root: &Path, additional: &[PathBuf]) -> Result<(), String> {

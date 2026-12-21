@@ -77,6 +77,17 @@ impl GoalCx<'_, '_> {
         }
     }
 
+    pub(super) fn r_entity_custom_name(
+        &self,
+        entity: EntityRef,
+    ) -> Result<Option<mod_api::Text>, mod_api::TextFormError> {
+        use super::super::api_values::TryIntoApi;
+        match self.entity_mob(entity).and_then(Mob::display_custom_name) {
+            Some(text) => text.try_into_api().map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn r_entity_custom_name_visible(&self, entity: EntityRef) -> Option<bool> {
         Some(self.entity_mob(entity)?.name_visible)
     }
@@ -104,6 +115,26 @@ impl GoalCx<'_, '_> {
 
     pub(super) fn r_entity_damage_cooldown_time(&self, entity: EntityRef) -> Option<i32> {
         Some(self.entity_mob(entity)?.invulnerable)
+    }
+
+    pub(super) fn r_entity_hurt_time(&self, entity: EntityRef) -> Option<i32> {
+        Some(self.entity_mob(entity)?.hurt_time)
+    }
+
+    pub(super) fn r_entity_horizontal_collision(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.horizontal_collision)
+    }
+
+    pub(super) fn r_entity_vertical_collision(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.vertical_collision)
+    }
+
+    pub(super) fn r_entity_vertical_collision_below(&self, entity: EntityRef) -> Option<bool> {
+        Some(self.entity_mob(entity)?.vertical_collision_below)
+    }
+
+    pub(super) fn r_entity_fall_distance(&self, entity: EntityRef) -> Option<f64> {
+        Some(self.entity_mob(entity)?.fall_distance)
     }
 
     pub(super) fn r_entity_invulnerable_to_piercing_weapon(
@@ -206,8 +237,20 @@ impl GoalCx<'_, '_> {
             .copied()
     }
 
+    pub(super) fn r_entity_main_arm(&self, entity: EntityRef) -> Option<mod_api::MainHand> {
+        Some(if self.entity_mob(entity)?.main_arm_left() {
+            mod_api::MainHand::Left
+        } else {
+            mod_api::MainHand::Right
+        })
+    }
+
     pub(super) fn r_entity_is_crouching(&self, entity: EntityRef) -> Option<bool> {
         Some(self.r_entity_pose(entity)? == "crouching")
+    }
+
+    pub(super) fn r_entity_is_sitting(&self, entity: EntityRef) -> Option<bool> {
+        self.entity_mob(entity)?.sitting()
     }
 
     pub(super) fn r_entity_view_vector(&self, entity: EntityRef) -> Option<[f64; 3]> {
@@ -275,23 +318,31 @@ impl GoalCx<'_, '_> {
         entity: EntityRef,
         distance: f64,
     ) -> Option<mod_api::ClipHit> {
-        if !(distance.is_finite() && distance >= 0.0) {
+        self.r_entity_pick_with_fluids(entity, distance, false)
+    }
+    pub(super) fn r_entity_pick_with_fluids(
+        &self,
+        entity: EntityRef,
+        distance: f64,
+        include_fluids: bool,
+    ) -> Option<mod_api::ClipHit> {
+        if !distance.is_finite() {
             return None;
         }
         let mob = self.entity_mob(entity)?;
         let from = [mob.position.x, mob.eye_y(), mob.position.z];
-        let look = self.r_entity_view_vector(entity)?;
-        let to = std::array::from_fn(|i| from[i] + look[i] * distance);
-        let level = self.r_entity_level(entity)?;
-        mod_api::__private::backend_read(self.host, |backend| {
-            backend.level_clip(
-                level,
-                from,
-                to,
-                mod_api::ClipBlock::Outline,
-                mod_api::ClipFluid::None,
-            )
-        })
-        .flatten()
+        let look = horizon_world::view_direction::view_vector(mob.head_pitch, mob.head_yaw);
+        let to = [
+            from[0] + look.x * distance,
+            from[1] + look.y * distance,
+            from[2] + look.z * distance,
+        ];
+        let level = self.host.level(self.w.level.id())?;
+        let fluids = if include_fluids {
+            mod_api::ClipFluid::Any
+        } else {
+            mod_api::ClipFluid::None
+        };
+        self.w.goal_host?.mob_pick(mob, level, from, to, fluids)
     }
 }
