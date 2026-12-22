@@ -1656,7 +1656,26 @@ pub fn base_transform_at(m: &Mob, alpha: f32, origin: glam::Mat4) -> glam::Mat4 
     base *= species_rotations(m, alpha);
     base *= glam::Mat4::from_scale(glam::Vec3::new(-1.0, -1.0, 1.0));
     base *= species_scale(m, alpha);
+    if let Some(root) = m.mod_pose.as_ref().and_then(|p| p.root) {
+        base *= mod_root(root);
+    }
     base * glam::Mat4::from_translation(glam::Vec3::new(0.0, -1.501, 0.0))
+}
+/// A mod's move, turn and scale of the whole model (`ModPose::root`), laid under the model after
+/// its scale as PlayerAnimationLibrary's `LivingEntityRendererMixin.doBodyTransform` does: turned
+/// and scaled about the middle of the body, 12 pixels (0.75 blocks of this flipped frame) above
+/// the feet, then moved by the offset.
+fn mod_root(r: [f32; 9]) -> glam::Mat4 {
+    let middle = glam::Vec3::new(0.0, 0.75, 0.0);
+    glam::Mat4::from_translation(glam::Vec3::new(r[0], r[1], r[2]) / 16.0 - middle)
+        * glam::Mat4::from_quat(glam::Quat::from_euler(
+            glam::EulerRot::ZYX,
+            r[5],
+            r[4],
+            r[3],
+        ))
+        * glam::Mat4::from_scale(glam::Vec3::new(r[6], r[7], r[8]))
+        * glam::Mat4::from_translation(middle)
 }
 /// `PufferfishRenderer.setupRotations`: `translate(0, cos(ageInTicks * 0.05) * 0.08, 0)`
 /// before the usual rotations, so a pufferfish bobs up and down.
@@ -4200,6 +4219,27 @@ pub fn held_item_stack(extra: &super::Extra, off_hand: bool) -> Option<crate::it
 }
 
 #[cfg(test)]
+fn empty_mob_data() -> MobData {
+    MobData {
+        states: Vec::new(),
+        placements: Default::default(),
+        heightmaps: Default::default(),
+        animations: Default::default(),
+        biome_tags: Default::default(),
+        entity_tags: Default::default(),
+        villager_hats: Default::default(),
+        cem: Default::default(),
+        random_textures: Default::default(),
+        emissive: Default::default(),
+        blinks: Default::default(),
+        pois: Default::default(),
+        species_placements: Default::default(),
+        resolved: Default::default(),
+        mod_spawns: Default::default(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4262,23 +4302,7 @@ mod tests {
             0.0,
         );
         mob.age = 37;
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            resolved: Default::default(),
-            mod_spawns: Default::default(),
-        };
+        let data = empty_mob_data();
         (mob, data)
     }
 
@@ -4836,6 +4860,44 @@ mod tests {
         );
     }
 
+    /// `ModPose::root` moves the model by its offset in pixels, and turns and scales it about the
+    /// middle of the body, 0.75 blocks above the feet (at y = 0 of this frame, the body's middle
+    /// at y = -0.75).
+    #[test]
+    fn a_mod_root_moves_in_pixels_and_turns_and_scales_about_the_middle() {
+        let rest = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let at = |r: [f32; 9], p: [f32; 3]| mod_root(r).transform_point3(glam::Vec3::from(p));
+        let near = |got: glam::Vec3, want: [f32; 3]| {
+            assert!(
+                got.abs_diff_eq(glam::Vec3::from(want), 1e-5),
+                "{got} != {want:?}"
+            );
+        };
+        // At rest nothing moves.
+        assert!(mod_root(rest).abs_diff_eq(glam::Mat4::IDENTITY, 1e-6));
+        // 16 pixels along x: a block.
+        let mut moved = rest;
+        moved[0] = 16.0;
+        near(at(moved, [0.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
+        near(at(moved, [0.5, -1.0, 2.0]), [1.5, -1.0, 2.0]);
+        // A quarter turn about z: the middle stays, the feet, 0.75 below it along +y of this
+        // frame, swing out to -x.
+        let mut turned = rest;
+        turned[5] = std::f32::consts::FRAC_PI_2;
+        near(at(turned, [0.0, -0.75, 0.0]), [0.0, -0.75, 0.0]);
+        near(at(turned, [0.0, 0.0, 0.0]), [-0.75, -0.75, 0.0]);
+        near(at(turned, [0.0, -1.75, 0.0]), [1.0, -0.75, 0.0]);
+        // Scaled per axis about the middle.
+        let mut scaled = rest;
+        scaled[6..9].copy_from_slice(&[2.0, 3.0, 4.0]);
+        near(at(scaled, [0.0, -0.75, 0.0]), [0.0, -0.75, 0.0]);
+        near(at(scaled, [1.0, 0.0, 1.0]), [2.0, 1.5, 4.0]);
+        // Turned, then moved: the offset is not turned with the model.
+        let mut both = turned;
+        both[0] = 16.0;
+        near(at(both, [0.0, 0.0, 0.0]), [0.25, -0.75, 0.0]);
+    }
+
     /// A bent forearm (`set_player_pose`) turns the held item about the arm's joint; on an arm
     /// scaled to nothing there is no joint to turn about (the arm's matrix has no inverse) and
     /// the hand keeps the arm's own matrix, finite, instead of NaN.
@@ -4945,23 +5007,7 @@ mod tests {
         }
         let mut types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types.remove("minecraft:sulfur_cube").unwrap());
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
-        };
+        let data = empty_mob_data();
         let atlas = |name: &str| {
             Some(if name.contains("_inner") {
                 [0.0, 0.0, 0.25, 0.25]
@@ -5041,23 +5087,7 @@ mod tests {
         }
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:copper_golem"].clone());
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
-        };
+        let data = empty_mob_data();
         let atlas = |name: &str| {
             Some(if name.contains("copper_golem_eyes") {
                 [0.5, 0.5, 0.75, 0.75]
@@ -5100,23 +5130,7 @@ mod tests {
         let types = super::super::MobTypes::load(&root).unwrap();
         let kind = std::sync::Arc::new(types.types["minecraft:vex"].clone());
         let mob = Mob::new(1, kind, horizon_core::geometry::Vec3::ZERO, 0.0);
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
-        };
+        let data = empty_mob_data();
         for left in [false, true] {
             let t = held_item_transform(&mob, 0.5, glam::DVec3::ZERO, &data, left).unwrap();
             // The model's own part scale is 1, so the item's scale is the
@@ -5312,23 +5326,7 @@ mod tests {
         let kind = std::sync::Arc::new(types.types["minecraft:zombie"].clone());
         let mut mob = Mob::new(1, kind.clone(), horizon_core::geometry::Vec3::ZERO, 0.0);
         mob.hurt_time = 5;
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
-        };
+        let data = empty_mob_data();
         let atlas = |_: &str| Some([0.0, 0.0, 0.25, 0.25]);
         let part = &kind.model;
         for overlay in [ARMOR_GLINT, 0] {
@@ -5625,23 +5623,7 @@ mod scroll_tests {
                 m
             })
             .collect();
-        let data = MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
-            random_textures: Default::default(),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
-        };
+        let data = empty_mob_data();
         let atlas = |name: &str| {
             let h = name.len() as f32 / 64.0;
             Some([h, h, h + 0.25, h + 0.25])
@@ -5807,21 +5789,10 @@ mod emissive_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
             random_textures: RwLock::new(random),
             emissive: RwLock::new(Arc::new(emissive)),
             blinks: RwLock::new(blinks),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
+            ..empty_mob_data()
         }
     }
 
@@ -6283,21 +6254,8 @@ mod random_texture_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         MobData {
-            states: Vec::new(),
-            placements: Default::default(),
-            heightmaps: Default::default(),
-            animations: Default::default(),
-            villager_hats: Default::default(),
-            cem: Default::default(),
             random_textures: RwLock::new(random),
-            emissive: Default::default(),
-            blinks: Default::default(),
-            biome_tags: Default::default(),
-            entity_tags: Default::default(),
-            pois: Default::default(),
-            species_placements: Default::default(),
-            mod_spawns: Default::default(),
-            resolved: Default::default(),
+            ..empty_mob_data()
         }
     }
 

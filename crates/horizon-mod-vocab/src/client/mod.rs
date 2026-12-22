@@ -99,3 +99,4 @@ pub(crate) mod spectator_shader;
 
 pub(crate) mod arm_pose;
 pub(crate) mod audio_stream;
+pub(crate) mod udp_socket;
